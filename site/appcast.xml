@@ -7,6 +7,21 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <description>ParaAir updates</description>
     <language>en</language>
     <item>
+      <title>ParaAir 0.1.0 alpha 15</title>
+      <pubDate>Sun, 29 Nov 2026 07:49:36 GMT</pubDate>
+      <sparkle:version>96</sparkle:version>
+      <sparkle:shortVersionString>0.1.0</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
+      <sparkle:fullReleaseNotesLink>https://github.com/parafieldai/ParaAir/releases/tag/v0.1.0-alpha.15</sparkle:fullReleaseNotesLink>
+      <description><![CDATA[<ul>
+<li>Signing out of ParaAir Cloud now ejects that account's drives, so none stays mounted or stuck in the Drives list. A drive with files open keeps you signed in until you close them.</li>
+<li>An account with drives in several folders on this Mac is signed out of all of them. Signing in again with the same account signs those folders back in. With Connect drives when ParaAir opens turned on, their drives reconnect; otherwise use Connect in the Drives list.</li>
+<li>After signing out, the account's other drives leave the Drives list once nothing is waiting to upload.</li>
+</ul>
+]]></description>
+      <enclosure url="https://github.com/parafieldai/ParaAir/releases/download/v0.1.0-alpha.15/ParaAir-0.1.0-alpha.15.zip" length="50350442" type="application/octet-stream" sparkle:edSignature="M9xiK1cR3Dx2ifml89/lMi5QuBy4vxQWDxM4gVIBLhEeHSnYvQdIlzGshv7v185FuS0xyy5cNFP+Z9u+a1a7Dg=="/>
+    </item>
+    <item>
       <title>ParaAir 0.1.0 alpha 14</title>
       <pubDate>Fri, 27 Nov 2026 07:43:28 GMT</pubDate>
       <sparkle:version>92</sparkle:version>
@@ -187,6 +202,6 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
   </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: fRCsYvSJfV6cURWhXP7Bw50GNMf9aCiw7U0r2uWskt1Xt0mreul1fX4UXbetEWB/7buxrRx6+iE40j6PFPwlAw==
-length: 14636
+edSignature: 6MDHoyZ61FdRjsLurU0Np3hid+ZVTiu5H0V9h526b0akNt+qjd5oLGqJowdTkvosRmBdePwhNjropp7bwWrfDQ==
+length: 15999
 -->
