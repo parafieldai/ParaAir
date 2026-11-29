@@ -1,12 +1,23 @@
 import Foundation
+#if canImport(DiskArbitration)
 import DiskArbitration
+#endif
 import StreamDriveCore
+#if canImport(Darwin)
 import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#elseif os(Windows)
+import ucrt
+#endif
 
 /// Native FSKit mounts belong to macOS's mount service. Disk Arbitration can
 /// unmount them for the user where a direct unmount(2)/umount call is denied.
 enum VolumeUnmount {
     static func unmount(_ path: String, timeout: TimeInterval = 30) throws {
+        #if canImport(DiskArbitration)
         guard let session = DASessionCreate(nil),
               let disk = DADiskCreateFromVolumePath(nil, session, URL(fileURLWithPath: path) as CFURL) else {
             throw DriveError(ENODEV, "macOS did not recognize this mounted volume")
@@ -30,8 +41,13 @@ enum VolumeUnmount {
             }
             throw DriveError(EIO, "macOS rejected unmounting (Disk Arbitration status \(status)); pending writes are retained.")
         }
+        #else
+        _ = path; _ = timeout
+        throw DriveError(ENOTSUP, "Stop the running paraair-winfsp process or service to unmount this drive on Windows")
+        #endif
     }
 
+    #if canImport(DiskArbitration)
     private final class Completion {
         let session: DASession
         let done = DispatchSemaphore(value: 0)
@@ -44,4 +60,5 @@ enum VolumeUnmount {
             done.signal()
         }
     }
+    #endif
 }

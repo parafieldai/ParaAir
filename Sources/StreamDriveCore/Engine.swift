@@ -1,6 +1,18 @@
 import Foundation
+#if canImport(CryptoKit)
 import CryptoKit
+#else
+import Crypto
+#endif
+#if canImport(Darwin)
 import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#elseif os(Windows)
+import ucrt
+#endif
 
 public struct UploadRecord: Codable, Sendable {
     public var transactionID: String
@@ -469,9 +481,8 @@ public final class Engine {
     /// profile's size changes, release both and record the new size.
     private func reconcileBlockSize() throws {
         let marker = root.appendingPathComponent("block.size"), wanted = String(blockSize)
-        var info = Darwin.stat()
-        if lstat(marker.path, &info) == 0 {
-            if info.st_mode & S_IFMT == S_IFREG, info.st_size <= 32,
+        if let info = try PlatformFS.lstatInfo(marker) {
+            if info.isRegular, info.size <= 32,
                let stored = try? String(contentsOf: marker, encoding: .utf8),
                stored.trimmingCharacters(in: .whitespacesAndNewlines) == wanted { return }
             try db.transaction {
@@ -483,7 +494,7 @@ public final class Engine {
                 }
             }
             // recoverOrphans, run next, deletes the cache files these rows owned.
-        } else if errno != ENOENT { throw DriveError(errno, "Cannot read the drive block size") }
+        }
         try DurableIO.write(Data(wanted.utf8), to: marker)
     }
 
@@ -1731,51 +1742,14 @@ public final class Engine {
         let path = try canonicalPath(value)
         guard destination.isFileURL else { throw DriveError(EINVAL, "Choose a file on this Mac") }
         // Exporting into a ParaAir drive would write back through the drive's own extension.
-        var volume = statfs()
-        if statfs(destination.deletingLastPathComponent().path, &volume) == 0,
-           withUnsafeBytes(of: volume.f_fstypename, { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }) == Self.fileSystemName {
+        if PlatformFS.isInsideParaAirFilesystem(destination.deletingLastPathComponent(), fileSystemName: Self.fileSystemName) {
             throw DriveError(EINVAL, "Choose a folder outside your ParaAir drives")
         }
         try withDecision(path) { item in
-            let folder = destination.deletingLastPathComponent()
-            let staged = folder.appendingPathComponent(".paraair-export-" + UUID().uuidString)
-            let fd = Darwin.open(staged.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o644)
-            guard fd >= 0 else { throw DriveError(errno, "Can’t write to that folder") }
-            var published = false
-            defer { if !published { _ = Darwin.unlink(staged.path) } }
-            do {
-                defer { Darwin.close(fd) }
-                var offset: Int64 = 0
-                while offset < item.size {
-                    let bytes = try readForDecision(path, offset: offset, length: Int(min(item.size - offset, 8 << 20)))
-                    guard !bytes.isEmpty else { throw DriveError(EIO, "Your copy is shorter than expected") }
-                    try bytes.withUnsafeBytes { raw in
-                        var written = 0
-                        while written < raw.count {
-                            let count = Darwin.pwrite(fd, raw.baseAddress!.advanced(by: written), raw.count - written, off_t(offset) + off_t(written))
-                            if count < 0 { if errno == EINTR { continue }; throw DriveError(errno, "Couldn’t write your copy") }
-                            guard count > 0 else { throw DriveError(EIO, "Couldn’t write your copy") }
-                            written += count
-                        }
-                    }
-                    offset += Int64(bytes.count)
-                }
-                guard Darwin.fsync(fd) == 0, fcntl(fd, F_FULLFSYNC) == 0 else { throw DriveError(errno, "Couldn’t save your copy") }
+            try PlatformFS.exportStagedFile(to: destination, size: item.size, modifiedNanoseconds: item.modified,
+                                            replacing: replacing) { offset, length in
+                try readForDecision(path, offset: offset, length: length)
             }
-            let modified = TimeInterval(item.modified) / 1_000_000_000
-            try? FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: modified)], ofItemAtPath: staged.path)
-            var moved = replacing ? Darwin.rename(staged.path, destination.path)
-                : renamex_np(staged.path, destination.path, UInt32(RENAME_EXCL))
-            if moved != 0, !replacing, errno == ENOTSUP || errno == EINVAL {
-                // Volumes without exclusive rename: check, then rename.
-                var existing = Darwin.stat()
-                if lstat(destination.path, &existing) == 0 { errno = EEXIST } else { moved = Darwin.rename(staged.path, destination.path) }
-            }
-            guard moved == 0 else {
-                throw errno == EEXIST ? DriveError(EEXIST, "A file with that name is already there") : DriveError(errno, "Couldn’t save your copy")
-            }
-            published = true
-            try DurableIO.syncDirectory(folder)
             do { try discard(path, item) }
             catch let error as DriveError where error.code == EBUSY {
                 throw DriveError(EBUSY, "Your copy is saved at \(destination.path), but the file changed meanwhile, so its newer change "
@@ -2156,7 +2130,7 @@ public final class Engine {
                         try db.put("journal", path, current)
                     }
                 } catch {
-                    _ = Darwin.unlink(url.path)
+                    PlatformFS.unlinkFile(url)
                     throw error
                 }
                 offset += Int64(bytes.count)
@@ -2234,19 +2208,49 @@ public final class Engine {
         guard try DurableIO.freeBytes(root) - estimated - 65_536 >= reserve else { throw DriveError(ENOSPC, "Write would exceed the local free-space reserve") }
     }
     private func readLocal(_ url: URL, offset: Int64, length: Int) throws -> Data {
-        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW)
-        guard fd >= 0 else { throw DriveError(errno, "Local cached data is unavailable") }
-        defer { Darwin.close(fd) }
-        var data = Data(count: length)
-        try data.withUnsafeMutableBytes { raw in
-            var read = 0
-            while read < length {
-                let count = Darwin.pread(fd, raw.baseAddress!.advanced(by: read), length - read, off_t(offset + Int64(read)))
-                if count < 0 { if errno == EINTR { continue }; throw DriveError(errno, "Cannot read local data") }
-                guard count > 0 else { throw DriveError(EIO, "Local data is incomplete") }; read += count
+        try PlatformFS.readRange(from: url, offset: offset, length: length,
+                                 unavailableMessage: "Local cached data is unavailable",
+                                 readErrorMessage: "Cannot read local data",
+                                 shortMessage: "Local data is incomplete")
+    }
+
+    /// Resolves `value` against the drive when Unicode normalization (NFC vs NFD) or, optionally,
+    /// case differs from the stored spelling. Returns the stored canonical path when found, or nil.
+    public func resolveExistingPath(_ value: String, caseInsensitive: Bool = false) throws -> String? {
+        let path = try canonicalPath(value)
+        if path == "/" { return "/" }
+        // Walk component by component from root so the returned path always carries the stored
+        // spelling even when the underlying fixture filesystem (APFS/NTFS) is case-insensitive
+        // or normalization-insensitive.
+        let components = path.split(separator: "/").map(String.init)
+        var current = "/"
+        for component in components {
+            let entries: [FileEntry]
+            do { entries = try list(current) }
+            catch let listError as DriveError where listError.code == ENOENT || listError.code == ENOTDIR { return nil }
+            if let exact = entries.first(where: { $0.name == component }) {
+                current = exact.path
+                continue
             }
+            let targetNFC = component.precomposedStringWithCanonicalMapping
+            if let nfcMatch = entries.first(where: { $0.name.precomposedStringWithCanonicalMapping == targetNFC }) {
+                current = nfcMatch.path
+                continue
+            }
+            if caseInsensitive {
+                let folded = targetNFC.lowercased()
+                // Deterministic choice when case-only siblings exist: lexicographically smallest UTF-8 name.
+                let matches = entries
+                    .filter { $0.name.precomposedStringWithCanonicalMapping.lowercased() == folded }
+                    .sorted { $0.name < $1.name }
+                if let first = matches.first {
+                    current = first.path
+                    continue
+                }
+            }
+            return nil
         }
-        return data
+        return current
     }
     private func directoryAllocation(_ url: URL) throws -> Int64 {
         guard let files = FileManager.default.enumerator(at: url, includingPropertiesForKeys: [.isDirectoryKey], options: []) else { return 0 }

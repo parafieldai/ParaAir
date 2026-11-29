@@ -1,6 +1,16 @@
 import Foundation
+#if canImport(AppKit)
 import AppKit
+#endif
+#if canImport(Darwin)
 import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#elseif os(Windows)
+import ucrt
+#endif
 import StreamDriveCore
 #if canImport(FSKit)
 import FSKit
@@ -77,7 +87,7 @@ struct CLISystem {
     /// on 26 its /Volumes helper takes "<name> 2" … when another volume has the name.
     var macOSMajorVersion: () -> Int = { ProcessInfo.processInfo.operatingSystemVersion.majorVersion }
     /// The parent process, so `changes --follow` can stop when whoever started it is gone (it was reparented).
-    var parentProcess: () -> pid_t = { 1 }
+    var parentProcess: () -> Int32 = { 1 }
     /// Whether standard output has no reader any more (a pipe whose read end was closed), so a follower stops without
     /// waiting for its next line to fail.
     var outputClosed: () -> Bool = { false }
@@ -97,23 +107,46 @@ struct CLISystem {
 
     static let live = CLISystem(
         appInfo: { path in
+            #if os(macOS)
             let plist = URL(fileURLWithPath: path).appendingPathComponent("Contents/Info.plist")
             guard let info = NSDictionary(contentsOf: plist) as? [String: Any] else { return nil }
             return AppInfo(bundleID: info["CFBundleIdentifier"] as? String, version: info["CFBundleShortVersionString"] as? String,
                            build: info["CFBundleVersion"] as? String)
+            #else
+            _ = path
+            return nil
+            #endif
         },
-        isRunning: { !NSRunningApplication.runningApplications(withBundleIdentifier: $0).isEmpty },
+        isRunning: { bundleID in
+            #if canImport(AppKit)
+            return !NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).isEmpty
+            #else
+            _ = bundleID
+            return false
+            #endif
+        },
         extensionState: { liveExtensionState(appPath: $0, bundleID: $1) },
         appStateFolders: { bundleID in
+            #if os(macOS)
             guard let defaults = UserDefaults(suiteName: bundleID) else { return [] }
             return [defaults.string(forKey: "selectedStateRoot")].compactMap { $0 } + (defaults.stringArray(forKey: "knownStateRoots") ?? [])
+            #else
+            _ = bundleID
+            return []
+            #endif
         },
         otherAppCopies: { appPath, bundleID in
+            #if canImport(AppKit)
             guard let bundleID else { return [] }
             let registered = NSWorkspace.shared.urlsForApplications(withBundleIdentifier: bundleID).map(\.path)
             return OtherAppCopies.sort(registered: registered, current: appPath, exists: { FileManager.default.fileExists(atPath: $0) }).present
+            #else
+            _ = appPath; _ = bundleID
+            return []
+            #endif
         },
         openExtensionSettings: {
+            #if os(macOS)
             // macOS 27: FSKit's own call. Then (and on macOS 26) the File System Extensions list's own link, which opens
             // it with ParaAir's switch in one click; Login Items & Extensions only if that link doesn't open.
             #if canImport(FSKit)
@@ -127,17 +160,35 @@ struct CLISystem {
                 if exitCode == 0 { return }
             }
             throw DriveError(EIO, "macOS couldn’t open System Settings (exit \(exitCode)). Open \(ExtensionSetupGuidance.location) yourself")
+            #else
+            throw DriveError(ENOTSUP, "File System Extension settings are macOS-only; on Windows install WinFsp and run paraair-winfsp")
+            #endif
         },
         openURL: { appPath, url in
+            #if os(macOS)
             let output = try SystemCommands.run(executable: "/usr/bin/open", arguments: ["-a", appPath, url.absoluteString])
             guard output.exitCode == 0 else { throw DriveError(EIO, "macOS couldn’t open ParaAir (exit \(output.exitCode))") }
+            #else
+            _ = appPath; _ = url
+            throw DriveError(ENOTSUP, "Opening ParaAir by URL is macOS-only")
+            #endif
         },
         mountedVolumes: { MountController.mountedVolumes() },
         sleep: { Thread.sleep(forTimeInterval: $0) },
         refreshFolder: { folder, point in Housekeeping.isParaAirMount(point) && Housekeeping.touchRefreshMarker(in: folder, mountPoint: point) },
-        parentProcess: { getppid() },
+        parentProcess: {
+            #if os(Windows)
+            return 1
+            #else
+            return Int32(getppid())
+            #endif
+        },
         outputClosed: { standardOutputReaderGone() },
-        ignoreBrokenPipe: { _ = signal(SIGPIPE, SIG_IGN) })
+        ignoreBrokenPipe: {
+            #if !os(Windows)
+            _ = signal(SIGPIPE, SIG_IGN)
+            #endif
+        })
 }
 
 private final class ModulesBox: @unchecked Sendable {
@@ -176,6 +227,7 @@ private func liveExtensionState(appPath: String, bundleID: String?) -> String {
 /// Whether standard output is a pipe or socket whose reader has gone: kqueue reports EV_EOF on the write filter once
 /// the read end is closed. A terminal or a file never reports it.
 private func standardOutputReaderGone() -> Bool {
+    #if canImport(Darwin)
     let queue = kqueue()
     guard queue >= 0 else { return false }
     defer { close(queue) }
@@ -185,4 +237,7 @@ private func standardOutputReaderGone() -> Bool {
     var timeout = timespec(tv_sec: 0, tv_nsec: 0)
     guard kevent(queue, &change, 1, &event, 1, &timeout) == 1 else { return false }
     return event.flags & UInt16(EV_EOF) != 0
+    #else
+    return false
+    #endif
 }

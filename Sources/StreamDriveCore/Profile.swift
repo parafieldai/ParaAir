@@ -1,7 +1,24 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+#if canImport(Security)
 import Security
+#endif
+#if canImport(Darwin)
 import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#elseif os(Windows)
+import ucrt
+#endif
+#if canImport(CryptoKit)
 import CryptoKit
+#else
+import Crypto
+#endif
 
 public enum DriveBackendKind: String, Codable, Sendable { case juicefs, local, paraairCloud }
 
@@ -136,7 +153,7 @@ public struct DriveProfile: Codable, Equatable, Sendable {
     }
 
     private static func validateLocalPath(_ value: String, field: String) throws {
-        guard value.hasPrefix("/"), !value.contains("\0") else {
+        guard PlatformFS.isAbsoluteLocalPath(value) else {
             throw DriveError(EINVAL, "The \(field) must be an absolute local path")
         }
     }
@@ -150,13 +167,13 @@ public final class ProfileStore {
         if let configured = environment["STREAMDRIVE_HOME"], !configured.isEmpty {
             return URL(fileURLWithPath: (configured as NSString).expandingTildeInPath).standardizedFileURL
         }
-        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/StreamDrive", isDirectory: true)
+        return PlatformFS.defaultStateRoot(environment: environment)
     }
     public func save(_ profile: DriveProfile, overwrite: Bool = false) throws {
         try profile.validate()
         let directory = root.appendingPathComponent("profiles", isDirectory: true)
         try rejectSymbolicLink(directory)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try PlatformFS.createDirectoryHierarchy(directory)
         let destination = directory.appendingPathComponent(profile.name + ".json")
         try rejectSymbolicLink(destination)
         guard overwrite || !FileManager.default.fileExists(atPath: destination.path) else {
@@ -170,7 +187,7 @@ public final class ProfileStore {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         try encoder.encode(profile).write(to: destination, options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destination.path)
+        try PlatformFS.setPrivatePermissions(destination, mode: 0o600)
     }
 
     public func load(_ name: String) throws -> DriveProfile {
@@ -203,8 +220,7 @@ public final class ProfileStore {
     }
 
     private func rejectSymbolicLink(_ url: URL) throws {
-        var attributes = Darwin.stat()
-        if lstat(url.path, &attributes) == 0, attributes.st_mode & S_IFMT == S_IFLNK {
+        if PlatformFS.isSymbolicLink(url) {
             throw DriveError(ELOOP, "Profile configuration paths cannot be symbolic links")
         }
     }
@@ -215,6 +231,7 @@ public final class ProfileStore {
 /// stdin or environment variables. No method includes a URL in its errors.
 public final class KeychainSecretStore {
     private let service: String
+    #if canImport(Security)
     private let configuration: KeychainAccessConfiguration
     private let client: any KeychainItemClient
     public convenience init(service: String = "dev.streamdrive.metadata") {
@@ -226,9 +243,15 @@ public final class KeychainSecretStore {
         self.client = client
         KeychainInteractionPolicy.disableLegacyUI()
     }
+    #else
+    public init(service: String = "dev.streamdrive.metadata") {
+        self.service = service
+    }
+    #endif
 
     public func metadataURL(for identifier: String) throws -> String {
         try validateIdentifier(identifier)
+        #if canImport(Security)
         var query = try KeychainInteractionPolicy.prepare(item(identifier), configuration: configuration)
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
@@ -240,11 +263,15 @@ public final class KeychainSecretStore {
         KeychainInteractionPolicy.migrateAccessibility(query, key: service + "\0" + identifier, configuration: configuration, client: client)
         try validateSecretURI(uri)
         return uri
+        #else
+        throw DriveError(ENOTSUP, "Metadata Keychain credentials are only supported on macOS")
+        #endif
     }
 
     public func storeMetadataURL(_ uri: String, identifier: String) throws {
         try validateIdentifier(identifier)
         try validateSecretURI(uri)
+        #if canImport(Security)
         let data = Data(uri.utf8)
         var value = try KeychainInteractionPolicy.prepare(item(identifier), configuration: configuration)
         value[kSecValueData as String] = data
@@ -259,10 +286,14 @@ public final class KeychainSecretStore {
         } else if status != errSecSuccess {
             throw KeychainInteractionPolicy.saveFailure(status, "Cannot save metadata credentials in Keychain")
         }
+        #else
+        throw DriveError(ENOTSUP, "Metadata Keychain credentials are only supported on macOS")
+        #endif
     }
 
     public func objectCredentials(for identifier: String) throws -> S3Credentials {
         try validateIdentifier(identifier)
+        #if canImport(Security)
         var query = try KeychainInteractionPolicy.prepare(objectItem(identifier), configuration: configuration)
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
@@ -277,11 +308,15 @@ public final class KeychainSecretStore {
         }
         try value.validate()
         return value
+        #else
+        throw DriveError(ENOTSUP, "Storage Keychain credentials are only supported on macOS")
+        #endif
     }
 
     public func storeObjectCredentials(_ credentials: S3Credentials, identifier: String) throws {
         try validateIdentifier(identifier)
         try credentials.validate()
+        #if canImport(Security)
         let data = try JSONEncoder().encode(credentials)
         var value = try KeychainInteractionPolicy.prepare(objectItem(identifier), configuration: configuration)
         value[kSecValueData as String] = data
@@ -296,8 +331,12 @@ public final class KeychainSecretStore {
         } else if status != errSecSuccess {
             throw KeychainInteractionPolicy.saveFailure(status, "Cannot save storage credentials in Keychain")
         }
+        #else
+        throw DriveError(ENOTSUP, "Storage Keychain credentials are only supported on macOS")
+        #endif
     }
 
+    #if canImport(Security)
     private func objectItem(_ identifier: String) -> [String: Any] {
         [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service + ".s3", kSecAttrAccount as String: identifier]
     }
@@ -305,6 +344,7 @@ public final class KeychainSecretStore {
     private func item(_ identifier: String) -> [String: Any] {
         [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: identifier]
     }
+    #endif
     private func validateIdentifier(_ identifier: String) throws {
         guard !identifier.isEmpty, identifier.utf8.count <= 256, !identifier.contains("\0") else {
             throw DriveError(EINVAL, "Invalid Keychain credential identifier")
@@ -505,14 +545,14 @@ private enum ProfileStateBinding {
                                   localRoot: profile.localRoot, credentialID: profile.credentialID, objectCredentialID: profile.objectCredentialID, connectionID: profile.connectionID,
                                   cloudIssuer: profile.cloudIssuer, cloudDriveID: profile.cloudDriveID)
         if let local = profile.localRoot {
-            let resolved = URL(fileURLWithPath: local).resolvingSymlinksInPath().path
-            var attributes = Darwin.stat()
-            guard lstat(resolved, &attributes) == 0, attributes.st_mode & S_IFMT == S_IFDIR else {
+            let resolvedURL = URL(fileURLWithPath: local).resolvingSymlinksInPath()
+            let resolved = resolvedURL.path
+            guard let attributes = try? PlatformFS.lstatInfo(resolvedURL), attributes.isDirectory else {
                 throw DriveError(ENOENT, "Explicit fixture directory is unavailable")
             }
             value.localRoot = resolved
-            value.localDevice = UInt64(attributes.st_dev)
-            value.localInode = UInt64(attributes.st_ino)
+            value.localDevice = attributes.device
+            value.localInode = attributes.inode
         }
         let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
         let digest = SHA256.hash(data: try encoder.encode(value)).map { String(format: "%02x", $0) }.joined()

@@ -1,6 +1,16 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+#if canImport(Darwin)
 import Darwin
-import os
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#elseif os(Windows)
+import ucrt
+#endif
 
 /// The sign-in path shared by the app and the end-to-end tests: loopback PKCE,
 /// `/v1/me`, choice of state folder, account record and drive list.
@@ -95,14 +105,14 @@ public enum ParaAirCloudSignIn {
         }
     }
 
-    private static let log = Logger(subsystem: "dev.streamdrive.cloud", category: "sign-in")
+    private static let log = PlatformLogger(subsystem: "dev.streamdrive.cloud", category: "sign-in")
 
     /// Runs one step after the browser part of sign-in, and logs which one failed (no account details or tokens), so a
     /// failure names its step: client, account (`/v1/me`), folder, save or drives.
     private static func step<T>(_ name: StaticString, _ body: () throws -> T) throws -> T {
         do { return try body() }
         catch {
-            log.error("sign-in step \(name, privacy: .public) failed errno \((error as? DriveError)?.code ?? -1, privacy: .public): \((error as? DriveError)?.message ?? "\(type(of: error))", privacy: .public)")
+            log.error("sign-in step \(name) failed errno \((error as? DriveError)?.code ?? -1): \((error as? DriveError)?.message ?? "\(type(of: error))")")
             throw error
         }
     }

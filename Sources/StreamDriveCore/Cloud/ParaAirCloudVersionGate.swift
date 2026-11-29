@@ -1,5 +1,4 @@
 import Foundation
-import os
 
 /// What ParaAir Cloud last said about this version of ParaAir (contract README "Client versions"): 426
 /// `client_too_old` when the app is older than the service's `MIN_CLIENT_VERSION` (every call under /v1 but
@@ -36,7 +35,7 @@ public final class ParaAirCloudVersionGate: @unchecked Sendable {
     private let now: () -> Date
     /// By origin, then scope: when the next call may go out to ask again.
     private var refused: [String: [Scope: Date]] = [:]
-    private static let logger = Logger(subsystem: "dev.streamdrive.cloud", category: "version")
+    private static let logger = PlatformLogger(subsystem: "dev.streamdrive.cloud", category: "version")
 
     init(now: @escaping () -> Date = { Date() }) { self.now = now }
 
@@ -98,9 +97,9 @@ public final class ParaAirCloudVersionGate: @unchecked Sendable {
         }
         guard changed else { return }
         if status == 426 {
-            Self.logger.error("ParaAir Cloud refuses mac/\(ParaAirCloudConfiguration.clientVersion, privacy: .public) for \(scope.rawValue, privacy: .public) calls; asking again every \(Int(self.recheckInterval), privacy: .public) s")
+            Self.logger.error("ParaAir Cloud refuses \(ParaAirCloudConfiguration.clientPlatform)/\(ParaAirCloudConfiguration.clientVersion) for \(scope.rawValue) calls; asking again every \(Int(self.recheckInterval)) s")
         } else {
-            Self.logger.notice("ParaAir Cloud accepts mac/\(ParaAirCloudConfiguration.clientVersion, privacy: .public) again for \(scope.rawValue, privacy: .public) calls")
+            Self.logger.notice("ParaAir Cloud accepts \(ParaAirCloudConfiguration.clientPlatform)/\(ParaAirCloudConfiguration.clientVersion) again for \(scope.rawValue) calls")
         }
         NotificationCenter.default.post(name: Self.didChange, object: self)
     }

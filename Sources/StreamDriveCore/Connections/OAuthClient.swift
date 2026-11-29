@@ -1,6 +1,12 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+#if canImport(CryptoKit)
 import CryptoKit
-import Security
+#else
+import Crypto
+#endif
 
 public actor OAuthClient {
     public let configuration: OAuthConfiguration
@@ -108,7 +114,7 @@ enum OAuthTokenResponse {
         guard object["refresh_token"] == nil || (refresh != nil && !refresh!.isEmpty && refresh!.utf8.count <= 65536) else { throw OAuthError.invalidTokenResponse }
         var expiry: Date?
         if let value = object["expires_in"] {
-            guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+            guard let number = PlatformJSON.nonBooleanNumber(value),
                   number.doubleValue.isFinite, number.doubleValue > 0, number.doubleValue <= 315_360_000 else { throw OAuthError.invalidTokenResponse }
             expiry = now.addingTimeInterval(number.doubleValue)
         }
@@ -142,8 +148,7 @@ func oauthFormBody(_ fields: [String: String]) -> Data {
 }
 
 private func randomURLSafe() throws -> String {
-    var bytes = [UInt8](repeating: 0, count: 32)
-    guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else { throw OAuthError.requestFailed }
+    guard let bytes = try? PlatformFS.randomBytes(32) else { throw OAuthError.requestFailed }
     return Data(bytes).oauthBase64URL
 }
 private func oauthConstantTimeEqual(_ a: String, _ b: String) -> Bool {

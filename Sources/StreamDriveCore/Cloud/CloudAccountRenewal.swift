@@ -1,5 +1,16 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+#if canImport(Darwin)
 import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#elseif os(Windows)
+import ucrt
+#endif
 
 /// The app's proactive refresh for every signed-in ParaAir Cloud account of a state
 /// folder. The extension and the CLI refresh only on demand (spec 3.5).

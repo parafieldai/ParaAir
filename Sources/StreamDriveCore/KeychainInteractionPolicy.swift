@@ -1,4 +1,5 @@
 import Foundation
+#if canImport(Security) && canImport(LocalAuthentication)
 import Security
 import LocalAuthentication
 
@@ -125,3 +126,4 @@ enum KeychainInteractionPolicy {
         return query
     }
 }
+#endif

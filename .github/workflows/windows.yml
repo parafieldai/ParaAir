@@ -1,0 +1,113 @@
+# ParaAir Windows CI: builds StreamDriveCore, StreamDriveWinFsp, paraair, and paraair-winfsp
+# on windows-latest with WinFsp 2.2, Swift 6.4.3, and SQLite3, runs StreamDriveWinFspTests,
+# and uploads a self-contained downloadable ZIP artifact.
+#
+# Security model matches .github/workflows/ci.yml:
+# - pull_request + push to main only, contents: read, persist-credentials: false
+# - uses only repository-allowed GitHub-owned actions pinned to full commit SHAs
+name: Windows
+
+on:
+  pull_request:
+    paths:
+      - "Package.swift"
+      - "Sources/**"
+      - "Tests/StreamDriveWinFspTests/**"
+      - "contract/**"
+      - "scripts/windows/**"
+      - "windows/**"
+      - ".github/workflows/windows.yml"
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  windows-build:
+    name: windows-x64
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install WinFsp 2.2 SDK (Core + Developer features)
+        shell: pwsh
+        run: |
+          $url = "https://github.com/winfsp/winfsp/releases/download/v2.2/winfsp-2.2.26323.msi"
+          $msi = Join-Path $env:RUNNER_TEMP "winfsp.msi"
+          $log = Join-Path $env:RUNNER_TEMP "winfsp-install.log"
+          Invoke-WebRequest -Uri $url -OutFile $msi -UseBasicParsing
+          $proc = Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /qn /norestart INSTALLLEVEL=1000 /l*v `"$log`"" -Wait -PassThru
+          if ($proc.ExitCode -ne 0 -and $proc.ExitCode -ne 3010) {
+            if (Test-Path $log) { Get-Content $log -Tail 80 | Out-Host }
+            throw "WinFsp install failed with exit code $($proc.ExitCode)"
+          }
+          $header = "${env:ProgramFiles(x86)}\WinFsp\inc\winfsp\winfsp.h"
+          if (-not (Test-Path $header)) {
+            throw "WinFsp SDK header missing after install: $header"
+          }
+          Write-Host "WinFsp SDK installed: $header"
+
+      - name: Install Swift 6.4.3 toolchain for Windows
+        shell: pwsh
+        run: |
+          $url = "https://download.swift.org/swift-6.4.3-release/windows10/swift-6.4.3-RELEASE/swift-6.4.3-RELEASE-windows10.exe"
+          $installer = Join-Path $env:RUNNER_TEMP "swift-installer.exe"
+          Invoke-WebRequest -Uri $url -OutFile $installer -UseBasicParsing
+          $proc = Start-Process -FilePath $installer -ArgumentList "/quiet" -Wait -PassThru
+          if ($proc.ExitCode -ne 0 -and $proc.ExitCode -ne 3010) {
+            throw "Swift installer failed with exit code $($proc.ExitCode)"
+          }
+          $swiftRoots = @(
+            "${env:LOCALAPPDATA}\Programs\Swift",
+            "C:\Program Files\Swift",
+            "C:\Library\Developer"
+          ) | Where-Object { Test-Path $_ }
+          foreach ($root in $swiftRoots) {
+            Get-ChildItem -Path $root -Recurse -Filter "swift.exe" -ErrorAction SilentlyContinue | ForEach-Object {
+              $binDir = $_.DirectoryName
+              Write-Host "Adding Swift bin dir to PATH: $binDir"
+              $binDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+              $env:PATH = "$binDir;$env:PATH"
+            }
+            Get-ChildItem -Path $root -Recurse -Directory -Filter "Windows.sdk" -ErrorAction SilentlyContinue | Select-Object -First 1 | ForEach-Object {
+              Write-Host "Setting SDKROOT=$($_.FullName)"
+              "SDKROOT=$($_.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            }
+            Get-ChildItem -Path (Join-Path $root "Runtimes") -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 1 | ForEach-Object {
+              $rtBin = Join-Path $_.FullName "usr\bin"
+              if (Test-Path $rtBin) {
+                Write-Host "Adding Swift runtime dir to PATH: $rtBin"
+                $rtBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+              }
+            }
+          }
+          & swift --version
+
+      - name: Build and test ParaAir for Windows
+        shell: pwsh
+        run: |
+          pwsh -File scripts/windows/build.ps1 -Configuration debug -Test
+
+      - name: Package self-contained Windows build
+        shell: pwsh
+        run: |
+          $shortSha = $env:GITHUB_SHA.Substring(0, 7)
+          pwsh -File scripts/windows/package.ps1 -Version "0.1.0-ci.$shortSha"
+
+      - name: Upload Windows portable build artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: paraair-windows-x64
+          path: |
+            .build-windows/dist/*.zip
+            .build-windows/dist/*.sha256
+          retention-days: 14

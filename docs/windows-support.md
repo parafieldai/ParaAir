@@ -1,0 +1,79 @@
+# ParaAir on Windows (WinFsp Streaming Drive)
+
+Last updated: 2026-11-29
+
+ParaAir for Windows reuses the shared Swift `StreamDriveCore` engine (1 MiB/4 MiB block cache, durable SQLite write journal, background chunked uploader, conflict handling, change feed) and pairs it with a thin Windows WinFsp filesystem shell (`StreamDriveWinFsp` + `CWinFspBridge` + `paraair-winfsp`).
+
+## Architecture
+
+| Component | Path | Responsibility |
+|---|---|---|
+| Portable core & platform layer | `Sources/StreamDriveCore/Platform/` | Isolates OS primitives across macOS, Windows, and Linux: Win32 durable file I/O (`FlushFileBuffers`, `MoveFileExW`), `LockFileEx` cross-process locks, Windows Credential Manager + DPAPI vault (`WindowsCredentialVault`), WinSock2 loopback PKCE OAuth server, `BCryptGenRandom`, `swift-crypto`, `FoundationNetworking`. |
+| WinFsp C bridge | `Sources/CWinFspBridge/` | Thin C-ABI shim over `<winfsp/winfsp.h>` (`FspLoad`, `FspFileSystemCreate`, `FspFileSystemStartDispatcher`, `FspFileSystemNotify`, `FspServiceCreate`/`FspServiceLoop`, SDDL security descriptors). Compiles as a stub on macOS/Linux so Swift targets and unit tests build everywhere. |
+| WinFsp filesystem shell | `Sources/StreamDriveWinFsp/` | `WinFspVolume` (bounded byte-range streaming reads, journaled writes, constrained paging writes, `SetAllocationSize` vs `SetEndOfFile`, three-phase delete, rename + replace-if-exists, directory pagination), `WindowsNameMapping` (SFM PUA bijection, reserved DOS device names, case-conflict disambiguation, NFC normalization), `WindowsErrorMap` (contract-verified NTSTATUS table), `WindowsTime` (FILETIME conversion). |
+| Windows mount CLI / service | `Sources/StreamDriveWinFspCLI/` | `paraair-winfsp` executable (`mount`, `service`, `status`, `notice`, `version`). Supports both interactive console runs and Windows Service / WinFsp.Launcher hosting. |
+| NTSTATUS error contract | `contract/paraair-cloud-v1/errors-ntstatus.json` | Maps every POSIX errno in `errors.json` to its Windows NTSTATUS code, verified by `scripts/check-contract.mjs` and `StreamDriveWinFspTests`. |
+
+## Prerequisites (Windows 10/11 x64 or ARM64)
+
+1. **Swift 6.4+ for Windows** (`winget install Swift.Toolchain`) with Visual Studio Build Tools (C++ workload).
+2. **WinFsp 2.x** installed with both **Core** and **Developer** features from https://winfsp.dev/rel/.
+3. **SQLite3** (automatically fetched and compiled from the official amalgamation by `scripts/windows/build.ps1` unless `-SqliteDir` is provided).
+
+## Quick start (pre-built Windows alpha download)
+
+Download `ParaAir-<version>-windows-x64.zip` (portable, includes Swift runtime DLLs) or `ParaAir-<version>-windows-x64.msi` from GitHub Releases (produced by `.github/workflows/windows-release.yml`):
+
+```powershell
+# 1. Install WinFsp 2.2 (winfsp-2.2.26323.msi from https://github.com/winfsp/winfsp/releases/tag/v2.2)
+
+# 2. Sign in to ParaAir Cloud (opens default browser, saves tokens in Windows Credential Manager)
+paraair-winfsp sign-in
+
+# 3. If you have multiple drives, attach one by ID:
+paraair-winfsp attach --drive <drive-id>
+
+# 4. Mount your streaming drive (assign drive letter P: in disk mode)
+paraair-winfsp mount --profile my-drive --mount-point P:
+
+# Automatic free drive letter (Z: downward) in network-drive mode
+paraair-winfsp mount --profile my-drive --mount-point * --network --volume-prefix \paraair\my-drive
+
+# Run under Windows Service Control Manager / WinFsp.Launcher
+paraair-winfsp service --profile my-drive --mount-point P:
+```
+
+## Building and running from source on Windows
+
+```powershell
+# Build and run StreamDriveWinFspTests
+pwsh -File scripts/windows/build.ps1 -Configuration debug -Test
+
+# Stage self-contained portable ZIP + SHA-256 (add -BuildMsi if WiX v4/v5 is installed)
+pwsh -File scripts/windows/package.ps1 -Version 0.1.0-win-alpha.1 -BuildMsi
+```
+
+## Service-side compatibility & follow-ups (`ParaAir/cloud`)
+
+For immediate alpha compatibility with live `https://cloud.parafield.ai`, Windows builds default to `clientID = "paraair-macos"` and omit `X-ParaAir-Client` (both accepted by the live service today). Once `ParaAir/cloud` deploys dedicated Windows support:
+
+1. **`X-ParaAir-Client` header**: Update `checkClient` in `ParaAir/cloud` (`src/index.ts`) to accept `win/<version>` and `win/dev` alongside `mac/<version>` (with its own version floor). Override on Windows with `PARAAIR_CLOUD_CLIENT_HEADER=win/<version>` until made default.
+2. **OAuth client ID**: Allow public PKCE client `paraair-windows` alongside `paraair-macos` in `src/auth/tokens.ts` and `src/auth/oauth.ts`. Override with `PARAAIR_CLOUD_CLIENT_ID=paraair-windows`.
+3. **Shared-workspace portable names & timestamps**: Add case-folded sibling uniqueness (`name_fold`) for new team drives and accept optional client modification times on upload commit so Explorer/robocopy preserve timestamps.
+
+## WinFsp FLOSS licence compliance
+
+WinFsp is licensed under GPLv3 with a FLOSS exception. Because ParaAir is Apache-2.0 and ships no proprietary components linked with WinFsp, ParaAir qualifies for the FLOSS exception provided that:
+
+- User-facing UI/CLI (`paraair-winfsp notice`) and documentation (`windows/THIRD-PARTY-NOTICES-WINDOWS.md`) display the WinFsp copyright notice and https://github.com/winfsp/winfsp.
+- Any installer redistributing WinFsp chains the unmodified official WinFsp MSI.
+
+## Live Windows runtime verification checklist
+
+Verified locally on macOS via `swift test` (unit + contract + C-ABI callback round-trips); still requires live verification on a Windows 11 machine with WinFsp 2.x installed:
+
+1. Run `pwsh -File scripts/windows/build.ps1 -Test` on Windows 11 (x64 and ARM64) to verify WinSDK, WinSock2, CredReadW/DPAPI, SQLite3, and WinFsp linking.
+2. Mount a ParaAir Cloud drive via `paraair-winfsp mount` in both disk mode and `--network` mode.
+3. Play and seek a multi-gigabyte video in VLC and Media Player while measuring bytes fetched (confirm Defender real-time scanning and Explorer thumbnails do not force whole-file hydration).
+4. Open, edit, and save Word/Excel files (verifying temporary file + rename + `~$` owner file stay clean and sync to macOS).
+5. Verify remote changes from macOS trigger `FspFileSystemNotify` refreshes in Windows Explorer.

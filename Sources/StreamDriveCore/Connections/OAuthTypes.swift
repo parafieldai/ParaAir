@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 
 public enum OAuthError: Error, Equatable, LocalizedError, Sendable {
     case invalidConfiguration, invalidCallback, expired, cancelled, noPendingAuthorization

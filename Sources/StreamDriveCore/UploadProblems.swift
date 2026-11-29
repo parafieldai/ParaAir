@@ -1,5 +1,13 @@
 import Foundation
+#if canImport(Darwin)
 import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#elseif os(Windows)
+import ucrt
+#endif
 
 /// When a file's failed uploads stop looking like a passing blip: after `minFailures`
 /// attempts, or once it has kept failing for `minDurationNanoseconds`. Background retries

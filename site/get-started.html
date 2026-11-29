@@ -59,20 +59,24 @@
       <section class="stop" id="download" aria-labelledby="stop-download">
         <h2 class="stop-name" id="stop-download"><span class="stop-pieces" aria-hidden="true" data-land><svg class="stop-glider" viewBox="0 0 454 460"><polygon class="mark-a" points="0,150 454,0 316,298 244,208"/><polygon class="mark-b" points="244,208 316,298 156,460 168,256"/></svg><i class="on now"></i><i></i><i></i><i></i><i></i></span>Download ParaAir</h2>
         <div class="stop-desc">
-          <p>The app that puts your storage in Finder. Open the disk image and drag ParaAir to&nbsp;Applications.</p>
+          <p data-os="mac">The app that puts your storage in Finder. Open the disk image and drag ParaAir to&nbsp;Applications.</p>
+          <p data-os="windows" hidden>Install <a href="https://github.com/winfsp/winfsp/releases/tag/v2.2">WinFsp&nbsp;2.2</a> first, then run the Windows MSI installer (or extract the portable&nbsp;ZIP).</p>
         </div>
         <div class="stop-action">
-          <a class="cta" data-release-download href="https://github.com/parafieldai/ParaAir/releases/download/v0.1.0-alpha.14/ParaAir-0.1.0-alpha.14.dmg">Download for Mac</a>
-          <p class="requires"><span data-release-label>0.1.0&nbsp;alpha&nbsp;14</span> · <span data-release-size>56&nbsp;MB</span> · <a data-release-notes href="https://github.com/parafieldai/ParaAir/releases/tag/v0.1.0-alpha.14">Release&nbsp;notes</a></p>
-          <p class="requires">Apple&nbsp;Silicon · macOS&nbsp;26&nbsp;or&nbsp;later</p>
+          <a class="cta" data-release-download data-win-download="https://github.com/parafieldai/ParaAir/releases/download/v0.1.0-win-alpha.1/ParaAir-0.1.0-win-alpha.1-windows-x64.msi" href="https://github.com/parafieldai/ParaAir/releases/download/v0.1.0-alpha.14/ParaAir-0.1.0-alpha.14.dmg"><span data-release-button-label>Download for Mac</span></a>
+          <p class="requires" data-os="mac"><span data-release-label>0.1.0&nbsp;alpha&nbsp;14</span> · <span data-release-size>56&nbsp;MB</span> · <a data-release-notes href="https://github.com/parafieldai/ParaAir/releases/tag/v0.1.0-alpha.14">Release&nbsp;notes</a></p>
+          <p class="requires" data-os="mac">Apple&nbsp;Silicon · macOS&nbsp;26&nbsp;or&nbsp;later · <button type="button" class="os-switch" data-os-switch="windows">Windows</button></p>
+          <p class="requires" data-os="windows" hidden><span data-win-label>0.1.0&nbsp;win&nbsp;alpha&nbsp;1</span> · <a data-win-zip href="https://github.com/parafieldai/ParaAir/releases/download/v0.1.0-win-alpha.1/ParaAir-0.1.0-win-alpha.1-windows-x64.zip">Portable&nbsp;ZIP</a> · <a data-win-notes href="https://github.com/parafieldai/ParaAir/releases/tag/v0.1.0-win-alpha.1">Release&nbsp;notes</a></p>
+          <p class="requires" data-os="windows" hidden>Windows&nbsp;10/11&nbsp;(x64) · Requires&nbsp;<a href="https://github.com/winfsp/winfsp/releases/tag/v2.2">WinFsp&nbsp;2.2</a> · <button type="button" class="os-switch" data-os-switch="mac">Mac</button></p>
         </div>
       </section>
 
       <section class="stop" aria-labelledby="stop-allow">
         <h2 class="stop-name" id="stop-allow"><span class="stop-pieces" aria-hidden="true" data-land><svg class="stop-glider" viewBox="0 0 454 460"><polygon class="mark-a" points="0,150 454,0 316,298 244,208"/><polygon class="mark-b" points="244,208 316,298 156,460 168,256"/></svg><i class="on"></i><i class="on now"></i><i></i><i></i><i></i></span>Turn on its drive</h2>
         <div class="stop-desc">
-          <p>Open ParaAir and choose <strong>Open System Settings</strong>. In General, Login Items &amp; Extensions, choose By Category, then File System Extensions, and turn on <strong>ParaAir file&nbsp;system</strong>.</p>
-          <p>On macOS&nbsp;26, ParaAir also asks once to turn it on under <strong>App Background Activity</strong> on the same page, so it can put your drive in Finder. Choose <strong>Open Login Items</strong> in ParaAir to go&nbsp;there.</p>
+          <p data-os="mac">Open ParaAir and choose <strong>Open System Settings</strong>. In General, Login Items &amp; Extensions, choose By Category, then File System Extensions, and turn on <strong>ParaAir file&nbsp;system</strong>.</p>
+          <p data-os="mac">On macOS&nbsp;26, ParaAir also asks once to turn it on under <strong>App Background Activity</strong> on the same page, so it can put your drive in Finder. Choose <strong>Open Login Items</strong> in ParaAir to go&nbsp;there.</p>
+          <p data-os="windows" hidden>Open PowerShell and run <code>paraair-winfsp sign-in</code> to sign in through your browser and attach your drive, then mount it with <code>paraair-winfsp mount --profile &lt;name&gt; --mount-point&nbsp;P:</code>.</p>
         </div>
       </section>
 
@@ -117,5 +121,6 @@
 
   <script src="motion.js" defer></script>
   <script src="signup.js" defer></script>
+  <script src="download.js" defer></script>
 </body>
 </html>

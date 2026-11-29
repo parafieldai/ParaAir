@@ -43,7 +43,7 @@ import xml.etree.ElementTree as ET
 
 ORIGIN = "https://paraair.parafield.ai"
 HOST = urlsplit(ORIGIN).netloc
-REQUIRED = ["index.html", "pricing.html", "get-started.html", "styles.css", "motion.js", "signup.js", "home.css", "home.js",
+REQUIRED = ["index.html", "pricing.html", "get-started.html", "styles.css", "motion.js", "signup.js", "download.js", "home.css", "home.js",
             "story.js", "hero.css", "hero.js", "pricing.css", "fonts/fredoka-latin.woff2", "fonts/fredoka-latin-ext.woff2", "_headers",
             "favicon.ico", "og-card.png", "robots.txt", "sitemap.xml", ".well-known/security.txt"]
 EM_DASH = "—"  # em dash
@@ -264,7 +264,7 @@ def main(argv):
         page.close()
         pages[path.resolve()] = page
         problems += page.problems
-    for name in ("motion.js", "signup.js", "styles.css", "home.css", "home.js", "story.js", "hero.css", "pricing.css"):
+    for name in ("motion.js", "signup.js", "download.js", "styles.css", "home.css", "home.js", "story.js", "hero.css", "pricing.css"):
         for number, line in enumerate((site / name).read_text(encoding="utf-8").splitlines(), 1):
             if EM_DASH in line:
                 problems.append("%s:%d: em dash" % (name, number))

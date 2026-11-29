@@ -1,5 +1,16 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+#if canImport(Darwin)
 import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#elseif os(Windows)
+import ucrt
+#endif
 
 /// Exactly the error table of `contract/paraair-cloud-v1/errors.json` (spec 2.3).
 public enum ParaAirCloudErrorCode: String, CaseIterable, Sendable {
@@ -154,7 +165,7 @@ enum ParaAirCloudErrorMap {
            let error = object["error"] as? [String: Any] {
             if let raw = error["code"] as? String, let known = ParaAirCloudErrorCode(rawValue: raw), known.httpStatus == status { code = known }
             missing = (error["missing"] as? [String] ?? []).filter(isSHA256)
-            if let value = error["retryAfterSeconds"] as? NSNumber, CFGetTypeID(value) != CFBooleanGetTypeID() { retry = retrySeconds(value.doubleValue) }
+            if let value = error["retryAfterSeconds"].flatMap(PlatformJSON.nonBooleanNumber) { retry = retrySeconds(value.doubleValue) }
         }
         if retry == nil, let header = headers.first(where: { $0.key.lowercased() == "retry-after" })?.value,
            header.utf8.count <= 32, header.utf8.allSatisfy({ (48...57).contains($0) }), let seconds = Double(header) {

@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 
 /// Secrets are encoded only for the caller's Keychain storage, never a drive profile.
 public struct AWSAccessSession: Codable, Sendable, CustomStringConvertible, CustomDebugStringConvertible {

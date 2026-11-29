@@ -1,5 +1,13 @@
 import Foundation
+#if canImport(Darwin)
 import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#elseif os(Windows)
+import ucrt
+#endif
 
 /// Creates or attaches the one ParaAir Cloud drive of a state folder.
 public enum CloudDriveSetup {
@@ -7,14 +15,14 @@ public enum CloudDriveSetup {
     public static let defaultFinderName = "ParaAir Cloud"
     static let pendingFile = "cloud-pending-drive.json"
 
-    /// `<home>/Library/Application Support/ParaAir/Cloud Drives/<accountID>/`
+    /// `<appSupport>/ParaAir/Cloud Drives/<accountID>/`
     public static func defaultStateRoot(accountID: String, home: URL = FileManager.default.homeDirectoryForCurrentUser) -> URL {
         cloudDrivesFolder(home: home).appendingPathComponent(accountID, isDirectory: true)
     }
-    /// `<home>/Library/Application Support/ParaAir/Cloud Drives`: the app's sign-ins and the CLI's extra drives make
+    /// `<appSupport>/ParaAir/Cloud Drives`: the app's sign-ins and the CLI's extra drives make
     /// their state folders here.
     public static func cloudDrivesFolder(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> URL {
-        home.appendingPathComponent("Library/Application Support/ParaAir/Cloud Drives", isDirectory: true)
+        PlatformFS.defaultCloudDrivesFolder(home: home)
     }
 
     /// A new, empty state folder for one more drive of `account`, signed in in another folder: `Cloud Drives/<uuid>/`
@@ -23,9 +31,9 @@ public enum CloudDriveSetup {
     public static func newStateRoot(sharing account: CloudAccount, vault: any ConnectionVault,
                                     home: URL = FileManager.default.homeDirectoryForCurrentUser) throws -> URL {
         let parent = cloudDrivesFolder(home: home)
-        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try PlatformFS.createDirectoryHierarchy(parent)
         let root = parent.appendingPathComponent(UUID().uuidString.lowercased(), isDirectory: true)
-        guard Darwin.mkdir(root.path, 0o700) == 0 else { throw DriveError(errno, "Couldn’t make a state folder for the drive") }
+        try PlatformFS.createDirectoryPrivate(root)
         do { try CloudAccountStore(root: root).share(account, vault: vault) }
         catch { try? FileManager.default.removeItem(at: root); throw error }
         return root.standardizedFileURL
@@ -33,7 +41,7 @@ public enum CloudDriveSetup {
 
     /// The drive of a state folder another app asks ParaAir to learn (a mount request for a folder it doesn't know yet),
     /// or an error saying why not. Only what the paraair CLI makes qualifies, never a folder a web page could have put
-    /// on this Mac: a real folder (no link) directly inside "Cloud Drives", owned by this user, holding exactly one valid
+    /// on this machine: a real folder (no link) directly inside "Cloud Drives", owned by this user, holding exactly one valid
     /// ParaAir Cloud profile, whose account record there is signed in and is the same sign-in (id, issuer and binding)
     /// as one in a folder ParaAir already knows.
     public static func adoptableProfile(_ folder: URL, knownRoots: [URL], home: URL = FileManager.default.homeDirectoryForCurrentUser) throws -> DriveProfile {
@@ -41,8 +49,7 @@ public enum CloudDriveSetup {
         let root = folder.standardizedFileURL, parent = cloudDrivesFolder(home: home).standardizedFileURL
         guard root.deletingLastPathComponent().standardizedFileURL.path == parent.path else { throw refused("it isn’t a ParaAir Cloud Drives folder") }
         for url in [parent, root] {
-            var info = Darwin.stat()
-            guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR, info.st_uid == getuid() else {
+            guard PlatformFS.isDirectoryOwnedByCurrentUser(url) else {
                 throw refused("it isn’t a folder of this user")
             }
         }
@@ -127,8 +134,7 @@ public enum CloudDriveSetup {
     private struct PendingDrive: Codable { var idempotencyKey: UUID; var workspaceID: String; var name: String }
 
     private static func loadPending(_ file: URL) -> PendingDrive? {
-        var s = Darwin.stat()
-        guard lstat(file.path, &s) == 0, s.st_mode & S_IFMT == S_IFREG, s.st_size <= 4096,
+        guard let info = try? PlatformFS.lstatInfo(file), info.isRegular, info.size <= 4096,
               let data = try? Data(contentsOf: file) else { return nil }
         return try? JSONDecoder().decode(PendingDrive.self, from: data)
     }

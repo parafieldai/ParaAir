@@ -1,6 +1,18 @@
 import Foundation
+#if canImport(CryptoKit)
 import CryptoKit
+#else
+import Crypto
+#endif
+#if canImport(Darwin)
 import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#elseif os(Windows)
+import ucrt
+#endif
 
 extension StorageConnection {
     /// Nonsecret, exact storage address checked against the JuiceFS format before credentials are used.
@@ -266,9 +278,17 @@ public enum ConnectedDrive {
         let owner = try DriveOwner.load(directory: Engine.stateDirectory(profileName: name, stateRoot: stateRoot), driveName: finderName ?? name)
         if !takeOver, let current = try JuiceFSBackend.driveOwner(libraryURL: libraryURL, connection: record, secrets: secrets, volume: volume),
            current.id != owner.id, now.timeIntervalSince(current.at) < ownerActiveSeconds {
+            let seen: String
+            #if canImport(Darwin)
             let formatter = RelativeDateTimeFormatter()
             formatter.unitsStyle = .full
-            let seen = formatter.localizedString(for: min(current.at, now), relativeTo: now)
+            seen = formatter.localizedString(for: min(current.at, now), relativeTo: now)
+            #else
+            let seconds = max(0, Int(now.timeIntervalSince(min(current.at, now))))
+            if seconds < 60 { seen = "\(seconds) seconds ago" }
+            else if seconds < 3600 { seen = "\(seconds / 60) minutes ago" }
+            else { seen = "\(seconds / 3600) hours ago" }
+            #endif
             // A Mac that lost its state folder has a new owner ID but the same name.
             let thisMac = current.name == owner.name ? " If that is this Mac, whose ParaAir state was lost, taking it over is safe." : ""
             throw DriveError(EBUSY, "\(current.name) used this drive \(seen). Quit ParaAir there first, or take the drive over: "

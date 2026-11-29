@@ -1,6 +1,18 @@
 import Foundation
+#if canImport(CryptoKit)
 import CryptoKit
+#else
+import Crypto
+#endif
+#if canImport(Darwin)
 import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#elseif os(Windows)
+import ucrt
+#endif
 
 public enum CloudAccountState: String, Codable, Sendable { case signedIn, signedOut }
 
@@ -43,20 +55,20 @@ public struct CloudAccount: Codable, Equatable, Identifiable, Sendable {
 
 public final class CloudAccountStore: @unchecked Sendable {
     public static let keychainService = "dev.streamdrive.cloud"
-    public static var liveVault: any ConnectionVault { KeychainConnectionVault(service: keychainService) }
+    public static var liveVault: any ConnectionVault { PlatformVault.live(service: keychainService) }
     public let root: URL
     public init(root: URL) { self.root = root.standardizedFileURL }
     var directory: URL { root.appendingPathComponent("cloud-accounts", isDirectory: true) }
     public var lockURL: URL { directory.appendingPathComponent(".lock") }
 
     private func check(_ url: URL, directory: Bool) throws {
-        var s = Darwin.stat()
-        if lstat(url.path, &s) == 0 {
-            guard s.st_mode & S_IFMT == (directory ? S_IFDIR : S_IFREG) else {
+        if let info = try PlatformFS.lstatInfo(url) {
+            let matches = directory ? info.isDirectory : info.isRegular
+            guard matches && !info.isSymlink else {
                 throw DriveError(EACCES, "Account state cannot use symbolic links or special files")
             }
-            if !directory && s.st_size > 65536 { throw DriveError(EINVAL, "Account record exceeds the permitted size") }
-        } else if errno != ENOENT { throw DriveError(errno, "Cannot access account state") }
+            if !directory && info.size > 65536 { throw DriveError(EINVAL, "Account record exceeds the permitted size") }
+        }
     }
     private func file(_ id: String) -> URL { directory.appendingPathComponent(id + ".json") }
     private func write(_ account: CloudAccount) throws {

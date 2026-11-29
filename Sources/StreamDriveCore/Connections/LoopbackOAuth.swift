@@ -1,5 +1,10 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+#if canImport(Network)
 import Network
+#endif
 
 /// Starts the IPv4 loopback listener before opening the browser. Port zero selects an ephemeral port;
 /// a registered fixed port is respected exactly. Cancelling the caller closes the listener.
@@ -7,7 +12,11 @@ public func runLoopbackOAuth(configuration: OAuthConfiguration, timeout: TimeInt
                              transport: any OAuthTransport = URLSessionOAuthTransport(),
                              openAuthorizationURL: @escaping @Sendable (URL) async throws -> Void) async throws -> OAuthTokens {
     guard timeout.isFinite, timeout > 0, timeout <= 900 else { throw OAuthError.invalidConfiguration }
+    #if canImport(Network)
     let listener = LoopbackOAuthListener(redirectURI: configuration.redirectURI, timeout: timeout)
+    #else
+    let listener = SocketLoopbackOAuthListener(redirectURI: configuration.redirectURI, timeout: timeout)
+    #endif
     return try await withTaskCancellationHandler(operation: {
         do {
             let redirect = try await listener.start()
@@ -30,6 +39,7 @@ public func runLoopbackOAuth(configuration: OAuthConfiguration, timeout: TimeInt
     }, onCancel: { listener.cancel() })
 }
 
+#if canImport(Network)
 final class LoopbackOAuthListener: @unchecked Sendable {
     private let queue = DispatchQueue(label: "dev.streamdrive.oauth.loopback")
     private let configuredURI: URL
@@ -168,3 +178,4 @@ final class LoopbackOAuthListener: @unchecked Sendable {
         })
     }
 }
+#endif

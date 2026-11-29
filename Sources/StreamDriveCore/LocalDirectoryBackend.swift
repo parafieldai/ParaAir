@@ -1,8 +1,22 @@
 import Foundation
+#if canImport(CryptoKit)
+import CryptoKit
+#else
+import Crypto
+#endif
+#if canImport(Darwin)
 import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#elseif os(Windows)
+import WinSDK
+import ucrt
+#endif
 
 /// Explicit fixture backend for local testing. Production managed storage uses
-/// JuiceFSBackend; this class is never selected as an implicit fallback.
+/// ParaAirCloudBackend or JuiceFSBackend; this class is never selected as an implicit fallback.
 public final class LocalDirectoryBackend: StorageBackend {
     private let root: URL
     private let internalRoot: URL
@@ -20,25 +34,22 @@ public final class LocalDirectoryBackend: StorageBackend {
         var url = root
         for component in path.split(separator: "/") {
             url.appendPathComponent(String(component))
-            var info = Darwin.stat()
-            if Darwin.lstat(url.path, &info) == 0 {
-                guard (info.st_mode & S_IFMT) != S_IFLNK else { throw DriveError(ELOOP, "Fixture backend does not follow symlinks") }
-            } else if errno != ENOENT { throw DriveError(errno, "Cannot inspect fixture path") }
+            if let info = try PlatformFS.lstatInfo(url) {
+                guard !info.isSymlink else { throw DriveError(ELOOP, "Fixture backend does not follow symlinks") }
+            }
         }
         return url
     }
     private func inspect(_ value: String) throws -> FileEntry {
         let path = try canonicalPath(value), url = try location(path)
-        var info = Darwin.stat()
-        guard Darwin.lstat(url.path, &info) == 0 else { throw DriveError(errno, "Fixture path is unavailable") }
-        let type = info.st_mode & S_IFMT
-        guard type == S_IFREG || type == S_IFDIR else { throw DriveError(ENOTSUP, "Only regular files and directories are supported") }
-        let modified = Int64(info.st_mtimespec.tv_sec) * 1_000_000_000 + Int64(info.st_mtimespec.tv_nsec)
-        let changed = Int64(info.st_ctimespec.tv_sec) * 1_000_000_000 + Int64(info.st_ctimespec.tv_nsec)
-        let accessed = Int64(info.st_atimespec.tv_sec) * 1_000_000_000 + Int64(info.st_atimespec.tv_nsec)
-        return FileEntry(id: UInt64(info.st_ino), path: path, kind: type == S_IFDIR ? .directory : .file,
-                         size: type == S_IFDIR ? 0 : Int64(info.st_size), modifiedNanoseconds: modified,
-                         version: "\(info.st_ino):\(info.st_size):\(modified):\(changed)", mode: UInt32(info.st_mode & 0o7777),
+        guard let info = try PlatformFS.lstatInfo(url) else { throw DriveError(ENOENT, "Fixture path is unavailable") }
+        guard info.isRegular || info.isDirectory else { throw DriveError(ENOTSUP, "Only regular files and directories are supported") }
+        let modified = info.modifiedSeconds * 1_000_000_000 + info.modifiedNanoseconds
+        let changed = info.changedSeconds * 1_000_000_000 + info.changedNanoseconds
+        let accessed = info.accessedSeconds * 1_000_000_000 + info.accessedNanoseconds
+        return FileEntry(id: info.inode, path: path, kind: info.isDirectory ? .directory : .file,
+                         size: info.isDirectory ? 0 : info.size, modifiedNanoseconds: modified,
+                         version: "\(info.inode):\(info.size):\(modified):\(changed)", mode: info.mode,
                          accessedNanoseconds: accessed)
     }
     public func stat(_ path: String) throws -> FileEntry { try lock.withLock { try inspect(path) } }
@@ -58,18 +69,10 @@ public final class LocalDirectoryBackend: StorageBackend {
             guard entry.kind == .file else { throw DriveError(EISDIR, "Cannot read a directory") }
             if offset >= entry.size { return Data() }
             let count = Int(min(Int64(length), entry.size - offset))
-            let fd = Darwin.open(try location(path).path, O_RDONLY | O_NOFOLLOW)
-            guard fd >= 0 else { throw DriveError(errno, "Cannot open fixture file") }; defer { Darwin.close(fd) }
-            var bytes = Data(count: count)
-            try bytes.withUnsafeMutableBytes { raw in
-                var done = 0
-                while done < count {
-                    let n = Darwin.pread(fd, raw.baseAddress!.advanced(by: done), count - done, off_t(offset + Int64(done)))
-                    if n < 0 { if errno == EINTR { continue }; throw DriveError(errno, "Fixture read failed") }
-                    guard n > 0 else { throw DriveError(EIO, "Fixture changed during read") }; done += n
-                }
-            }
-            return bytes
+            return try PlatformFS.readRange(from: try location(path), offset: offset, length: count,
+                                            unavailableMessage: "Cannot open fixture file",
+                                            readErrorMessage: "Fixture read failed",
+                                            shortMessage: "Fixture changed during read")
         }
     }
     public func readSnapshot(_ path: String, version: String, offset: Int64, length: Int) throws -> Data {
@@ -80,10 +83,34 @@ public final class LocalDirectoryBackend: StorageBackend {
             return result
         }
     }
-    private func receipt(_ url: URL) -> String? {
+    #if !canImport(Darwin)
+    private struct SidecarReceipt: Codable {
+        var transactionID: String
+        var version: String
+    }
+    private func receiptFile(for path: String) -> URL {
+        let digest = SHA256.hash(data: Data(path.utf8)).map { String(format: "%02x", $0) }.joined()
+        return internalRoot.appendingPathComponent("receipts", isDirectory: true).appendingPathComponent(digest)
+    }
+    private func saveReceipt(transactionID: String, entry: FileEntry) throws {
+        try DurableIO.directory(internalRoot.appendingPathComponent("receipts", isDirectory: true))
+        let record = SidecarReceipt(transactionID: transactionID, version: entry.version)
+        try DurableIO.write(try JSONEncoder().encode(record), to: receiptFile(for: entry.path))
+    }
+    #endif
+    private func receipt(_ url: URL, path: String) -> String? {
+        #if canImport(Darwin)
+        _ = path
         var bytes = [UInt8](repeating: 0, count: 256)
         let count = getxattr(url.path, marker, &bytes, bytes.count, 0, XATTR_NOFOLLOW)
         return count > 0 ? String(bytes: bytes.prefix(count), encoding: .utf8) : nil
+        #else
+        guard let current = try? inspect(path), current.kind == .file,
+              let data = try? Data(contentsOf: receiptFile(for: path)),
+              let record = try? JSONDecoder().decode(SidecarReceipt.self, from: data),
+              record.version == current.version else { return nil }
+        return record.transactionID
+        #endif
     }
     /// Dispositions: failures before the receipt check never reached publication;
     /// failures after it and before the publishing rename leave this transaction
@@ -96,15 +123,32 @@ public final class LocalDirectoryBackend: StorageBackend {
                 let destination = try location(commit.path)
                 guard commit.path != "/", commit.finalSize >= 0, commit.baseVisibleSize >= 0,
                       commit.baseVisibleSize <= commit.finalSize, UUID(uuidString: commit.transactionID) != nil else { throw DriveError(EINVAL, "Invalid fixture commit") }
-                if receipt(destination) == commit.transactionID { phase = .publishing; return try inspect(commit.path) }
+                if receipt(destination, path: commit.path) == commit.transactionID { phase = .publishing; return try inspect(commit.path) }
                 phase = .staging
                 let stage = internalRoot.appendingPathComponent("stage-" + UUID().uuidString)
                 defer { try? FileManager.default.removeItem(at: stage) }
                 try prepare(commit, destination: destination, stage: stage)
                 phase = .publishing
-                guard Darwin.rename(stage.path, destination.path) == 0 else { throw DriveError(errno, "Cannot publish fixture commit") }
+                #if os(Windows)
+                let src = PlatformFS.windowsWidePath(stage.path), dst = PlatformFS.windowsWidePath(destination.path)
+                let moved = src.withUnsafeBufferPointer { s in
+                    dst.withUnsafeBufferPointer { d in
+                        MoveFileExW(s.baseAddress, d.baseAddress, DWORD(MOVEFILE_REPLACE_EXISTING) | DWORD(MOVEFILE_WRITE_THROUGH))
+                    }
+                }
+                guard moved else { throw DriveError(PlatformFS.windowsLastErrorToErrno(), "Cannot publish fixture commit") }
+                let published = try inspect(commit.path)
+                try saveReceipt(transactionID: commit.transactionID, entry: published)
+                return published
+                #else
+                guard rename(stage.path, destination.path) == 0 else { throw DriveError(errno, "Cannot publish fixture commit") }
                 try DurableIO.syncDirectory(destination.deletingLastPathComponent())
-                return try inspect(commit.path)
+                let published = try inspect(commit.path)
+                #if !canImport(Darwin)
+                try saveReceipt(transactionID: commit.transactionID, entry: published)
+                #endif
+                return published
+                #endif
             }
         } catch {
             let failure = error as? DriveError ?? DriveError(EIO, "Fixture commit failed")
@@ -123,25 +167,62 @@ public final class LocalDirectoryBackend: StorageBackend {
         guard current?.version == commit.expectedVersion else { throw DriveError(ESTALE, "Remote file changed; local writes were retained") }
         if let current, current.kind != .file { throw DriveError(EISDIR, "Cannot replace a directory") }
         if current != nil { try FileManager.default.copyItem(at: destination, to: stage) }
-        let fd = Darwin.open(stage.path, O_RDWR | O_CREAT | O_NOFOLLOW, mode_t(commit.mode))
-        guard fd >= 0 else { throw DriveError(errno, "Cannot stage fixture commit") }; defer { Darwin.close(fd) }
-        guard Darwin.ftruncate(fd, off_t(commit.baseVisibleSize)) == 0, Darwin.ftruncate(fd, off_t(commit.finalSize)) == 0 else { throw DriveError(errno, "Cannot set fixture size") }
+        #if os(Windows)
+        let handle = try PlatformFS.openWindowsFileNoFollow(stage.path, access: DWORD(GENERIC_READ) | DWORD(GENERIC_WRITE),
+                                                            share: 0, creation: DWORD(OPEN_ALWAYS),
+                                                            errorMessage: "Cannot stage fixture commit")
+        defer { CloseHandle(handle) }
+        func setWinSize(_ size: Int64) throws {
+            var li = LARGE_INTEGER()
+            li.QuadPart = size
+            guard SetFilePointerEx(handle, li, nil, DWORD(FILE_BEGIN)), SetEndOfFile(handle) else {
+                throw DriveError(PlatformFS.windowsLastErrorToErrno(), "Cannot set fixture size")
+            }
+        }
+        try setWinSize(commit.baseVisibleSize)
+        try setWinSize(commit.finalSize)
         for extent in commit.extents {
             guard extent.offset >= 0, extent.length >= 0, extent.length <= commit.finalSize,
                   extent.offset <= commit.finalSize - extent.length else { throw DriveError(EINVAL, "Invalid fixture write extent") }
-            let source = Darwin.open(extent.blobURL.path, O_RDONLY | O_NOFOLLOW)
-            guard source >= 0 else { throw DriveError(errno, "Journal payload unavailable") }; defer { Darwin.close(source) }
+            var at: Int64 = 0
+            while at < extent.length {
+                let count = Int(min(Int64(1024 * 1024), extent.length - at))
+                let chunk = try PlatformFS.readRange(from: extent.blobURL, offset: at, length: count,
+                                                     unavailableMessage: "Journal payload unavailable",
+                                                     readErrorMessage: "Cannot read journal payload",
+                                                     shortMessage: "Journal payload is short")
+                try PlatformFS.writeAllWindows(handle, data: chunk, offset: extent.offset + at, errorMessage: "Cannot write fixture stage")
+                at += Int64(chunk.count)
+            }
+        }
+        guard FlushFileBuffers(handle) else { throw DriveError(PlatformFS.windowsLastErrorToErrno(), "Cannot persist fixture commit") }
+        #else
+        #if canImport(Darwin)
+        let closeFD: (Int32) -> Void = { _ = Darwin.close($0) }
+        #elseif canImport(Glibc)
+        let closeFD: (Int32) -> Void = { _ = Glibc.close($0) }
+        #elseif canImport(Musl)
+        let closeFD: (Int32) -> Void = { _ = Musl.close($0) }
+        #endif
+        let fd = open(stage.path, O_RDWR | O_CREAT | O_NOFOLLOW, mode_t(commit.mode))
+        guard fd >= 0 else { throw DriveError(errno, "Cannot stage fixture commit") }; defer { closeFD(fd) }
+        guard ftruncate(fd, off_t(commit.baseVisibleSize)) == 0, ftruncate(fd, off_t(commit.finalSize)) == 0 else { throw DriveError(errno, "Cannot set fixture size") }
+        for extent in commit.extents {
+            guard extent.offset >= 0, extent.length >= 0, extent.length <= commit.finalSize,
+                  extent.offset <= commit.finalSize - extent.length else { throw DriveError(EINVAL, "Invalid fixture write extent") }
+            let source = open(extent.blobURL.path, O_RDONLY | O_NOFOLLOW)
+            guard source >= 0 else { throw DriveError(errno, "Journal payload unavailable") }; defer { closeFD(source) }
             var buffer = [UInt8](repeating: 0, count: 1024 * 1024)
             var at: Int64 = 0
             while at < extent.length {
                 let count = Int(min(Int64(buffer.count), extent.length - at))
-                let n = Darwin.pread(source, &buffer, count, off_t(at))
+                let n = pread(source, &buffer, count, off_t(at))
                 if n < 0 { if errno == EINTR { continue }; throw DriveError(errno, "Cannot read journal payload") }
                 guard n > 0 else { throw DriveError(EIO, "Journal payload is short") }
                 try buffer.withUnsafeBytes { bytes in
                     var done = 0
                     while done < n {
-                        let wrote = Darwin.pwrite(fd, bytes.baseAddress!.advanced(by: done), n - done, off_t(extent.offset + at + Int64(done)))
+                        let wrote = pwrite(fd, bytes.baseAddress!.advanced(by: done), n - done, off_t(extent.offset + at + Int64(done)))
                         if wrote < 0 { if errno == EINTR { continue }; throw DriveError(errno, "Cannot write fixture stage") }
                         guard wrote > 0 else { throw DriveError(EIO, "Fixture write made no progress") }; done += wrote
                     }
@@ -149,15 +230,20 @@ public final class LocalDirectoryBackend: StorageBackend {
                 at += Int64(n)
             }
         }
+        #if canImport(Darwin)
         let token = Data(commit.transactionID.utf8)
         let marked = token.withUnsafeBytes { fsetxattr(fd, marker, $0.baseAddress, token.count, 0, 0) }
-        guard marked == 0, Darwin.fsync(fd) == 0 else { throw DriveError(errno, "Cannot persist fixture commit") }
+        guard marked == 0, fsync(fd) == 0 else { throw DriveError(errno, "Cannot persist fixture commit") }
+        #else
+        guard fsync(fd) == 0 else { throw DriveError(errno, "Cannot persist fixture commit") }
+        #endif
+        #endif
     }
     /// The receipt check under the commit lock: never uploads.
     public func commitStatus(transactionID: String, path: String, expectedVersion: String?) throws -> CommitStatus {
         try lock.withLock {
             let destination = try location(path)
-            if receipt(destination) == transactionID { return .applied(try inspect(path)) }
+            if receipt(destination, path: path) == transactionID { return .applied(try inspect(path)) }
             let current: FileEntry?
             do { current = try inspect(path) }
             catch let error as DriveError where error.code == ENOENT { current = nil }
@@ -170,7 +256,14 @@ public final class LocalDirectoryBackend: StorageBackend {
     public func createDirectory(_ path: String) throws -> FileEntry {
         try lock.withLock {
             let url = try location(path)
-            guard Darwin.mkdir(url.path, 0o755) == 0 else { throw DriveError(errno, "Cannot create directory") }
+            #if os(Windows)
+            let wide = PlatformFS.windowsWidePath(url.path)
+            guard wide.withUnsafeBufferPointer({ CreateDirectoryW($0.baseAddress, nil) }) else {
+                throw DriveError(PlatformFS.windowsLastErrorToErrno(), "Cannot create directory")
+            }
+            #else
+            guard mkdir(url.path, 0o755) == 0 else { throw DriveError(errno, "Cannot create directory") }
+            #endif
             try DurableIO.syncDirectory(url.deletingLastPathComponent()); return try inspect(path)
         }
     }
@@ -178,7 +271,21 @@ public final class LocalDirectoryBackend: StorageBackend {
         try lock.withLock {
             guard source != "/", destination != "/" else { throw DriveError(EBUSY, "Cannot rename root") }
             let from = try location(source), to = try location(destination)
-            guard Darwin.rename(from.path, to.path) == 0 else { throw DriveError(errno, "Cannot rename fixture path") }
+            #if os(Windows)
+            let src = PlatformFS.windowsWidePath(from.path), dst = PlatformFS.windowsWidePath(to.path)
+            let moved = src.withUnsafeBufferPointer { s in
+                dst.withUnsafeBufferPointer { d in
+                    MoveFileExW(s.baseAddress, d.baseAddress, DWORD(MOVEFILE_REPLACE_EXISTING) | DWORD(MOVEFILE_WRITE_THROUGH))
+                }
+            }
+            guard moved else { throw DriveError(PlatformFS.windowsLastErrorToErrno(), "Cannot rename fixture path") }
+            #else
+            guard rename(from.path, to.path) == 0 else { throw DriveError(errno, "Cannot rename fixture path") }
+            #endif
+            #if !canImport(Darwin)
+            PlatformFS.unlinkFile(receiptFile(for: source))
+            PlatformFS.unlinkFile(receiptFile(for: destination))
+            #endif
             try DurableIO.syncDirectory(from.deletingLastPathComponent()); try DurableIO.syncDirectory(to.deletingLastPathComponent())
         }
     }
@@ -186,8 +293,19 @@ public final class LocalDirectoryBackend: StorageBackend {
         try lock.withLock {
             guard path != "/" else { throw DriveError(EBUSY, "Cannot delete root") }
             let url = try location(path)
-            let code = directory ? Darwin.rmdir(url.path) : Darwin.unlink(url.path)
+            #if os(Windows)
+            let wide = PlatformFS.windowsWidePath(url.path)
+            let ok = directory
+                ? wide.withUnsafeBufferPointer { RemoveDirectoryW($0.baseAddress) }
+                : wide.withUnsafeBufferPointer { DeleteFileW($0.baseAddress) }
+            guard ok else { throw DriveError(PlatformFS.windowsLastErrorToErrno(), "Cannot remove fixture path") }
+            #else
+            let code = directory ? rmdir(url.path) : unlink(url.path)
             guard code == 0 else { throw DriveError(errno, "Cannot remove fixture path") }
+            #endif
+            #if !canImport(Darwin)
+            PlatformFS.unlinkFile(receiptFile(for: path))
+            #endif
             try DurableIO.syncDirectory(url.deletingLastPathComponent())
         }
     }

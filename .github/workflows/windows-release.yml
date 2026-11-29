@@ -1,0 +1,180 @@
+# ParaAir Windows alpha/release build & GitHub Release publisher.
+#
+# Triggers:
+# - Pushing a v* tag (attaches Windows ZIP + MSI + SHA-256 checksums to that tag's release)
+# - Manual "Run workflow" (workflow_dispatch) with a version such as 0.1.0-win-alpha.1 so
+#   Windows alpha builds can ship independently of macOS notarization.
+#
+# Security model:
+# - Uses only repository-allowed GitHub-owned actions pinned to full commit SHAs.
+# - No signing secrets required for unsigned alpha releases.
+name: Windows Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (without leading v, e.g. 0.1.0-win-alpha.1)"
+        required: true
+        default: "0.1.0-win-alpha.1"
+      draft:
+        description: "Publish as draft release (uncheck to publish immediately)"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: windows-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows-release:
+    name: windows-x64-release
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Resolve release tag and version
+        id: meta
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF -like "refs/tags/v*") {
+            $tag = $env:GITHUB_REF_NAME
+            $version = $tag.Substring(1)
+            $draft = "true"
+          } else {
+            $version = "${{ inputs.version }}".Trim()
+            if ($version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$') {
+              throw "Invalid version '$version'. Expected MAJOR.MINOR.PATCH[-PRERELEASE]."
+            }
+            $tag = "v$version"
+            $draft = "${{ inputs.draft }}"
+          }
+          $prerelease = if ($version -match '-') { "true" } else { "false" }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "prerelease=$prerelease" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "draft=$draft" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          Write-Host "Building Windows release tag=$tag version=$version prerelease=$prerelease draft=$draft"
+
+      - name: Install WinFsp 2.2 SDK (Core + Developer features)
+        shell: pwsh
+        run: |
+          $url = "https://github.com/winfsp/winfsp/releases/download/v2.2/winfsp-2.2.26323.msi"
+          $msi = Join-Path $env:RUNNER_TEMP "winfsp.msi"
+          $log = Join-Path $env:RUNNER_TEMP "winfsp-install.log"
+          Invoke-WebRequest -Uri $url -OutFile $msi -UseBasicParsing
+          $proc = Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /qn /norestart INSTALLLEVEL=1000 /l*v `"$log`"" -Wait -PassThru
+          if ($proc.ExitCode -ne 0 -and $proc.ExitCode -ne 3010) {
+            if (Test-Path $log) { Get-Content $log -Tail 80 | Out-Host }
+            throw "WinFsp install failed with exit code $($proc.ExitCode)"
+          }
+
+      - name: Install Swift 6.4.3 toolchain for Windows
+        shell: pwsh
+        run: |
+          $url = "https://download.swift.org/swift-6.4.3-release/windows10/swift-6.4.3-RELEASE/swift-6.4.3-RELEASE-windows10.exe"
+          $installer = Join-Path $env:RUNNER_TEMP "swift-installer.exe"
+          Invoke-WebRequest -Uri $url -OutFile $installer -UseBasicParsing
+          $proc = Start-Process -FilePath $installer -ArgumentList "/quiet" -Wait -PassThru
+          if ($proc.ExitCode -ne 0 -and $proc.ExitCode -ne 3010) {
+            throw "Swift installer failed with exit code $($proc.ExitCode)"
+          }
+          $swiftRoots = @(
+            "${env:LOCALAPPDATA}\Programs\Swift",
+            "C:\Program Files\Swift",
+            "C:\Library\Developer"
+          ) | Where-Object { Test-Path $_ }
+          foreach ($root in $swiftRoots) {
+            Get-ChildItem -Path $root -Recurse -Filter "swift.exe" -ErrorAction SilentlyContinue | ForEach-Object {
+              $_.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            }
+            Get-ChildItem -Path $root -Recurse -Directory -Filter "Windows.sdk" -ErrorAction SilentlyContinue | Select-Object -First 1 | ForEach-Object {
+              "SDKROOT=$($_.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            }
+            Get-ChildItem -Path (Join-Path $root "Runtimes") -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 1 | ForEach-Object {
+              $rtBin = Join-Path $_.FullName "usr\bin"
+              if (Test-Path $rtBin) {
+                $rtBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+              }
+            }
+          }
+
+      - name: Install WiX v4 CLI for MSI packaging
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          "$env:USERPROFILE\.dotnet\tools" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Run StreamDriveWinFspTests
+        shell: pwsh
+        run: |
+          pwsh -File scripts/windows/build.ps1 -Configuration debug -Test
+
+      - name: Build and package self-contained Windows ZIP + MSI
+        shell: pwsh
+        run: |
+          pwsh -File scripts/windows/package.ps1 -Version "${{ steps.meta.outputs.version }}" -BuildMsi
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: paraair-windows-${{ steps.meta.outputs.version }}
+          path: |
+            .build-windows/dist/*.zip
+            .build-windows/dist/*.msi
+            .build-windows/dist/*.sha256
+          retention-days: 30
+
+      - name: Publish Windows assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $version = "${{ steps.meta.outputs.version }}"
+          $files = Get-ChildItem ".build-windows\dist\*" -Include *.zip,*.msi,*.sha256 | ForEach-Object { $_.FullName }
+          if ($files.Count -eq 0) { throw "No release assets built" }
+
+          & gh release view $tag --repo "${{ github.repository }}" 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "Attaching Windows assets to existing release $tag"
+            & gh release upload $tag @files --repo "${{ github.repository }}" --clobber
+          } else {
+            $notesLines = @(
+              "ParaAir for Windows ($version, x64) — CLI & WinFsp Streaming Drive Alpha.",
+              "",
+              "### Quick start",
+              "1. Install **WinFsp 2.2** from https://github.com/winfsp/winfsp/releases/tag/v2.2 (``winfsp-2.2.26323.msi``, default options).",
+              "2. Download and run ``ParaAir-$version-windows-x64.msi`` (or extract ``ParaAir-$version-windows-x64.zip``).",
+              "3. In PowerShell:",
+              '   ```powershell',
+              "   paraair-winfsp sign-in",
+              "   paraair-winfsp mount --profile <profile-name> --mount-point P:",
+              '   ```',
+              "",
+              "### Alpha notes",
+              '- Unsigned build: Windows SmartScreen will show a warning on first run ("More info" -> "Run anyway").',
+              "- Uses WinFsp under its FLOSS exception (ParaAir is Apache-2.0; WinFsp Copyright (C) Bill Zissimopoulos, https://github.com/winfsp/winfsp)."
+            )
+            $notesFile = Join-Path $env:RUNNER_TEMP "release-notes.md"
+            Set-Content -Path $notesFile -Value ($notesLines -join "`n") -Encoding utf8
+            $args = @("release", "create", $tag) + $files + @(
+              "--repo", "${{ github.repository }}",
+              "--title", "ParaAir $tag (Windows)",
+              "--notes-file", $notesFile,
+              "--target", "${{ github.sha }}"
+            )
+            if ("${{ steps.meta.outputs.prerelease }}" -eq "true") { $args += "--prerelease" }
+            if ("${{ steps.meta.outputs.draft }}" -eq "true") { $args += "--draft" }
+            & gh @args
+          }
+          if ($LASTEXITCODE -ne 0) { throw "gh release publish failed" }

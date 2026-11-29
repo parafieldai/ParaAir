@@ -29,7 +29,8 @@
 .path-action { display: grid; justify-items: start; gap: 8px; margin-top: 10px; }
 .path-action .pill { margin-bottom: 4px; }
 .requires { color: var(--ink-3); font-size: 14px; }
-.requires a { color: var(--ink-2); text-underline-offset: 3px; text-decoration-color: rgb(20 21 24 / 0.25); }
+.requires a, .requires .os-switch { color: var(--ink-2); text-underline-offset: 3px; text-decoration-color: rgb(20 21 24 / 0.25); }
+.requires .os-switch:hover { color: var(--ink); }
 
 /* ---------------------------------------------------------------- the allowance meter */
 .scene-meter { padding-top: var(--section); }

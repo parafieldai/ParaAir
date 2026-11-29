@@ -1,7 +1,16 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+#if canImport(Darwin)
 import Darwin
-import Network
-import os
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#elseif os(Windows)
+import ucrt
+#endif
 
 /// One hardened URLSession per ParaAir Cloud session. Requests never follow
 /// redirects, never use cookies, caches or stored credentials, and responses are
@@ -53,10 +62,10 @@ public final class ParaAirCloudHTTP: NSObject, URLSessionDataDelegate, @unchecke
     private var closed = false
     private var offlineUntil: Date?
     private var probeInFlight = false
-    private var monitor: NWPathMonitor?
+    private var monitor: PlatformPathMonitor?
     private var lastPathSatisfied: Bool?
-    private static let logger = Logger(subsystem: "dev.streamdrive.cloud", category: "http")
-    private static let signposter = OSSignposter(subsystem: "dev.streamdrive.cloud", category: "http")
+    private static let logger = PlatformLogger(subsystem: "dev.streamdrive.cloud", category: "http")
+    private static let signposter = PlatformSignposter(subsystem: "dev.streamdrive.cloud", category: "http")
 
     private final class Pending {
         let limit: Int
@@ -71,8 +80,8 @@ public final class ParaAirCloudHTTP: NSObject, URLSessionDataDelegate, @unchecke
         var completion: ((Result<Response, DriveError>) -> Void)?
         /// Keeps the client alive until every started request has completed.
         var owner: ParaAirCloudHTTP?
-        let signpost: OSSignpostIntervalState
-        init(limit: Int, route: String, path: String, probe: Bool, signpost: OSSignpostIntervalState,
+        let signpost: PlatformSignposter.IntervalState
+        init(limit: Int, route: String, path: String, probe: Bool, signpost: PlatformSignposter.IntervalState,
              completion: @escaping (Result<Response, DriveError>) -> Void) {
             self.limit = limit; self.route = route; self.path = path; self.probe = probe; self.signpost = signpost; self.completion = completion
         }
@@ -109,7 +118,9 @@ public final class ParaAirCloudHTTP: NSObject, URLSessionDataDelegate, @unchecke
         config.httpCookieStorage = nil; config.urlCredentialStorage = nil; config.urlCache = nil
         config.httpShouldSetCookies = false; config.httpCookieAcceptPolicy = .never
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        #if canImport(Darwin)
         config.waitsForConnectivity = false
+        #endif
         // URLSession applies the shorter of the session's and the request's timeout, so the session allows the longest
         // any request asks for and every request sets its own (`start`).
         config.timeoutIntervalForRequest = max(defaultTimeout, ParaAirCloudConfiguration.chunkUploadTimeout)
@@ -119,10 +130,9 @@ public final class ParaAirCloudHTTP: NSObject, URLSessionDataDelegate, @unchecke
         delegateQueue.underlyingQueue = queue; delegateQueue.maxConcurrentOperationCount = 1
         let proxy = DelegateProxy(); proxy.owner = self
         session = URLSession(configuration: config, delegate: proxy, delegateQueue: delegateQueue)
-        let monitor = NWPathMonitor()
-        monitor.pathUpdateHandler = { [weak self] path in self?.pathChanged(satisfied: path.status == .satisfied) }
-        monitor.start(queue: queue)
-        self.monitor = monitor
+        self.monitor = PlatformPathMonitor(queue: queue) { [weak self] satisfied in
+            self?.pathChanged(satisfied: satisfied)
+        }
     }
     deinit { monitor?.cancel(); session?.invalidateAndCancel() }
 
@@ -216,7 +226,7 @@ public final class ParaAirCloudHTTP: NSObject, URLSessionDataDelegate, @unchecke
         // A request refused before it is sent names the check that refused it, in the log and the message, never a
         // value: such a refusal leaves no other trace.
         func refuse(_ check: String) -> URLSessionTask? {
-            Self.logger.error("\(route, privacy: .public) refused before sending: \(check, privacy: .public)")
+            Self.logger.error("\(route) refused before sending: \(check)")
             completion(.failure(DriveError(EINVAL, "Invalid ParaAir Cloud request (\(check))", disposition: .attemptNotDispatched)))
             return nil
         }
@@ -230,7 +240,9 @@ public final class ParaAirCloudHTTP: NSObject, URLSessionDataDelegate, @unchecke
         urlRequest.httpMethod = request.method
         urlRequest.timeoutInterval = min(request.timeout ?? defaultTimeout, session.configuration.timeoutIntervalForRequest)
         urlRequest.setValue("application/json", forHTTPHeaderField: "Accept")
-        urlRequest.setValue("mac/" + ParaAirCloudConfiguration.clientVersion, forHTTPHeaderField: "X-ParaAir-Client")
+        if let clientHeader = ParaAirCloudConfiguration.clientHeader {
+            urlRequest.setValue(clientHeader, forHTTPHeaderField: "X-ParaAir-Client")
+        }
         for (name, value) in request.headers { urlRequest.setValue(value, forHTTPHeaderField: name) }
         if let bearer { urlRequest.setValue("Bearer " + bearer, forHTTPHeaderField: "Authorization") }
         if let body = request.body {
@@ -249,7 +261,7 @@ public final class ParaAirCloudHTTP: NSObject, URLSessionDataDelegate, @unchecke
         // The service refused this version: the same answer, without asking again until the gate lets a call through.
         if !versionGate.admits(baseURL, path: request.path) {
             lock.unlock()
-            Self.logger.debug("\(route, privacy: .public) 426 without sending: this version is refused")
+            Self.logger.debug("\(route) 426 without sending: this version is refused")
             completion(.success(ParaAirCloudVersionGate.refusedResponse)); return nil
         }
         var probe = false
@@ -262,7 +274,7 @@ public final class ParaAirCloudHTTP: NSObject, URLSessionDataDelegate, @unchecke
             probeInFlight = true; probe = true
         }
         let task = session.dataTask(with: urlRequest)
-        let state = Self.signposter.beginInterval("request", id: Self.signposter.makeSignpostID())
+        let state = Self.signposter.beginInterval("request")
         let entry = Pending(limit: request.maxResponseBytes, route: route, path: request.path, probe: probe, signpost: state, completion: completion)
         entry.owner = self
         entry.cancellation = request.cancellation
@@ -313,9 +325,9 @@ public final class ParaAirCloudHTTP: NSObject, URLSessionDataDelegate, @unchecke
         let milliseconds = (DispatchTime.now().uptimeNanoseconds - state.started.uptimeNanoseconds) / 1_000_000
         switch result {
         case .success(let response):
-            Self.logger.debug("\(state.route, privacy: .public) \(response.status, privacy: .public) \(milliseconds, privacy: .public)ms \(response.requestID ?? "-", privacy: .public)")
+            Self.logger.debug("\(state.route) \(response.status) \(milliseconds)ms \(response.requestID ?? "-")")
         case .failure(let error):
-            Self.logger.notice("\(state.route, privacy: .public) failed errno \(error.code, privacy: .public) after \(milliseconds, privacy: .public)ms")
+            Self.logger.notice("\(state.route) failed errno \(error.code) after \(milliseconds)ms")
         }
         completion?(result)
     }

@@ -1,6 +1,13 @@
 import Foundation
-import SystemConfiguration
+#if canImport(Darwin)
 import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#elseif os(Windows)
+import ucrt
+#endif
 
 /// Passed only in memory or stored in Keychain; never part of a drive profile
 /// or the JuiceFS metadata format created by StreamDrive.
@@ -47,8 +54,7 @@ public struct DriveOwner: Sendable, Equatable {
     /// Reads, or creates, the owner ID in a drive's state directory.
     public static func load(directory: URL, driveName: String? = nil) throws -> DriveOwner {
         let file = directory.appendingPathComponent("owner.id")
-        // The computer name from SystemConfiguration; Host.current() may block on name lookups.
-        let name = (SCDynamicStoreCopyComputerName(nil, nil) as String?) ?? "another Mac"
+        let name = PlatformFS.computerName()
         func stored() -> String? {
             guard let data = try? Data(contentsOf: file), data.count <= 64, let value = String(data: data, encoding: .utf8),
                   UUID(uuidString: value) != nil else { return nil }
@@ -57,20 +63,12 @@ public struct DriveOwner: Sendable, Equatable {
         if let id = stored() { return DriveOwner(id: id, name: name, driveName: driveName) }
         try DurableIO.directory(directory)
         // Created exclusively: two processes opening the drive for the first time must
-        // agree on one ID, or each would see the other as another Mac.
+        // agree on one ID, or each would see the other as another machine.
         let id = UUID().uuidString.lowercased()
-        let descriptor = open(file.path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
-        if descriptor >= 0 {
-            let written = id.withCString { write(descriptor, $0, strlen($0)) }
-            let synced = fsync(descriptor)
-            close(descriptor)
-            guard written == id.utf8.count, synced == 0 else {
-                try? FileManager.default.removeItem(at: file)
-                throw DriveError(EIO, "Cannot record this Mac's owner ID")
-            }
+        if try PlatformFS.exclusiveCreateAndWrite(Data(id.utf8), to: file, mode: 0o600) {
             return DriveOwner(id: id, name: name, driveName: driveName)
         }
-        guard errno == EEXIST, let winner = stored() else { throw DriveError(errno == EEXIST ? EIO : errno, "Cannot read this Mac's owner ID") }
+        guard let winner = stored() else { throw DriveError(EIO, "Cannot read this machine's owner ID") }
         return DriveOwner(id: winner, name: name, driveName: driveName)
     }
     fileprivate var configuration: [String: String] {
@@ -96,6 +94,9 @@ private struct NativeLibrary {
 
     init(_ libraryURL: URL) throws {
         guard libraryURL.isFileURL else { throw DriveError(EINVAL, "Native library requires a local file URL") }
+        #if os(Windows)
+        throw DriveError(ENOTSUP, "JuiceFS bring-your-own storage is not supported on Windows; use ParaAir Cloud")
+        #else
         guard let library = dlopen(libraryURL.path, RTLD_NOW | RTLD_LOCAL) else {
             throw DriveError(ENOENT, "Cannot load the pinned JuiceFS library; run scripts/build-juicefs.sh")
         }
@@ -106,6 +107,7 @@ private struct NativeLibrary {
         // dlopen handles intentionally remain loaded for this process lifetime.
         self.call = unsafeBitCast(call, to: Call.self)
         self.free = unsafeBitCast(free, to: Free.self)
+        #endif
     }
 
     func send(_ fields: [String: Any]) throws -> [String: Any] {

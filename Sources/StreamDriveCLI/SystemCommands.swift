@@ -1,6 +1,15 @@
 import Foundation
 import StreamDriveCore
+#if canImport(Darwin)
 import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#elseif os(Windows)
+import WinSDK
+import ucrt
+#endif
 
 struct ProcessOutput {
     var exitCode: Int32
@@ -33,7 +42,9 @@ enum SystemCommands {
         if timedOut {
             if process.isRunning { process.terminate() }
             if exited.wait(timeout: .now() + 0.5) == .timedOut, process.isRunning {
-                _ = Darwin.kill(process.processIdentifier, SIGKILL)
+                #if !os(Windows)
+                _ = kill(process.processIdentifier, SIGKILL)
+                #endif
                 _ = exited.wait(timeout: .now() + 0.5)
             }
         }
@@ -69,6 +80,7 @@ enum MountController {
     }
 
     static func mountedVolumes() -> [MountedVolume] {
+        #if canImport(Darwin)
         var mounts: UnsafeMutablePointer<statfs>?
         let count = getmntinfo(&mounts, MNT_NOWAIT)
         guard count > 0, let mounts else { return [] }
@@ -82,6 +94,27 @@ enum MountController {
             }
             return MountedVolume(mountPoint: path, type: type)
         }
+        #elseif os(Windows)
+        var result: [MountedVolume] = []
+        let mask = GetLogicalDrives()
+        for bit in 0..<26 {
+            guard (mask & (UInt32(1) << bit)) != 0 else { continue }
+            let letter = Character(UnicodeScalar(65 + bit)!)
+            let root = "\(letter):\\"
+            var fsName = [WCHAR](repeating: 0, count: 64)
+            let wide = Array(root.utf16) + [0]
+            let ok = wide.withUnsafeBufferPointer {
+                GetVolumeInformationW($0.baseAddress, nil, 0, nil, nil, nil, &fsName, DWORD(fsName.count))
+            }
+            if ok {
+                let type = String(decodingCString: fsName, as: UTF16.self)
+                result.append(MountedVolume(mountPoint: "\(letter):", type: type))
+            }
+        }
+        return result
+        #else
+        return []
+        #endif
     }
 }
 
