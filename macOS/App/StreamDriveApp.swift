@@ -345,6 +345,51 @@ final class MenuModel: ObservableObject {
         }
     }
 
+    // MARK: Signing out
+
+    /// Sign-out: ejects every mounted drive of the account in every folder ParaAir knows, off the main thread, and
+    /// returns the names of the drives that stayed mounted because files are open on them (nothing is forced closed).
+    /// Those folders stop waiting for a login mount or Connect, so nothing reconnects them while sign-out runs. Ejecting
+    /// keeps files waiting to upload on this Mac.
+    func ejectDrives(ofAccount accountID: String) async -> [String] {
+        let live = Set(ParaAirVolumes.mountedPaths())
+        var paths: [String] = []
+        for root in knownStateRoots() {
+            let drives = ((try? ProfileStore(root: root).list()) ?? []).filter { $0.backend == .paraairCloud && $0.cloudAccountID == accountID }
+            guard !drives.isEmpty else { continue }
+            pendingLoginMounts.removeAll { $0.path == root.path }
+            paths += drives.compactMap(\.mountPoint).filter(live.contains)
+        }
+        guard !paths.isEmpty else { return [] }
+        AppLog.mount.notice("eject for sign-out drives=\(paths.count)")
+        let results = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async { continuation.resume(returning: ParaAirVolumes.eject(paths)) }
+        }
+        reload()
+        return results.filter { !$0.ejected }.map(\.name)
+    }
+
+    /// Takes other folders off the Drives list once their account is signed out there, their drives are unmounted and
+    /// nothing in them waits to upload: Remove from List, done for the person, so a signed-out account's drive doesn't
+    /// stay listed as needing sign-in. Never the selected folder, and never a folder holding another kind of drive.
+    /// `accountID`: only that account's folders (after its sign-out); nil: any signed-out account's (after switching
+    /// to another folder). Their files in storage and their state folders stay; Choose State Folder… brings them back.
+    func forgetSignedOutFolders(accountID: String? = nil) {
+        let selected = stateRoot.standardizedFileURL
+        let candidates = knownStateRoots().filter { $0 != selected && mountingFolder != $0.path }
+        guard !candidates.isEmpty else { return }
+        let live = Set(ParaAirVolumes.mountedPaths())
+        Task {
+            let idle = (try? await ParaAirCloudBlocking.run {
+                candidates.filter { SignedOutFolders.idle($0, accountID: accountID, mounted: live) }
+            }) ?? []
+            for root in idle where root != stateRoot.standardizedFileURL && isKnown(root) {
+                AppLog.lifecycle.notice("forgetting a signed-out folder")
+                forgetKnownFolder(root)
+            }
+        }
+    }
+
     // MARK: Known state folders
 
     /// Folders whose credentials ParaAir renews: every folder this app has used that
@@ -388,6 +433,8 @@ final class MenuModel: ObservableObject {
         cloudAccount.refreshPendingUploads = { [weak self] in await self?.activity.refreshNow() }
         cloudAccount.knownStateRoots = { [weak self] in self?.knownStateRoots() ?? [] }
         cloudAccount.signedInFolder = { [weak self] root in self?.rememberStateRoot(root) }
+        cloudAccount.ejectAccountDrives = { [weak self] accountID in await self?.ejectDrives(ofAccount: accountID) ?? [] }
+        cloudAccount.accountSignedOut = { [weak self] accountID in self?.forgetSignedOutFolders(accountID: accountID) }
     }
 
     private func logLifecycle(_ event: String) {
@@ -700,6 +747,8 @@ final class MenuModel: ObservableObject {
         reload()
         logLifecycle("adopt-folder")
         startRenewal()
+        // The folder just left may be a signed-out account's (signed out, then signed in as someone else).
+        forgetSignedOutFolders()
         if let profile = profiles.first { continueSetup(profile) }
     }
     func offerDrive(_ connection: StorageConnection) {

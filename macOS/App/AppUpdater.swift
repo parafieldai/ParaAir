@@ -176,7 +176,7 @@ enum ParaAirVolumes {
                 try NSWorkspace.shared.unmountAndEjectDevice(at: URL(fileURLWithPath: path, isDirectory: true))
                 return (name, true)
             } catch {
-                AppLog.mount.error("eject before replacing the app failed: \(error.localizedDescription, privacy: .public)")
+                AppLog.mount.error("eject failed: \(error.localizedDescription, privacy: .public)")
                 return (name, false)
             }
         }

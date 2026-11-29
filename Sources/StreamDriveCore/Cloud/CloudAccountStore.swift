@@ -166,6 +166,24 @@ public final class CloudAccountStore: @unchecked Sendable {
         }
     }
 
+    /// Marks this folder's copy of an account signed out after it was signed out in another folder that shares its
+    /// Keychain item (`share`): that sign-out removed the tokens, so this record must stop saying `.signedIn` too, or
+    /// status readers (`paraair setup-status`) keep reporting the account as signed in here. Only a record with the
+    /// same id and binding changes; the vault isn't touched. Returns whether this folder held such a record that was
+    /// still signed in.
+    @discardableResult
+    public func markSignedOut(_ id: String, binding: String) throws -> Bool {
+        try withLock {
+            try ConnectionStore.validateID(id)
+            guard FileManager.default.fileExists(atPath: file(id).path) else { return false }
+            var record = try load(id)
+            guard record.binding == binding, record.state == .signedIn else { return false }
+            record.state = .signedOut; record.updatedAt = Date()
+            try write(record)
+            return true
+        }
+    }
+
     /// `.signedOut` → EACCES; tokens bound to another record → EXDEV; no refresh token → EACCES.
     public func credentials(_ id: String, vault: any ConnectionVault) throws -> (CloudAccount, OAuthTokens) {
         let record = try load(id)

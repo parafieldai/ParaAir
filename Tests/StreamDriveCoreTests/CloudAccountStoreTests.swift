@@ -56,6 +56,27 @@ final class CloudAccountStoreTests: XCTestCase {
         expectDriveError(EACCES) { _ = try store.credentials(account.id, vault: vault) }
     }
 
+    /// A sign-out in one folder removes the shared Keychain item; the other folders' copies are marked signed out so
+    /// status readers stop reporting the account as signed in there. Another user's record, or one already signed out,
+    /// is left as it is.
+    func testMarkSignedOutUpdatesSharedCopiesOnly() throws {
+        let first = try cloudTestRoot(self), second = try cloudTestRoot(self), vault = TestConnectionVault()
+        let account = CloudAccount(issuer: issuer, userID: user(), email: "person@example.test")
+        try CloudAccountStore(root: first).signIn(account, tokens: tokens(), vault: vault)
+        try CloudAccountStore(root: second).share(try CloudAccountStore(root: first).load(account.id), vault: vault)
+        try CloudAccountStore(root: first).signOut(account.id, vault: vault)
+        XCTAssertEqual(try CloudAccountStore(root: second).load(account.id).state, .signedIn, "a copy keeps saying signed in until marked")
+        XCTAssertTrue(try CloudAccountStore(root: second).markSignedOut(account.id, binding: account.binding))
+        XCTAssertEqual(try CloudAccountStore(root: second).load(account.id).state, .signedOut)
+        XCTAssertFalse(try CloudAccountStore(root: second).markSignedOut(account.id, binding: account.binding), "already signed out")
+        let empty = try cloudTestRoot(self)
+        XCTAssertFalse(try CloudAccountStore(root: empty).markSignedOut(account.id, binding: account.binding), "no record here")
+        let third = try cloudTestRoot(self)
+        try CloudAccountStore(root: third).signIn(account, tokens: tokens("2"), vault: vault)
+        XCTAssertFalse(try CloudAccountStore(root: third).markSignedOut(account.id, binding: "another-binding"))
+        XCTAssertEqual(try CloudAccountStore(root: third).load(account.id).state, .signedIn, "a record bound to another user is untouched")
+    }
+
     func testUnreadableRecordDoesNotHideOthers() throws {
         let root = try cloudTestRoot(self), store = CloudAccountStore(root: root), vault = TestConnectionVault()
         let good = CloudAccount(issuer: issuer, userID: user(), email: "good@example.test")

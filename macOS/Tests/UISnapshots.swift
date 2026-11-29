@@ -28,6 +28,7 @@ struct UISnapshots {
         failures += checkLegalLinks()
         failures += checkLaunchGaps()
         failures += try checkDiagnosticsHelper()
+        failures += try checkSignOutDrives()
 
         for (name, input) in homeScenarios {
             for appearance in [NSAppearance.Name.aqua, .darkAqua]
@@ -686,6 +687,74 @@ struct UISnapshots {
                                                            cloudWorkspaceID: workspaceID))
         }
         return root
+    }
+
+    /// Sign-out ejects the account's drives first and waits while one is in use; it then signs the account out in every
+    /// folder sharing its sign-in and tells the app, which takes idle signed-out folders off the Drives list.
+    @MainActor
+    static func checkSignOutDrives() throws -> [String] {
+        var failures: [String] = []
+        func expect(_ condition: Bool, _ message: String) { if !condition { failures.append("sign-out: " + message) } }
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent("paraair-ui-signout-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let vault = MemoryVault()
+        let dependencies = EngineOpenDependencies(cloudVault: vault, cloudConfiguration: .ephemeral, cloudPolicy: .init(allowsLoopbackHTTP: false))
+        let first = try seedSignedIn(base.appendingPathComponent("first", isDirectory: true), vault: vault, drive: true)
+        let account = try XCTUnwrapAccount(first)
+        // A second folder holding one more drive of the same sign-in (CloudAccountStore.share), as the paraair CLI makes.
+        let second = base.appendingPathComponent("second", isDirectory: true)
+        try CloudAccountStore(root: second).share(account, vault: vault)
+        try ProfileStore(root: second).save(DriveProfile(name: "ParaOS-B", backend: .paraairCloud, blockSize: 4_194_304, displayName: "ParaOS-B",
+                                                         cloudIssuer: fixtureIssuer.absoluteString, cloudAccountID: account.id,
+                                                         cloudDriveID: fixtureDrives[1].id))
+        let model = CloudAccountModel(stateRoot: first, dependencies: dependencies, baseURL: { _ in fixtureIssuer },
+                                      summaryLoader: { _ in (fixtureMe(stored: 0), fixtureWorkspaceID) }, uploader: { _, _ in UploadActivity() },
+                                      driveLister: { _, _ in (fixtureDrives, fixtureMe(stored: 0)) },
+                                      membersService: MembersBox(fixtureMembers()).service, deletionService: DeletionBox(nil).service)
+        model.knownStateRoots = { [first, second] }
+        var ejected: [String] = [], told: [String] = []
+        model.ejectAccountDrives = { id in ejected.append(id); return ["ParaOS"] }
+        model.accountSignedOut = { id in told.append(id) }
+        settle { model.signedInAccount != nil }
+        model.signOut(uploadFirst: false)
+        settle { !model.isBusy && model.message != nil }
+        expect(ejected == [account.id], "the account's drives are ejected before signing out")
+        expect(model.signedInAccount?.id == account.id && model.phase == .signedIn(account), "a drive in use keeps the account signed in")
+        expect(model.message == "“ParaOS” is in use, so you’re still signed in. Close the files open on it, then sign out again.",
+               "a drive in use is named: \(model.message ?? "nil")")
+        expect((try? CloudAccountStore(root: first).load(account.id).state) == .signedIn, "nothing is signed out while a drive is in use")
+        expect(told.isEmpty, "the app isn't told of a sign-out that didn't happen")
+        expect(CloudAccountModel.busyMessage(["ParaOS", "ParaOS-B"])
+               == "“ParaOS” and “ParaOS-B” are in use, so you’re still signed in. Close the files open on them, then sign out again.", "two busy drives")
+
+        model.ejectAccountDrives = { id in ejected.append(id); return [] }
+        model.signOut(uploadFirst: false)
+        settle { model.phase == .signedOut }
+        expect(model.phase == .signedOut, "with its drives ejected the account signs out")
+        expect((try? CloudAccountStore(root: first).load(account.id).state) == .signedOut, "the selected folder says signed out")
+        expect((try? CloudAccountStore(root: second).load(account.id).state) == .signedOut, "the other folder sharing the sign-in says signed out too")
+        expect(told == [account.id], "the app is told, to tidy the Drives list")
+
+        // Which folders may leave the list: signed out, unmounted, nothing to upload, only ParaAir Cloud drives.
+        let none: (String, [URL]) -> Int? = { _, _ in 0 }
+        expect(SignedOutFolders.idle(second, accountID: account.id, mounted: [], pending: none), "an idle signed-out folder leaves the list")
+        expect(SignedOutFolders.idle(second, accountID: nil, mounted: [], pending: none), "any signed-out account's idle folder, after switching")
+        expect(!SignedOutFolders.idle(second, accountID: "another-account", mounted: [], pending: none), "another account's sign-out leaves it")
+        expect(!SignedOutFolders.idle(second, accountID: account.id, mounted: [], pending: { _, _ in 2 }), "files waiting to upload keep it listed")
+        expect(!SignedOutFolders.idle(second, accountID: account.id, mounted: [], pending: { _, _ in nil }), "an unreadable count keeps it listed")
+        var mountedDrive = try ProfileStore(root: second).list()[0]
+        mountedDrive.mountPoint = "/Volumes/ParaOS-B"
+        try ProfileStore(root: second).save(mountedDrive, overwrite: true)
+        expect(!SignedOutFolders.idle(second, accountID: account.id, mounted: ["/Volumes/ParaOS-B"], pending: none), "a mounted drive keeps it listed")
+        let signedIn = try seedSignedIn(base.appendingPathComponent("still-signed-in", isDirectory: true), vault: vault, drive: true)
+        expect(!SignedOutFolders.idle(signedIn, accountID: nil, mounted: [], pending: none), "a signed-in folder stays listed")
+        return failures
+    }
+
+    /// The one account seedSignedIn saved in `root`.
+    static func XCTUnwrapAccount(_ root: URL) throws -> CloudAccount {
+        guard let account = CloudAccountStore(root: root).list().accounts.first else { throw DriveError(ENOENT, "no seeded account") }
+        return account
     }
 
     /// Runs the main run loop until `done` or five seconds.
