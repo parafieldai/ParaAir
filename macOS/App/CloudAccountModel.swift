@@ -178,11 +178,11 @@ final class CloudAccountModel: ObservableObject {
         reload()
         if policy.allowsLoopbackHTTP { developerAddress = self.baseURL?.absoluteString ?? "" }
         // Back from the browser: the payment or portal change shows as soon as the service has it, also after the
-        // watch has given up while a payment page is still open.
+        // watch has given up while a payment page is still open, or when the trial was started on the account web page.
         activation = NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
             .sink { [weak self] _ in
                 MainActor.assumeIsolated {
-                    guard let self, self.billingWatch != nil || self.pendingCheckout != nil else { return }
+                    guard let self, self.billingWatch != nil || self.pendingCheckout != nil || self.storageStep.offersCheckout else { return }
                     self.reloadSummary()
                 }
             }
@@ -208,6 +208,9 @@ final class CloudAccountModel: ObservableObject {
         return me.workspaces.first { $0.id == id }
     }
     private var driveWorkspaceID: String? { profile?.cloudWorkspaceID ?? workspaceID }
+    /// What the drive's workspace needs before it can hold files, from the loaded summary (`.ready` while it isn't
+    /// loaded): a new self-serve account's workspace has no storage until its free trial or a plan starts.
+    var storageStep: ParaAirCloudStorageStep { summaryState == .loaded ? ParaAirCloudStorageStep.of(workspace) : .ready }
     /// The summary state as shown: a loaded summary whose drive workspace is unknown reads as unavailable, with Retry.
     var presentationState: CloudSummaryState { summaryState == .loaded && summary != nil && workspace == nil ? .failed : summaryState }
     var usage: CloudUsage {

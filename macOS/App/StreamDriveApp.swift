@@ -118,6 +118,7 @@ final class MenuModel: ObservableObject {
         var errors: [String: String] = [:]
         var outcomes: [String: RenewalOutcome] = [:]
         var cloud: [String: RenewalOutcome] = [:]
+        var storageStep: ParaAirCloudStorageStep = .ready
     }
     /// Folders besides the selected one whose drive mounts at login (spec D5).
     private var loginMounts = LoginMountFolders()
@@ -136,6 +137,11 @@ final class MenuModel: ObservableObject {
     @Published var mounting = false { didSet { if !mounting { mountingFolder = nil } } }
     /// The state folder whose drive is mounting.
     @Published private(set) var mountingFolder: String?
+    /// The selected folder's ParaAir Cloud summary, watched for a workspace that gains storage (cloudStorageChanged).
+    private var cloudStorageObservation: AnyCancellable?
+    /// Set when a sign-in or drive choice makes a drive ready (adoptStateRoot): the next loaded summary decides whether
+    /// setup offers the free trial.
+    private var offerStorageStepAfterSetup = false
     /// Accounts being signed out: their drives don't mount until the sign-out ends (MenuModel.ejectDrives(ofAccount:)).
     private var signingOutAccounts: Set<String> = []
     /// Changes whenever a sign-in restores folders, so a Drives-list cleanup started before it doesn't remove them.
@@ -483,6 +489,9 @@ final class MenuModel: ObservableObject {
 
     private func observeCloudAccount() {
         cloudObservation = cloudAccount.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
+        // @Published sends before the change: read the new state on the next turn of the main loop.
+        cloudStorageObservation = cloudAccount.$summary.combineLatest(cloudAccount.$summaryState)
+            .receive(on: DispatchQueue.main).sink { [weak self] _ in self?.cloudStorageChanged() }
         cloudAccount.updateApp = { [weak self] in self?.updateApp() }
         cloudAccount.refreshPendingUploads = { [weak self] in await self?.activity.refreshNow() }
         cloudAccount.knownStateRoots = { [weak self] in self?.knownStateRoots() ?? [] }
@@ -520,6 +529,9 @@ final class MenuModel: ObservableObject {
                     guard !Task.isCancelled else { return }
                     nextRenewal = Date().addingTimeInterval(renewed ? 30 : 1)
                 }
+                if renewed, self.profiles.first?.backend == .paraairCloud {
+                    self.cloudAccount.reloadSummary(maxAge: 300)
+                }
                 if first, renewed {
                     first = false
                     if self.mountOnLaunch, let profile = self.profiles.first, !self.isMounted(profile) {
@@ -537,7 +549,6 @@ final class MenuModel: ObservableObject {
                 guard !Task.isCancelled else { return }
                 if renewed {
                     self.renewOtherRootsInBackground(excluding: root)
-                    if self.profiles.first?.backend == .paraairCloud { self.cloudAccount.reloadSummary(maxAge: 300) }
                 }
                 var delay = max(1, nextRenewal.timeIntervalSinceNow)
                 if self.waitsForMount, self.extensionState != .enabled, self.stalePendingChecks < 10 {
@@ -602,7 +613,9 @@ final class MenuModel: ObservableObject {
             let cloud = await services.cloud.renewDue()
             logRenewal(root: root, report: report, cloud: cloud, started: started, selected: false)
             guard !report.alreadyRunning, isKnown(root) else { continue }
-            otherRenewals[root.path] = FolderRenewal(errors: report.errors, outcomes: report.outcomes, cloud: cloud)
+            let step = await Self.otherFolderStorageStep(root: root)
+            guard isKnown(root) else { continue }
+            otherRenewals[root.path] = FolderRenewal(errors: report.errors, outcomes: report.outcomes, cloud: cloud, storageStep: step)
             resumeLoginMounts()
         }
         // Read again: the selected folder may have changed while this ran.
@@ -623,9 +636,26 @@ final class MenuModel: ObservableObject {
             let cloud = await services.cloud.renewDue()
             self.logRenewal(root: root, report: report, cloud: cloud, started: started, selected: false)
             guard !report.alreadyRunning, self.isKnown(root) else { return }
-            self.otherRenewals[root.path] = FolderRenewal(errors: report.errors, outcomes: report.outcomes, cloud: cloud)
+            let step = await Self.otherFolderStorageStep(root: root)
+            guard self.isKnown(root) else { return }
+            self.otherRenewals[root.path] = FolderRenewal(errors: report.errors, outcomes: report.outcomes, cloud: cloud, storageStep: step)
             self.resumeLoginMounts()
         }
+    }
+
+    /// Checks whether another folder's ParaAir Cloud drive is still waiting for its free trial or plan before mounting.
+    /// Offline or unresolved checks return `.ready` so cached drives keep mounting offline.
+    nonisolated private static func otherFolderStorageStep(root: URL) async -> ParaAirCloudStorageStep {
+        (try? await ParaAirCloudBlocking.run {
+            guard let profile = (try? ProfileStore(root: root).list())?.first,
+                  profile.backend == .paraairCloud,
+                  let accountID = profile.cloudAccountID,
+                  let (_, api) = try? CloudDriveSetup.api(accountID: accountID, stateRoot: root),
+                  let me = try? api.me() else { return .ready }
+            let wsID = profile.cloudWorkspaceID ?? profile.cloudDriveID.flatMap { try? api.drive($0).drive.workspaceId }
+            guard let wsID else { return .ready }
+            return ParaAirCloudStorageStep.of(me, workspaceID: wsID)
+        }) ?? .ready
     }
 
     /// A mount waits on the extension: the selected folder's continuation or a kept folder's login mount.
@@ -654,10 +684,16 @@ final class MenuModel: ObservableObject {
             }
             let renewal = otherRenewals[root.path]
             let issue = renewal.flatMap { storageIssue(profile, root: root, renewal: $0) }
-            let readiness = AutoMountReadiness(credentialCheckFinished: renewal != nil, storageBlocked: issue != nil,
+            let unpaid = profile.backend == .paraairCloud && renewal?.storageStep.offersCheckout == true
+            let readiness = AutoMountReadiness(credentialCheckFinished: renewal != nil, storageBlocked: issue != nil || unpaid,
                                                extensionState: extensionState, checkingExtension: checkingExtension,
                                                mounted: isMounted(profile), mounting: mounting)
             AppLog.setup.notice("login mount folder=\(root.path, privacy: .private(mask: .hash)) \(readiness.description, privacy: .public)")
+            if unpaid {
+                pendingLoginMounts.removeAll { $0 == root }
+                setOtherDriveIssue(Self.otherDriveUnpaidNotice(profile, root: root, step: renewal?.storageStep), root: root)
+                continue
+            }
             setOtherDriveIssue(issue == nil ? nil : Self.otherDriveNotice(profile, root: root), root: root)
             guard readiness.mounted || readiness.canStartMount else { continue }
             // Stays queued until the /Volumes helper is allowed (macOS 26); allowing it resumes this.
@@ -675,6 +711,13 @@ final class MenuModel: ObservableObject {
         "“\(profile.finderName)” didn’t connect at login. Choose its state folder, \(root.path), with Choose State Folder… to review it."
     }
 
+    private static func otherDriveUnpaidNotice(_ profile: DriveProfile, root: URL, step: ParaAirCloudStorageStep?) -> String {
+        if let days = step?.trialDays {
+            return "“\(profile.finderName)” has no storage yet. Choose its state folder, \(root.path), with Choose State Folder… to start your \(days)-day free trial."
+        }
+        return "“\(profile.finderName)” has no storage yet. Choose its state folder, \(root.path), with Choose State Folder… to choose a plan."
+    }
+
     /// The first drive of another folder that didn't connect at login.
     var otherDriveNotice: String? { otherDriveIssues.sorted { $0.key < $1.key }.first?.value }
 
@@ -684,7 +727,12 @@ final class MenuModel: ObservableObject {
         if isMounted(profile) { reveal(profile); return }
         setOtherDriveIssue(nil, root: root)
         if !pendingLoginMounts.contains(where: { $0.path == root.path }) { pendingLoginMounts.append(root) }
-        if otherRenewals[root.path] == nil { renewNow(root) }
+        if otherRenewals[root.path]?.storageStep.offersCheckout == true {
+            otherRenewals[root.path] = nil
+        }
+        if otherRenewals[root.path] == nil {
+            renewNow(root)
+        }
         resumeLoginMounts()
         refreshExtensionInBackground(trigger: "connect-other")
     }
@@ -779,6 +827,8 @@ final class MenuModel: ObservableObject {
     /// for it to end; the new folder is renewed from the start.
     func adoptStateRoot(_ url: URL) {
         let root = url.standardizedFileURL
+        // A drive just became ready: once its summary loads, setup offers the trial if the workspace has no storage.
+        offerStorageStepAfterSetup = true
         // Saved at once, so the folder is renewed now and selected at the next launch even
         // if the switch below has to wait.
         rememberStateRoot(root)
@@ -803,6 +853,9 @@ final class MenuModel: ObservableObject {
         reload()
         logLifecycle("adopt-folder")
         startRenewal()
+        // A fresh model (another folder) has no summary yet; the same model's may already hold /v1/me from sign-in.
+        cloudAccount.reloadSummary(maxAge: 60)
+        cloudStorageChanged()
         // The folder just left may be a signed-out account's (signed out, then signed in as someone else).
         forgetSignedOutFolders()
         if let profile = profiles.first { continueSetup(profile) }
@@ -1238,6 +1291,14 @@ final class MenuModel: ObservableObject {
             return
         }
         requestContinuation(profile, reason: "continue-setup")
+        if profile.backend == .paraairCloud {
+            if cloudAccount.summaryState == .idle {
+                cloudAccount.reloadSummary()
+            } else if cloudAccount.storageStep.offersCheckout {
+                windowRequest = "storage-settings"
+                cloudAccount.presentPlans()
+            }
+        }
         Task { await refreshExtensionStatus(trigger: "continue-setup") }
     }
     /// Each time ParaAir comes to the front: checks the switch again while it is off (the person may have turned it
@@ -1304,10 +1365,49 @@ final class MenuModel: ObservableObject {
     }
     /// The one readiness value both the take decision and `canMount` read.
     func readiness(_ profile: DriveProfile) -> AutoMountReadiness {
-        AutoMountReadiness(credentialCheckFinished: credentialCheckFinished, storageBlocked: connectionIssue(profile) != nil,
+        AutoMountReadiness(credentialCheckFinished: credentialCheckFinished, storageBlocked: connectionIssue(profile) != nil || awaitingStorage(profile),
                            extensionState: extensionState, checkingExtension: checkingExtension,
                            mounted: isMounted(profile), mounting: mounting)
     }
+    /// A ParaAir Cloud drive whose workspace has no storage yet, while the person can start its free trial or a plan,
+    /// waits for that before it mounts (owner 2026-11-29): mounted, it would show 0 bytes in Finder and refuse every file.
+    /// At launch it also waits for `/v1/me` to settle so an unpaid workspace isn't mounted before its summary arrives; an
+    /// offline or failed summary (`summaryState == .failed`) lets cached drives mount. A member who can't buy still mounts.
+    private func awaitingStorage(_ profile: DriveProfile) -> Bool {
+        guard profile.backend == .paraairCloud, cloudAccount.signedInAccount != nil else { return false }
+        switch cloudAccount.summaryState {
+        case .idle, .loading:
+            return true
+        case .loaded:
+            return cloudAccount.storageStep.offersCheckout
+        case .failed:
+            return false
+        }
+    }
+
+    /// The selected folder's ParaAir Cloud summary changed: right after setup, a workspace with no storage yet gets the
+    /// plan sheet by itself (once), and a drive that waited for storage mounts once it has some (or if `/v1/me` failed).
+    private func cloudStorageChanged() {
+        switch cloudAccount.summaryState {
+        case .idle, .loading:
+            return
+        case .failed:
+            offerStorageStepAfterSetup = false
+            resumeWaitingWork(trigger: "cloud-storage-failed")
+        case .loaded:
+            let step = cloudAccount.storageStep
+            if offerStorageStepAfterSetup {
+                offerStorageStepAfterSetup = false
+                if step.offersCheckout {
+                    AppLog.setup.notice("setup offers the free trial: the workspace has no storage yet")
+                    windowRequest = "storage-settings"
+                    cloudAccount.presentPlans()
+                }
+            }
+            if !step.offersCheckout { resumeWaitingWork(trigger: "cloud-storage") }
+        }
+    }
+
     /// Only issues that must stop an automatic mount. Transient and not-yet-due renewal
     /// problems keep working credentials and appear as `renewalError` notices instead.
     func connectionIssue(_ profile: DriveProfile) -> String? {

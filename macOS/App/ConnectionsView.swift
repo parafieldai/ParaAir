@@ -28,8 +28,11 @@ struct ConnectionsView: View {
     var body: some View {
         AirPage {
             CloudAccountSection(model: cloud) { root in
+                let needsPlan = cloud.storageStep.offersCheckout
                 onCloudDriveReady(root)
-                openWindow(id: "connections")
+                if !needsPlan, !cloud.planSheetPresented {
+                    openWindow(id: "connections")
+                }
             }
 
             // A team drive's people, for its owners and admins.

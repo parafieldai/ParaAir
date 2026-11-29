@@ -27,14 +27,22 @@ Download `ParaAir-<version>-windows-x64.zip` (portable, includes Swift runtime D
 ```powershell
 # 1. Install WinFsp 2.2 (winfsp-2.2.26323.msi from https://github.com/winfsp/winfsp/releases/tag/v2.2)
 
-# 2. Sign in to ParaAir Cloud (opens default browser, saves tokens in Windows Credential Manager)
+# 2. Sign in to ParaAir Cloud (opens default browser, saves tokens in Windows Credential Manager).
+#    If the account is new (no storage yet), sign-in displays the 7-day free trial terms right away.
 paraair-winfsp sign-in
 
-# 3. If you have multiple drives, attach one by ID:
+# 3. Start your 7-day free trial (if your workspace has no plan yet):
+#    First review the plan terms and consent text:
+paraair-winfsp plan
+#    Then confirm explicit agreement to open Stripe Checkout directly (no second sign-in),
+#    or open the web link printed by `plan` if you have a promo code:
+paraair-winfsp plan --agree --trial-days 7 --disclosure-version <version-shown-above>
+
+# 4. If you have multiple drives, attach one by ID:
 paraair-winfsp attach --drive <drive-id>
 
-# 4. Mount your streaming drive (assign drive letter P: in disk mode)
-paraair-winfsp mount --profile my-drive --mount-point P:
+# 5. Mount your streaming drive (assign drive letter P: in disk mode; refuses an unpaid 0-byte workspace until the trial starts)
+paraair-winfsp mount --profile ParaAir-Cloud --mount-point P:
 
 # Automatic free drive letter (Z: downward) in network-drive mode
 paraair-winfsp mount --profile my-drive --mount-point * --network --volume-prefix \paraair\my-drive

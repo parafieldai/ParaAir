@@ -156,6 +156,11 @@ public enum CloudDriveSetup {
         }
     }
 
+    /// Opens an authenticated `ParaAirCloudAPI` client for a signed-in account in `stateRoot`.
+    public static func api(accountID: String, stateRoot: URL, dependencies: EngineOpenDependencies = .live) throws -> (CloudAccount, ParaAirCloudAPI) {
+        try connect(accountID: accountID, stateRoot: stateRoot, dependencies: dependencies)
+    }
+
     private static func connect(accountID: String, stateRoot: URL, dependencies: EngineOpenDependencies) throws -> (CloudAccount, ParaAirCloudAPI) {
         let account = try CloudAccountStore(root: stateRoot).load(accountID)
         guard account.state == .signedIn else { throw DriveError(EACCES, "Sign in to ParaAir Cloud") }

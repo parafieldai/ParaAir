@@ -105,6 +105,10 @@ struct CloudUsage: Equatable {
 struct HomePresentation: Equatable {
     enum Tone: Equatable { case good, working, attention, problem, neutral }
     static let noStorageTitle = "Connected, no storage yet"
+    /// A new ParaAir Cloud drive before its free trial or plan: setup waits to put it in Finder (it would show 0 bytes
+    /// and refuse every file) and offers the trial instead.
+    static let startTrialTitle = "Start your free trial"
+    static let choosePlanTitle = "Choose a plan"
 
     enum Action: Equatable {
         case addStorage, createDrive, signInAgain, openSystemSettings, connectDrive, openInFinder
@@ -335,6 +339,21 @@ struct HomePresentation: Equatable {
             result = .init(status: extensionStatus(input.extensionState, stillOff: false, turnedOff: false),
                            primary: .init(action: .openSystemSettings, title: "Open System Settings"),
                            offersCheckAgain: true)
+        } else if input.storageKind == .paraairCloud, let cloud = input.cloudUsage,
+                  cloud.state == .idle || cloud.state == .loading {
+            result = .init(status: .init(title: "Checking plan and usage…",
+                                         detail: "ParaAir is checking your ParaAir Cloud workspace.", tone: .working),
+                           primary: .init(action: .connectDrive, title: "Connect Drive", enabled: false, busy: true))
+        } else if input.storageKind == .paraairCloud, let cloud = input.cloudUsage, cloud.state == .loaded,
+                  ParaAirCloudStorageStep.of(cloud.workspace).offersCheckout,
+                  let control = cloud.billing.controls.first(where: { $0.action == .choosePlan }) {
+            // Setup's next step for a new drive with no storage yet: the trial, before the drive goes into Finder.
+            let days = cloud.workspace?.billing?.trialDays
+            result = .init(status: .init(title: days == nil ? Self.choosePlanTitle : Self.startTrialTitle,
+                                         detail: days.map { "Your ParaAir Cloud drive is ready. Start your \($0)-day free trial to give it storage, and ParaAir puts it in Finder. Nothing is charged before the trial ends." }
+                                             ?? "Your ParaAir Cloud drive is ready. Choose a plan to give it storage, and ParaAir puts it in Finder.",
+                                         tone: .attention),
+                           primary: .init(action: .choosePlan, title: control.title))
         } else if input.mountFailed {
             // The switch reads on, yet macOS didn't open the drive: most often the switch isn't in effect yet (macOS keeps
             // reporting it on after an install until it is turned off and on), so walk through it again.
@@ -370,7 +389,8 @@ struct HomePresentation: Equatable {
         if let error = input.error { result.notices.append(.init(id: "error", text: error, tone: .problem)) }
         if let copies = otherCopiesNotice(input.otherCopies) { result.notices.append(copies) }
         // The no-storage status already says what the billing notice would; the notice stays in Storage Settings.
-        result.notices += selectedDriveNotices(input, named: nil, mountDrive: nil, billing: result.status.title != Self.noStorageTitle,
+        let suppressesBilling = [Self.noStorageTitle, Self.startTrialTitle, Self.choosePlanTitle].contains(result.status.title)
+        result.notices += selectedDriveNotices(input, named: nil, mountDrive: nil, billing: !suppressesBilling,
                                                listed: false)
         return result
     }
@@ -449,6 +469,15 @@ struct HomePresentation: Equatable {
             .sorted { (rank($0.element.state), $0.offset) < (rank($1.element.state), $1.offset) }
             .map { item in
                 var row = row(item.element)
+                if row.id == selectedDriveID, row.state == .off, input.connectionIssue == nil, input.storageKind == .paraairCloud,
+                   let cloud = input.cloudUsage, cloud.state == .loaded,
+                   ParaAirCloudStorageStep.of(cloud.workspace).offersCheckout,
+                   let control = cloud.billing.controls.first(where: { $0.action == .choosePlan }) {
+                    row.stateTitle = CloudUsagePresentation.noStorage
+                    row.tone = .attention
+                    row.action = .choosePlan
+                    row.actionTitle = control.title
+                }
                 // The selected drive's Connect starts a mount, which waits for one already running; another folder's
                 // Connect only queues its drive. Switching folders waits for any mount or drive creation.
                 if row.id == selectedDriveID, row.action == .connectDrive { row.enabled = !input.otherMountRunning }
