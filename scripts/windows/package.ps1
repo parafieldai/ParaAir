@@ -147,6 +147,7 @@ if ($BuildMsi) {
     if ($MsiVersion -notmatch '^\d+\.\d+\.\d+(\.\d+)?$') { $MsiVersion = "0.1.0" }
     $MsiOut = Join-Path $DistRoot "$StageName.msi"
     & wix build (Join-Path $RepoRoot "windows\installer\ParaAir.wxs") `
+        -arch $Arch `
         -d "ProductVersion=$MsiVersion" `
         -d "StageDir=$StageDir" `
         -o $MsiOut

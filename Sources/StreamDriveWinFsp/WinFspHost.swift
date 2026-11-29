@@ -127,9 +127,8 @@ public final class WinFspHost: @unchecked Sendable {
     /// Returns the actual mount point assigned by WinFsp (e.g. `"Z:"`), or nil when unmounted.
     public var activeMountPoint: String? {
         lock.lock()
-        let h = hostHandle
-        lock.unlock()
-        guard let h else { return nil }
+        defer { lock.unlock() }
+        guard let h = hostHandle else { return nil }
         var buf = [CChar](repeating: 0, count: 512)
         let len = paraair_winfsp_get_mount_point(h, &buf, buf.count)
         guard len > 0 else { return nil }
@@ -139,9 +138,8 @@ public final class WinFspHost: @unchecked Sendable {
     /// Sends a change notification to Windows Explorer for a remote change.
     public func notifyExplorer(windowsPath: String, isDirectory: Bool) {
         lock.lock()
-        let h = hostHandle
-        lock.unlock()
-        guard let h else { return }
+        defer { lock.unlock() }
+        guard let h = hostHandle else { return }
         // FILE_NOTIFY_CHANGE_FILE_NAME (0x1) | DIR_NAME (0x2) | SIZE (0x8) | LAST_WRITE (0x10)
         let filter: UInt32 = isDirectory ? 0x0000_0003 : 0x0000_0019
         let action: UInt32 = 0x0000_0003 // FILE_ACTION_MODIFIED
@@ -154,15 +152,16 @@ public final class WinFspHost: @unchecked Sendable {
     public func unmount() {
         volume.stopBackgroundTasks()
         volume.onRemoteChange = nil
+        let ctx: Unmanaged<BridgeContext>?
         lock.lock()
         let h = hostHandle
-        let ctx = retainedContext
         hostHandle = nil
+        ctx = retainedContext
         retainedContext = nil
-        lock.unlock()
         if let h {
             paraair_winfsp_unmount(h)
         }
+        lock.unlock()
         ctx?.release()
     }
 

@@ -241,30 +241,7 @@ final class WinFspVolumeTests: XCTestCase {
 
     // MARK: - Windows illegal characters, housekeeping, and read-only volume
 
-    func testIllegalColonFilenameRoundTripsThroughSFMAndWindowsHousekeepingStaysLocal() throws {
-        // Seed a file with a colon (valid on macOS/Linux, forbidden on Windows) — macOS LocalDirectoryBackend accepts ":" on APFS.
-        // Note: on APFS ":" is translated by BSD/HFS; use "?" which is legal on APFS and illegal on Windows!
-        try seed("what?now.txt", data: Data("question".utf8))
-
-        guard case .success(let (rootH, _)) = volume.open("\\", createOptions: [.directoryFile], grantedAccess: 1) else {
-            return XCTFail("open root failed")
-        }
-        guard case .success(let entries) = volume.readDirectory(handle: rootH, pattern: nil, marker: nil) else {
-            return XCTFail("list failed")
-        }
-        volume.close(handle: rootH)
-        XCTAssertEqual(entries.map(\.name), ["what\u{F025}now.txt"])
-
-        // Opening the SFM-encoded Windows name reads the exact remote bytes.
-        guard case .success(let (fh, _)) = volume.open("\\what\u{F025}now.txt", createOptions: [], grantedAccess: 1) else {
-            return XCTFail("open SFM-encoded file failed")
-        }
-        guard case .success(let data) = volume.read(handle: fh, offset: 0, length: 32) else {
-            return XCTFail("read SFM-encoded file failed")
-        }
-        volume.close(handle: fh)
-        XCTAssertEqual(String(data: data, encoding: .utf8), "question")
-
+    func testWindowsHousekeepingStaysLocal() throws {
         // Windows housekeeping: desktop.ini, Thumbs.db, ~$Report.docx stay local; $RECYCLE.BIN is refused.
         XCTAssertTrue(Housekeeping.isLocalOnly("/desktop.ini"))
         XCTAssertTrue(Housekeeping.isLocalOnly("/sub/Thumbs.db"))
@@ -369,6 +346,10 @@ final class WinFspVolumeTests: XCTestCase {
         let svc = try WinFspCLIParser.parse(["service", "--profile", "team", "--service-name", "ParaAirTeam", "--network", "--volume-prefix", "\\paraair\\team"])
         XCTAssertEqual(svc, .service(MountRequest(profile: "team", volumePrefix: "\\paraair\\team", networkDrive: true), serviceName: "ParaAirTeam"))
 
+        // WinFsp.Launcher substitutes full UNC (\ParaAir\team) into %1 when invoked via `net use P: \\ParaAir\team`.
+        let launcherSvc = try WinFspCLIParser.parse(["service", "--profile", "\\ParaAir\\team", "--mount-point", "P:"])
+        XCTAssertEqual(launcherSvc, .service(MountRequest(profile: "team", mountPoint: "P:", volumePrefix: "\\ParaAir\\team", networkDrive: true), serviceName: "ParaAir"))
+
         XCTAssertThrowsError(try WinFspCLIParser.parse(["mount"]))
         XCTAssertThrowsError(try WinFspCLIParser.parse(["mount", "--profile", "team", "--mount-point", "bad"]))
 
@@ -408,6 +389,7 @@ final class WinFspVolumeTests: XCTestCase {
                 "/README.md": Data("UPPER".utf8),
                 "/readme.md": Data("lower".utf8),
                 "/clip 12:34.mp4": Data("colon-video".utf8),
+                "/what?now.txt": Data("question".utf8),
                 "/CON.txt": Data("reserved-device".utf8)
             ]
             func stat(_ path: String) throws -> FileEntry {
@@ -450,6 +432,7 @@ final class WinFspVolumeTests: XCTestCase {
         XCTAssertTrue(names.contains("README.md"))
         XCTAssertTrue(names.contains("readme (Case Conflict 2).md"))
         XCTAssertTrue(names.contains("clip 12\u{F022}34.mp4"))
+        XCTAssertTrue(names.contains("what\u{F025}now.txt"))
         XCTAssertTrue(names.contains("CON (reserved).txt"))
 
         // Read every single one cleanly through its Windows-visible name!
@@ -462,6 +445,7 @@ final class WinFspVolumeTests: XCTestCase {
         XCTAssertEqual(readText("\\README.md"), "UPPER")
         XCTAssertEqual(readText("\\readme (Case Conflict 2).md"), "lower")
         XCTAssertEqual(readText("\\clip 12\u{F022}34.mp4"), "colon-video")
+        XCTAssertEqual(readText("\\what\u{F025}now.txt"), "question")
         XCTAssertEqual(readText("\\CON (reserved).txt"), "reserved-device")
     }
 }

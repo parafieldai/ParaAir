@@ -31,7 +31,7 @@ final class SocketLoopbackOAuthListener: @unchecked Sendable {
     private var callbackWaiter: CheckedContinuation<URL, Error>?
     private var result: Result<URL, Error>?
     private var timer: DispatchWorkItem?
-    private var activeConnections = 0
+    private var activeClients: Set<SocketHandle> = []
 
     init(redirectURI: URL, timeout: TimeInterval) {
         self.configuredURI = redirectURI
@@ -40,6 +40,7 @@ final class SocketLoopbackOAuthListener: @unchecked Sendable {
 
     deinit {
         closeSocket(listenSocket)
+        for client in activeClients { closeSocket(client) }
     }
 
     func start() async throws -> URL {
@@ -100,13 +101,17 @@ final class SocketLoopbackOAuthListener: @unchecked Sendable {
         queue.async { self.finish(.failure(CancellationError())) }
     }
 
-    private func finish(_ result: Result<URL, Error>) {
+    private func finish(_ result: Result<URL, Error>, preserving accepted: SocketHandle? = nil) {
         guard self.result == nil else { return }
         self.result = result
         timer?.cancel(); timer = nil
         let sock = listenSocket
         listenSocket = Self.invalidSocket
         closeSocket(sock)
+        for client in activeClients where client != accepted {
+            closeSocket(client)
+        }
+        activeClients = accepted.map { [$0] } ?? []
         let waiter = callbackWaiter; callbackWaiter = nil
         waiter?.resume(with: result)
         state = nil
@@ -178,8 +183,8 @@ final class SocketLoopbackOAuthListener: @unchecked Sendable {
             if client == Self.invalidSocket { break }
             var allow = false
             queue.sync {
-                if self.result == nil && self.activeConnections < 8 {
-                    self.activeConnections += 1
+                if self.result == nil && self.activeClients.count < 8 {
+                    self.activeClients.insert(client)
                     allow = true
                 }
             }
@@ -195,15 +200,18 @@ final class SocketLoopbackOAuthListener: @unchecked Sendable {
 
     private func handleClient(_ client: SocketHandle) {
         defer {
-            closeSocket(client)
-            queue.async { self.activeConnections = max(0, self.activeConnections - 1) }
+            let stillTracked = queue.sync { self.activeClients.remove(client) != nil }
+            if stillTracked { closeSocket(client) }
         }
-        setSocketTimeout(client, milliseconds: 5_000)
+        let deadline = Date().addingTimeInterval(5)
         var bytes = Data()
         var buf = [UInt8](repeating: 0, count: 4096)
         let marker = Data("\r\n\r\n".utf8)
         var boundary: Range<Data.Index>?
         while bytes.count <= 16_384 {
+            let remainingMs = Int(deadline.timeIntervalSinceNow * 1000)
+            if remainingMs <= 0 { break }
+            setSocketTimeout(client, milliseconds: max(1, remainingMs))
             let n = recvBytes(client, buffer: &buf)
             if n <= 0 { break }
             bytes.append(contentsOf: buf[0..<n])
@@ -221,7 +229,7 @@ final class SocketLoopbackOAuthListener: @unchecked Sendable {
         let response = "HTTP/1.1 \(accepted ? "200 OK" : "400 Bad Request")\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: \(body.utf8.count)\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'\r\nConnection: close\r\n\r\n" + body
         sendAll(client, data: Data(response.utf8))
         if let url = acceptedURL {
-            queue.async { self.finish(.success(url)) }
+            queue.async { self.finish(.success(url), preserving: client) }
         }
     }
 
@@ -284,7 +292,7 @@ final class SocketLoopbackOAuthListener: @unchecked Sendable {
                 #if os(Windows)
                 let n = Int(send(sock, base.advanced(by: sent).assumingMemoryBound(to: CChar.self), Int32(raw.count - sent), 0))
                 #else
-                let n = send(sock, base.advanced(by: sent), raw.count - sent, 0)
+                let n = send(sock, base.advanced(by: sent), raw.count - sent, Int32(MSG_NOSIGNAL))
                 #endif
                 if n <= 0 { break }
                 sent += n

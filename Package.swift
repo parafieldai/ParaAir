@@ -27,14 +27,56 @@ coreLinkerSettings += [
 #if arch(arm64)
 winFspBridgeLinkerSettings += [
     .linkedLibrary("advapi32"),
-    .linkedLibrary("winfsp-a64")
+    .linkedLibrary("delayimp"),
+    .linkedLibrary("winfsp-a64"),
+    .unsafeFlags(["-DELAYLOAD:winfsp-a64.dll"])
 ]
 #else
 winFspBridgeLinkerSettings += [
     .linkedLibrary("advapi32"),
-    .linkedLibrary("winfsp-x64")
+    .linkedLibrary("delayimp"),
+    .linkedLibrary("winfsp-x64"),
+    .unsafeFlags(["-DELAYLOAD:winfsp-x64.dll"])
 ]
 #endif
+#endif
+
+var packageTargets: [Target] = [
+    .systemLibrary(name: "CSQLite", pkgConfig: "sqlite3"),
+    .target(
+        name: "StreamDriveCore",
+        dependencies: coreDependencies,
+        linkerSettings: coreLinkerSettings
+    ),
+    .target(
+        name: "CWinFspBridge",
+        publicHeadersPath: "include",
+        linkerSettings: winFspBridgeLinkerSettings
+    ),
+    .target(
+        name: "StreamDriveWinFsp",
+        dependencies: ["StreamDriveCore", "CWinFspBridge"]
+    ),
+    .executableTarget(
+        name: "StreamDriveCLI",
+        dependencies: ["StreamDriveCore"]
+    ),
+    .executableTarget(
+        name: "StreamDriveWinFspCLI",
+        dependencies: ["StreamDriveWinFsp", "StreamDriveCore"]
+    ),
+    .testTarget(
+        name: "StreamDriveWinFspTests",
+        dependencies: ["StreamDriveWinFsp", "StreamDriveWinFspCLI", "StreamDriveCore", "CWinFspBridge"]
+    )
+]
+
+#if os(macOS)
+// StreamDriveCoreTests and StreamDriveCLITests currently exercise macOS-only Keychain/Darwin fixtures.
+packageTargets += [
+    .testTarget(name: "StreamDriveCoreTests", dependencies: ["StreamDriveCore", "StreamDriveCLI"]),
+    .testTarget(name: "StreamDriveCLITests", dependencies: ["StreamDriveCLI", "StreamDriveCore"])
+]
 #endif
 
 let package = Package(
@@ -48,36 +90,6 @@ let package = Package(
         .executable(name: "paraair-winfsp", targets: ["StreamDriveWinFspCLI"])
     ],
     dependencies: packageDependencies,
-    targets: [
-        .systemLibrary(name: "CSQLite", pkgConfig: "sqlite3"),
-        .target(
-            name: "StreamDriveCore",
-            dependencies: coreDependencies,
-            linkerSettings: coreLinkerSettings
-        ),
-        .target(
-            name: "CWinFspBridge",
-            publicHeadersPath: "include",
-            linkerSettings: winFspBridgeLinkerSettings
-        ),
-        .target(
-            name: "StreamDriveWinFsp",
-            dependencies: ["StreamDriveCore", "CWinFspBridge"]
-        ),
-        .executableTarget(
-            name: "StreamDriveCLI",
-            dependencies: ["StreamDriveCore"]
-        ),
-        .executableTarget(
-            name: "StreamDriveWinFspCLI",
-            dependencies: ["StreamDriveWinFsp", "StreamDriveCore"]
-        ),
-        .testTarget(name: "StreamDriveCoreTests", dependencies: ["StreamDriveCore", "StreamDriveCLI"]),
-        .testTarget(name: "StreamDriveCLITests", dependencies: ["StreamDriveCLI", "StreamDriveCore"]),
-        .testTarget(
-            name: "StreamDriveWinFspTests",
-            dependencies: ["StreamDriveWinFsp", "StreamDriveWinFspCLI", "StreamDriveCore", "CWinFspBridge"]
-        )
-    ],
+    targets: packageTargets,
     swiftLanguageModes: [.v5]
 )

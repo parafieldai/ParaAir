@@ -17,20 +17,51 @@ final class WindowsNameMappingTests: XCTestCase {
             XCTAssertEqual(encoded, item.expectedWin, item.remote)
             XCTAssertEqual(WindowsNameMapping.decodeComponent(encoded), item.remote, item.remote)
         }
+
+        // Literal SFM PUA scalars (e.g. U+F022 and escape marker U+F02A) round-trip losslessly.
+        for literal in ["literal\u{F022}pua.txt", "escape\u{F02A}marker.txt", "both\u{F02A}\u{F022}:mix.txt"] {
+            let encoded = WindowsNameMapping.encodeComponent(literal)
+            XCTAssertEqual(WindowsNameMapping.decodeComponent(encoded), literal, literal)
+        }
     }
 
     func testReservedDeviceNamesGetVisibleSuffix() {
-        for name in ["CON", "con", "PRN.txt", "aux.log", "NUL", "COM1", "com9.cfg", "LPT1.bin", "COM\u{00B2}"] {
+        for name in ["CON", "con", "PRN.txt", "CON.tar.gz", "aux.log", "NUL", "COM1", "com9.cfg", "LPT1.bin", "COM\u{00B2}"] {
             XCTAssertTrue(WindowsNameMapping.isReservedDeviceName(name), name)
             XCTAssertFalse(WindowsNameMapping.isPortableComponent(name), name)
             let encoded = WindowsNameMapping.encodeComponent(name)
             XCTAssertFalse(WindowsNameMapping.isReservedDeviceName(encoded), encoded)
             XCTAssertTrue(encoded.contains("(reserved)"), encoded)
+            XCTAssertLessThanOrEqual(encoded.utf16.count, WindowsNameMapping.maxComponentUTF16Units, encoded)
         }
         XCTAssertEqual(WindowsNameMapping.encodeComponent("CON"), "CON (reserved)")
         XCTAssertEqual(WindowsNameMapping.encodeComponent("nul.txt"), "nul (reserved).txt")
+        XCTAssertEqual(WindowsNameMapping.encodeComponent("CON.tar.gz"), "CON (reserved).tar.gz")
         XCTAssertTrue(WindowsNameMapping.isPortableComponent("console.txt"))
         XCTAssertTrue(WindowsNameMapping.isPortableComponent("report 2026.docx"))
+    }
+
+    func testSuffixBudgetingStaysWithin255UTF16Units() {
+        let stem = String(repeating: "a", count: 251)
+        let upper = stem.uppercased() + ".txt"
+        let lower = stem + ".txt"
+        XCTAssertEqual(upper.utf16.count, 255)
+        let entries = [
+            FileEntry(id: 1, path: "/" + upper, kind: .file, size: 1, modifiedNanoseconds: 1, version: "v1"),
+            FileEntry(id: 2, path: "/" + lower, kind: .file, size: 2, modifiedNanoseconds: 1, version: "v2")
+        ]
+        let map = WindowsDirectoryMap(entries: entries)
+        for item in map.items {
+            XCTAssertLessThanOrEqual(item.windowsName.utf16.count, WindowsNameMapping.maxComponentUTF16Units)
+            XCTAssertEqual(map.resolve(item.windowsName)?.path, item.remoteEntry.path)
+        }
+        XCTAssertEqual(Set(map.items.map { $0.windowsName.lowercased() }).count, 2)
+
+        // Reserved device name with a 251-char extension stays <= 255 UTF-16 units and non-reserved.
+        let longReserved = "CON." + String(repeating: "x", count: 251)
+        let encodedReserved = WindowsNameMapping.encodeComponent(longReserved)
+        XCTAssertLessThanOrEqual(encodedReserved.utf16.count, WindowsNameMapping.maxComponentUTF16Units)
+        XCTAssertFalse(WindowsNameMapping.isReservedDeviceName(encodedReserved))
     }
 
     func testDirectoryMapDisambiguatesCaseConflictsDeterministically() {

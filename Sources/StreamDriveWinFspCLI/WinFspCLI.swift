@@ -245,8 +245,23 @@ public enum WinFspCLIParser {
             }
             i += 1
         }
-        guard let profile, !profile.isEmpty else {
+        guard var profileName = profile, !profileName.isEmpty else {
             throw WinFspCLIUsageError("--profile <name> is required")
+        }
+        // WinFsp.Launcher substitutes the complete UNC prefix (\ParaAir\<profile>) into %1
+        // when invoked via `net use P: \\ParaAir\<profile>`. Extract the share component as the
+        // profile name and mount in network mode with the original UNC volume prefix.
+        if profileName.hasPrefix("\\") {
+            let trimmed = profileName.trimmingCharacters(in: CharacterSet(charactersIn: "\\"))
+            let parts = trimmed.split(separator: "\\", omittingEmptySubsequences: true).map(String.init)
+            guard parts.count == 2, !parts[1].isEmpty else {
+                throw WinFspCLIUsageError("UNC launcher prefix '\(profileName)' must have the form \\ParaAir\\<profile>")
+            }
+            if volumePrefix == nil {
+                volumePrefix = "\\" + parts[0] + "\\" + parts[1]
+            }
+            networkDrive = true
+            profileName = parts[1]
         }
         if let mountPoint {
             try validateMountPoint(mountPoint)
@@ -254,7 +269,7 @@ public enum WinFspCLIParser {
         if networkDrive, let prefix = volumePrefix, !prefix.hasPrefix("\\") {
             throw WinFspCLIUsageError("--volume-prefix must start with a backslash (for example \\paraair\\drive)")
         }
-        return (MountRequest(profile: profile, stateDir: stateDir, mountPoint: mountPoint,
+        return (MountRequest(profile: profileName, stateDir: stateDir, mountPoint: mountPoint,
                              volumePrefix: volumePrefix, readOnly: readOnly,
                              networkDrive: networkDrive, threadCount: threadCount), serviceName)
     }

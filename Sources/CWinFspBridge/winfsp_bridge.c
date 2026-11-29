@@ -370,8 +370,10 @@ static NTSTATUS cb_read_directory(FSP_FILE_SYSTEM *fs, PVOID file_context,
 
 static VOID cb_dispatcher_stopped(FSP_FILE_SYSTEM *fs, BOOLEAN normally) {
     struct paraair_winfsp_host *host = (struct paraair_winfsp_host *)fs->UserContext;
-    if (!host || !host->callbacks.dispatcher_stopped) return;
-    host->callbacks.dispatcher_stopped(host->user_ctx, normally ? 1 : 0);
+    if (host && host->callbacks.dispatcher_stopped) {
+        host->callbacks.dispatcher_stopped(host->user_ctx, normally ? 1 : 0);
+    }
+    FspFileSystemStopServiceIfNecessary(fs, normally);
 }
 
 static FSP_FILE_SYSTEM_INTERFACE g_interface = {

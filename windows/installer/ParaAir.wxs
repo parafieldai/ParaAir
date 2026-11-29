@@ -28,11 +28,12 @@
         <File Source="$(var.StageDir)\THIRD-PARTY-NOTICES-WINDOWS.md" />
         <File Source="$(var.StageDir)\README-WINDOWS.txt" />
       </Component>
-      <!-- Register ParaAir with WinFsp.Launcher so drives can mount on demand via `net use` or launcherctl -->
-      <Component Id="WinFspLauncherService" Guid="9C231404-6A55-4E6B-8A12-104B3A902104">
+      <!-- Register ParaAir with WinFsp.Launcher (32-bit registry view, RunAs="." runs as caller for Credential Manager access) -->
+      <Component Id="WinFspLauncherService" Guid="9C231404-6A55-4E6B-8A12-104B3A902104" Bitness="always32">
         <RegistryKey Root="HKLM" Key="SOFTWARE\WinFsp\Services\ParaAir">
           <RegistryValue Name="Executable" Type="string" Value="[INSTALLFOLDER]paraair-winfsp.exe" KeyPath="yes" />
           <RegistryValue Name="CommandLine" Type="string" Value="service --profile %1 --mount-point %2" />
+          <RegistryValue Name="RunAs" Type="string" Value="." />
           <RegistryValue Name="Security" Type="string" Value="D:P(A;;RPWPLC;;;WD)" />
         </RegistryKey>
       </Component>

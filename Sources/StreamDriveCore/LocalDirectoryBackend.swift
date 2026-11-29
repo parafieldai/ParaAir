@@ -84,9 +84,18 @@ public final class LocalDirectoryBackend: StorageBackend {
         }
     }
     #if !canImport(Darwin)
+    private struct SidecarReceipt: Codable {
+        var transactionID: String
+        var version: String
+    }
     private func receiptFile(for path: String) -> URL {
         let digest = SHA256.hash(data: Data(path.utf8)).map { String(format: "%02x", $0) }.joined()
         return internalRoot.appendingPathComponent("receipts", isDirectory: true).appendingPathComponent(digest)
+    }
+    private func saveReceipt(transactionID: String, entry: FileEntry) throws {
+        try DurableIO.directory(internalRoot.appendingPathComponent("receipts", isDirectory: true))
+        let record = SidecarReceipt(transactionID: transactionID, version: entry.version)
+        try DurableIO.write(try JSONEncoder().encode(record), to: receiptFile(for: entry.path))
     }
     #endif
     private func receipt(_ url: URL, path: String) -> String? {
@@ -96,10 +105,11 @@ public final class LocalDirectoryBackend: StorageBackend {
         let count = getxattr(url.path, marker, &bytes, bytes.count, 0, XATTR_NOFOLLOW)
         return count > 0 ? String(bytes: bytes.prefix(count), encoding: .utf8) : nil
         #else
-        guard (try? PlatformFS.lstatInfo(url)) != nil,
+        guard let current = try? inspect(path), current.kind == .file,
               let data = try? Data(contentsOf: receiptFile(for: path)),
-              let value = String(data: data, encoding: .utf8) else { return nil }
-        return value
+              let record = try? JSONDecoder().decode(SidecarReceipt.self, from: data),
+              record.version == current.version else { return nil }
+        return record.transactionID
         #endif
     }
     /// Dispositions: failures before the receipt check never reached publication;
@@ -127,17 +137,18 @@ public final class LocalDirectoryBackend: StorageBackend {
                     }
                 }
                 guard moved else { throw DriveError(PlatformFS.windowsLastErrorToErrno(), "Cannot publish fixture commit") }
-                try DurableIO.directory(internalRoot.appendingPathComponent("receipts", isDirectory: true))
-                try DurableIO.write(Data(commit.transactionID.utf8), to: receiptFile(for: commit.path))
+                let published = try inspect(commit.path)
+                try saveReceipt(transactionID: commit.transactionID, entry: published)
+                return published
                 #else
                 guard rename(stage.path, destination.path) == 0 else { throw DriveError(errno, "Cannot publish fixture commit") }
-                #if !canImport(Darwin)
-                try DurableIO.directory(internalRoot.appendingPathComponent("receipts", isDirectory: true))
-                try DurableIO.write(Data(commit.transactionID.utf8), to: receiptFile(for: commit.path))
-                #endif
                 try DurableIO.syncDirectory(destination.deletingLastPathComponent())
+                let published = try inspect(commit.path)
+                #if !canImport(Darwin)
+                try saveReceipt(transactionID: commit.transactionID, entry: published)
                 #endif
-                return try inspect(commit.path)
+                return published
+                #endif
             }
         } catch {
             let failure = error as? DriveError ?? DriveError(EIO, "Fixture commit failed")
