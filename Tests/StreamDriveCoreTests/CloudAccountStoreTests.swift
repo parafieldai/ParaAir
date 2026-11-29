@@ -71,6 +71,8 @@ final class CloudAccountStoreTests: XCTestCase {
         XCTAssertFalse(try CloudAccountStore(root: second).markSignedOut(account.id, binding: account.binding), "already signed out")
         let empty = try cloudTestRoot(self)
         XCTAssertFalse(try CloudAccountStore(root: empty).markSignedOut(account.id, binding: account.binding), "no record here")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: empty.appendingPathComponent("cloud-accounts").path),
+                       "a folder without the account gets no cloud-accounts folder or lock file")
         let third = try cloudTestRoot(self)
         try CloudAccountStore(root: third).signIn(account, tokens: tokens("2"), vault: vault)
         XCTAssertFalse(try CloudAccountStore(root: third).markSignedOut(account.id, binding: "another-binding"))

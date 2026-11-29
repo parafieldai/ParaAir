@@ -559,6 +559,11 @@ final class CloudAccountModel: ObservableObject {
     private func restoreCopies(of account: CloudAccount, root: URL) async {
         let copies = copyRoots(excluding: root), vault = dependencies.cloudVault
         guard !copies.isEmpty else { return }
+        // Busy throughout, even if the sign-in is cancelled meanwhile (cancelling reloads the saved, signed-in account):
+        // sign-out waits for isBusy, so it can't remove the tokens while a copy is still being signed in again.
+        let wasBusy = isBusy
+        isBusy = true
+        defer { isBusy = wasBusy }
         let outcome = (try? await ParaAirCloudBlocking.run { CloudAccountCopies.restore(account, in: copies, vault: vault) })
             ?? CloudAccountCopies.Outcome()
         if !outcome.changed.isEmpty || !outcome.failed.isEmpty {

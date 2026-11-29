@@ -138,6 +138,8 @@ final class MenuModel: ObservableObject {
     @Published private(set) var mountingFolder: String?
     /// Accounts being signed out: their drives don't mount until the sign-out ends (MenuModel.ejectDrives(ofAccount:)).
     private var signingOutAccounts: Set<String> = []
+    /// Changes whenever a sign-in restores folders, so a Drives-list cleanup started before it doesn't remove them.
+    private var folderCleanupGeneration = UUID()
     /// The first drive of each known folder besides the selected one, read in `reload()`.
     private(set) var otherFolderDrives: [(root: URL, profile: DriveProfile)] = []
     @Published var mountMessage: String? { didSet { if mountMessage == nil { mountMessageFolder = nil } } }
@@ -356,9 +358,20 @@ final class MenuModel: ObservableObject {
     /// closed). Ejecting keeps files waiting to upload on this Mac.
     func ejectDrives(ofAccount accountID: String) async -> [String] {
         signingOutAccounts.insert(accountID)
-        var roots: [URL] = [], saved: [String: Set<String>] = [:]
-        for root in knownStateRoots() {
-            let drives = ((try? ProfileStore(root: root).list()) ?? []).filter { $0.backend == .paraairCloud && $0.cloudAccountID == accountID }
+        var roots: [URL] = [], saved: [String: Set<String>] = [:], seen = Set<String>()
+        // The folders the app knows and the Cloud Drives folders the paraair CLI made, whose drives it may have mounted.
+        for root in (knownStateRoots() + CloudDriveSetup.ownedCloudDriveFolders()).map(\.standardizedFileURL)
+        where seen.insert(root.path).inserted {
+            let drives: [DriveProfile]
+            do { drives = try ProfileStore(root: root).list().filter { $0.backend == .paraairCloud && $0.cloudAccountID == accountID } }
+            catch {
+                // An unreadable profile still leaves the folder's sign-in record: if it is this account's, the folder's
+                // mounts are found by the folder they came from (no saved mount point to fall back on).
+                guard (try? CloudAccountStore(root: root).load(accountID)) != nil else { continue }
+                AppLog.mount.notice("sign-out: a folder's drive couldn't be read; its mounts are found by folder")
+                roots.append(root); saved[root.path] = []
+                continue
+            }
             guard !drives.isEmpty else { continue }
             roots.append(root)
             saved[root.path] = Set(drives.compactMap(\.mountPoint))
@@ -394,6 +407,7 @@ final class MenuModel: ObservableObject {
     /// login (sign-out ejected them and took them off the queue), when ParaAir mounts drives when it opens and the
     /// folder is one that mounts at login. Each is renewed first; resumeLoginMounts applies every gate as at login.
     func requeueRestoredDrives(_ roots: [URL]) {
+        folderCleanupGeneration = UUID()
         guard mountOnLaunch else { return }
         let kept = Set(loginMounts.kept)
         for root in roots.map(\.standardizedFileURL) where root != stateRoot && isKnown(root) && kept.contains(root.path) && Self.hasDrive(root) {
@@ -413,11 +427,17 @@ final class MenuModel: ObservableObject {
         let candidates = knownStateRoots().filter { $0 != selected && mountingFolder != $0.path }
         guard !candidates.isEmpty else { return }
         let mountedRoots = Set(ParaAirVolumes.mountedByStateRoot().compactMap(\.stateRoot))
+        let generation = folderCleanupGeneration
         Task {
             let idle = (try? await ParaAirCloudBlocking.run {
                 candidates.filter { SignedOutFolders.idle($0, accountID: accountID, mountedRoots: mountedRoots) }
             }) ?? []
-            for root in idle where root != stateRoot.standardizedFileURL && isKnown(root) {
+            // A sign-in since may have restored some: skip the lot, and check each again now before removing it (its
+            // files waiting to upload can't have grown while it was signed out and unmounted).
+            guard generation == folderCleanupGeneration else { return }
+            let mountedNow = Set(ParaAirVolumes.mountedByStateRoot().compactMap(\.stateRoot))
+            for root in idle where root != stateRoot.standardizedFileURL && isKnown(root)
+                && SignedOutFolders.idle(root, accountID: accountID, mountedRoots: mountedNow, pending: { _, _ in 0 }) {
                 AppLog.lifecycle.notice("forgetting a signed-out folder")
                 forgetKnownFolder(root)
             }

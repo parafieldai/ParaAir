@@ -173,8 +173,11 @@ public final class CloudAccountStore: @unchecked Sendable {
     /// still signed in.
     @discardableResult
     public func markSignedOut(_ id: String, binding: String) throws -> Bool {
-        try withLock {
-            try ConnectionStore.validateID(id)
+        try ConnectionStore.validateID(id)
+        // Checked before the lock too: taking it creates `cloud-accounts` and its lock file, which a folder that never
+        // held this account shouldn't get.
+        guard FileManager.default.fileExists(atPath: file(id).path) else { return false }
+        return try withLock {
             guard FileManager.default.fileExists(atPath: file(id).path) else { return false }
             var record = try load(id)
             guard record.binding == binding, record.state == .signedIn else { return false }
