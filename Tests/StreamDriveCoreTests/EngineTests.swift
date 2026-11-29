@@ -1447,4 +1447,121 @@ final class EngineTests: XCTestCase {
         XCTAssertTrue(try drive.flushUploads().isEmpty)
         XCTAssertEqual(try remoteData("new"), Data("data".utf8))
     }
+
+    // MARK: Paths storage doesn't have (2026-11-29)
+
+    /// Metadata and absences last a minute, like ParaAir Cloud's; `listings` reuses folder listings for as long.
+    private func cloudLikeEngine(_ storage: StorageBackend? = nil, listings: Bool = false) throws -> Engine {
+        try Engine(backend: storage ?? backend, stateDirectory: state, cacheLimitBytes: 65536, minFreeBytes: 0, blockSize: 4096,
+                   maxJournalBytes: 1 << 20, tuning: EngineTuning(metadataLifetimeNanoseconds: 60_000_000_000,
+                                                                listingLifetimeNanoseconds: listings ? 60_000_000_000 : 0))
+    }
+    private func change(_ cursor: Int64, _ change: String, _ kind: String, _ path: String, from: String? = nil) -> ParaAirCloudChange {
+        ParaAirCloudChange(cursor: cursor, change: change, kind: kind, path: path, fromPath: from, at: "", author: ParaAirCloudAuthor())
+    }
+
+    /// A lookup storage answers ENOENT is remembered: the create that follows it (FSKit looks a name up first) and
+    /// later lookups don't ask storage again.
+    func testAPathStorageDoesNotHaveIsAskedOnceAndCreatedWithoutAskingAgain() throws {
+        let drive = try cloudLikeEngine()
+        _ = try drive.stat("/")
+        let start = backend.stats
+        expectError(ENOENT, try drive.stat("/new"))
+        expectError(ENOENT, try drive.stat("/new"))
+        XCTAssertEqual(backend.stats - start, 1)
+        _ = try drive.create("/new", directory: false)
+        XCTAssertEqual(backend.stats - start, 1, "the create's own existence check was answered by the lookup's")
+        XCTAssertEqual(try drive.stat("/new").size, 0)
+        expectError(ENOENT, try drive.stat("/folder"))
+        XCTAssertEqual(try drive.create("/folder", directory: true).kind, .directory)
+        XCTAssertEqual(try drive.stat("/folder").kind, .directory)
+        XCTAssertEqual(backend.stats - start, 2)
+    }
+
+    /// mkdir still claims the name in storage: a folder another device made after this Mac's lookup fails with EEXIST,
+    /// and the stale absence goes with it.
+    func testMkdirStillFailsWhenAnotherDeviceMadeTheFolderAfterTheLookup() throws {
+        let drive = try cloudLikeEngine()
+        expectError(ENOENT, try drive.stat("/claim"))
+        try FileManager.default.createDirectory(at: remote.appendingPathComponent("claim"), withIntermediateDirectories: false)
+        expectError(EEXIST, try drive.create("/claim", directory: true))
+        XCTAssertEqual(try drive.stat("/claim").kind, .directory)
+    }
+
+    /// The change feed, and the end of the metadata lifetime, end a remembered absence.
+    func testTheChangeFeedAndTheLifetimeEndARememberedAbsence() throws {
+        let drive = try cloudLikeEngine()
+        expectError(ENOENT, try drive.stat("/c"))
+        try seed("c", Data("c".utf8))
+        expectError(ENOENT, try drive.stat("/c"))
+        _ = try drive.applyRemoteChanges([change(1, "create", "file", "/c")])
+        XCTAssertEqual(try drive.stat("/c").size, 1)
+        // A folder the feed names takes the absences inside it along: here it was moved in from elsewhere.
+        expectError(ENOENT, try drive.stat("/d/x"))
+        try FileManager.default.createDirectory(at: remote.appendingPathComponent("d"), withIntermediateDirectories: false)
+        try seed("d/x", Data("xx".utf8))
+        expectError(ENOENT, try drive.stat("/d/x"))
+        _ = try drive.applyRemoteChanges([change(2, "move", "directory", "/d", from: "/e")])
+        XCTAssertEqual(try drive.stat("/d/x").size, 2)
+        let brief = try Engine(backend: backend, stateDirectory: state, cacheLimitBytes: 65536, minFreeBytes: 0, blockSize: 4096,
+                               maxJournalBytes: 1 << 20, tuning: EngineTuning(metadataLifetimeNanoseconds: 200_000_000))
+        expectError(ENOENT, try brief.stat("/late"))
+        try seed("late", Data("late".utf8))
+        expectError(ENOENT, try brief.stat("/late"))
+        usleep(250_000)
+        XCTAssertEqual(try brief.stat("/late").size, 4)
+    }
+
+    /// A fresh listing of the folder answers for names it doesn't have, without storage; a pending local file still shows.
+    func testAFreshListingAnswersThatANameIsAbsent() throws {
+        try seed("a", Data("a".utf8))
+        let drive = try cloudLikeEngine(listings: true)
+        _ = try drive.stat("/")
+        _ = try drive.list("/")
+        let start = backend.stats
+        expectError(ENOENT, try drive.stat("/b"))
+        XCTAssertEqual(try drive.stat("/a").size, 1)
+        _ = try drive.create("/b", directory: false)
+        XCTAssertEqual(try drive.stat("/b").size, 0, "a file created here shows at once")
+        XCTAssertEqual(backend.stats, start)
+        try seed("z", Data("z".utf8))
+        _ = try drive.applyRemoteChanges([change(1, "create", "file", "/z")])
+        XCTAssertEqual(try drive.stat("/z").size, 1, "a change the feed names drops the listing")
+    }
+
+    /// An ENOENT storage gave for a path that this process, or another on the drive's state, created meanwhile isn't
+    /// remembered.
+    func testAnAbsenceSeenAcrossALocalCreateIsNotRemembered() throws {
+        let gated = GatedBackend(backend), drive = try gatedEngine(gated)
+        var gate = gated.hold(.stat, "/p", timing: .after)
+        var lookup = Background { try drive.stat("/p") }
+        XCTAssertEqual(gate.entered.wait(timeout: .now() + 5), .success)
+        let other = try cloudLikeEngine()
+        XCTAssertEqual(try other.create("/p", directory: true).kind, .directory)
+        gate.release.signal()
+        expectError(ENOENT, try lookup.result())
+        XCTAssertEqual(try drive.stat("/p").kind, .directory, "the ENOENT from before another process made the folder was kept")
+        gate = gated.hold(.stat, "/q", timing: .after)
+        lookup = Background { try drive.stat("/q") }
+        XCTAssertEqual(gate.entered.wait(timeout: .now() + 5), .success)
+        _ = try drive.create("/q", directory: false)
+        try drive.fsync("/q")
+        gate.release.signal()
+        expectError(ENOENT, try lookup.result())
+        XCTAssertEqual(try drive.stat("/q").size, 0, "the ENOENT from before this process made the file was kept")
+    }
+
+    /// This Mac's own rename and delete leave the old names known absent; the destination shows.
+    func testARenameAndADeleteRememberTheOldNameAsAbsent() throws {
+        try seed("a", Data("a".utf8)); try seed("b", Data("b".utf8))
+        let drive = try cloudLikeEngine()
+        expectError(ENOENT, try drive.stat("/c"))
+        try drive.move("/a", to: "/c")
+        XCTAssertEqual(try drive.stat("/c").size, 1, "the destination remembered as absent shows")
+        try drive.remove("/b", directory: false)
+        let start = backend.stats
+        expectError(ENOENT, try drive.stat("/a"))
+        expectError(ENOENT, try drive.stat("/b"))
+        XCTAssertEqual(backend.stats, start)
+    }
 }

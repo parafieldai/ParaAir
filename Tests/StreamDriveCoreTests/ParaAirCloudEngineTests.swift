@@ -387,6 +387,9 @@ final class ParaAirCloudEngineTests: XCTestCase {
         XCTAssertEqual(item.expiresAt.timeIntervalSince(item.deletedAt), 30 * 86400, accuracy: 5)
         let restored = try api.restore(driveID: account.driveID, nodeID: item.nodeId, to: nil, idempotencyKey: UUID())
         XCTAssertEqual(restored.path, "/a.txt")
+        // As `paraair restore` does: the engine remembers the delete (and the ENOENT above) until told of the restore.
+        expectDriveError(ENOENT) { _ = try engine.stat("/a.txt") }
+        engine.changedOutsideMount(restored.path, mountPoint: nil)
         XCTAssertEqual(try engine.stat("/a.txt").size, Int64(data.count))
         _ = try engine.evictCache()
         XCTAssertEqual(try engine.read("/a.txt", offset: 0, length: data.count), data)

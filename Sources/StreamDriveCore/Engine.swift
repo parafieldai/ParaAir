@@ -289,6 +289,10 @@ private struct Block: Codable {
     var accessed: Int64
 }
 private struct Metadata: Codable { var entry: FileEntry; var verified: Int64 }
+/// A path storage doesn't have, stored as ("absent", path): when that was confirmed (wall-clock nanoseconds), by a stat
+/// storage answered ENOENT (the start of that request) or by this Mac's own delete or rename away. For the metadata
+/// lifetime it answers ENOENT without storage, until this Mac creates or moves something there or the change feed names it.
+private struct Absence: Codable { var verified: Int64 }
 /// When a saved folder listing ("listing") was fetched: the start of the request that returned it.
 private struct ListingStamp: Codable { var verified: Int64 }
 /// A file or folder the change feed (or a change made outside the mount) named, kept until the mounted drive's
@@ -518,6 +522,7 @@ public final class Engine {
             try invalidatePins(under: entry.path)
         }
         try db.put("metadata", entry.path, Metadata(entry: entry, verified: now()))
+        try db.delete("absent", entry.path)
     }
     /// Records metadata fetched by a request that started at `started`, unless
     /// newer metadata was recorded meanwhile or the path has a journal, whose base
@@ -530,6 +535,32 @@ public final class Engine {
             if previous.entry.version != entry.version { try invalidatePins(under: entry.path, except: exceptPin) }
         }
         try db.put("metadata", entry.path, Metadata(entry: entry, verified: now()))
+        try db.delete("absent", entry.path)
+    }
+    /// Under the state lock: whether storage is known not to have `path`, within the metadata lifetime, so a stat can
+    /// answer ENOENT without asking it: a recorded absence (absent), or a fresh saved listing of its folder that
+    /// doesn't name it. The caller has already found no journal or metadata for the path.
+    private func knownAbsent(_ path: String) throws -> Bool {
+        guard path != "/" else { return false }
+        let clock = now()
+        if let absence: Absence = try db.get("absent", path) {
+            if clock - absence.verified < metadataLifetime { return true }
+            try db.delete("absent", path)
+        }
+        let folder = parent(path), lifetime = min(tuning.listingLifetimeNanoseconds, metadataLifetime)
+        guard lifetime > 0, let stamp: ListingStamp = try db.get("listingat", folder), clock - stamp.verified < lifetime,
+              try !invalidatedSince(stamp.verified), try !listingsDroppedSince(stamp.verified),
+              let saved: [FileEntry] = try db.get("listing", folder) else { return false }
+        return !saved.contains { $0.path == path }
+    }
+    /// Under the state lock, after storage answered ENOENT for `path` to a request that began at `started` (namespace
+    /// epoch `epoch`): records the absence, unless something may have created it meanwhile: a namespace change in
+    /// this process (create, move, remove, publication), any change that dropped saved listings (those of other
+    /// processes on this drive's state too), a change the feed named, or a journal or metadata recorded since.
+    private func recordAbsence(_ path: String, started: Int64, epoch: UInt64) throws {
+        guard path != "/", namespaceEpoch == epoch, try !invalidatedSince(started), try !listingsDroppedSince(started),
+              (try db.get("journal", path) as Journal?) == nil, (try db.get("metadata", path) as Metadata?) == nil else { return }
+        try db.put("absent", path, Absence(verified: started))
     }
     /// Under the state lock: whether changes made elsewhere were applied after `started`, by this or another process
     /// (applyRemoteChanges), so what a request begun then fetched may predate them.
@@ -561,6 +592,8 @@ public final class Engine {
             if let _: Journal = try db.get("journal", path) { return (false, namespaceEpoch, true) }
             let cached: Metadata? = try db.get("metadata", path)
             if !force, let cached, now() - cached.verified < metadataLifetime { return (false, namespaceEpoch, true) }
+            // Storage was found not to have it a moment ago (a lookup just before a create asks twice).
+            if !force, cached == nil, try knownAbsent(path) { throw DriveError(ENOENT, "No such file") }
             return (true, namespaceEpoch, cached != nil)
         }
         guard needed else { return nil }
@@ -579,6 +612,7 @@ public final class Engine {
                     guard try unchanged(path, since: epoch), (try db.get("journal", path) as Journal?) == nil else { return }
                     if let stored: Metadata = try db.get("metadata", path), stored.verified > started { return }
                     try db.delete("metadata", path); try invalidatePins(under: path, except: exceptPin)
+                    try recordAbsence(path, started: started, epoch: epoch)
                 }
             }
             throw error
@@ -879,14 +913,20 @@ public final class Engine {
             if let _: Journal = try db.get("journal", path) { throw DriveError(EEXIST, "Path already exists") }
             namespaceEpoch &+= 1
             if directory {
-                let entry = try backend.createDirectory(path); noteIndexChange(); try record(entry); try invalidateListings(); return entry
+                let entry: FileEntry
+                do { entry = try backend.createDirectory(path) }
+                catch let error as DriveError where error.code == EEXIST {
+                    // Another device has it: whatever this Mac remembered as absent there is wrong.
+                    try db.delete("absent", path); throw error
+                }
+                noteIndexChange(); try record(entry); try invalidateListings(); return entry
             }
             try ensureJournalSpace(0)
             let timestamp = now()
             let pending = Journal(transactionID: UUID().uuidString, path: path, base: nil, size: 0,
                                   baseVisibleSize: 0, modified: timestamp, id: UInt64.random(in: (1 << 62)..<UInt64.max),
                                   mode: 0o644, segments: [], accessed: timestamp, mayHaveApplied: false, createdAt: timestamp)
-            try db.transaction { try db.put("journal", path, pending); try invalidatePins(under: path) }
+            try db.transaction { try db.put("journal", path, pending); try db.delete("absent", path); try invalidatePins(under: path) }
             touched(path)
             return pending.entry
         }
@@ -1312,6 +1352,8 @@ public final class Engine {
             try rekeyLocalFiles(pending, from: from, to: to)
             try rekeyConflictRecords(from: from, to: to)
             try db.clear("metadata"); try invalidateListings()
+            // What this Mac remembered as absent at the destination is there now; the source is gone.
+            try db.deleteSubtree("absent", to); try db.put("absent", from, Absence(verified: now()))
             // Cached content remains evictable; pin snapshots must be recreated.
             try invalidatePins(under: from); try invalidatePins(under: to)
         }
@@ -1354,6 +1396,7 @@ public final class Engine {
             }
             try recoverOrphans()
             try db.clear("metadata"); try invalidateListings(); try invalidatePins(under: path)
+            try db.put("absent", path, Absence(verified: now()))
         }
     }
     /// Renames a local-only file. The destination folder must exist; an existing
@@ -1726,7 +1769,7 @@ public final class Engine {
                 namespaceEpoch &+= 1
                 try db.transaction {
                     try db.delete("journal", path); try db.put("journal", target, copy); try db.put("conflictcopy", target, record)
-                    try db.delete("metadata", path); try invalidateListings()
+                    try db.delete("metadata", path); try db.delete("absent", target); try invalidateListings()
                     try invalidatePins(under: path); try invalidatePins(under: target)
                 }
                 return copy.entry
@@ -1866,7 +1909,7 @@ public final class Engine {
             namespaceEpoch &+= 1
             try db.transaction {
                 try db.put("feed", "invalidated", RemoteInvalidation(at: now()))
-                if reset { try db.clear("metadata"); try invalidatePins(under: "/"); note("/") }
+                if reset { try db.clear("metadata"); try db.clear("absent"); try invalidatePins(under: "/"); note("/") }
                 let stale = now() - 600_000_000_000
                 for old in try db.all("remotechanged", as: RemoteChangedPath.self) where old.at < stale { try db.delete("remotechanged", old.path) }
                 for change in changes {
@@ -1875,6 +1918,8 @@ public final class Engine {
                         if path != "/" { try db.put("remotechanged", path, RemoteChangedPath(path: path, at: now())) }
                         if change.kind == "directory" || change.rescan == true { try db.deleteSubtree("metadata", path) }
                         else { try db.delete("metadata", path) }
+                        // Whatever this Mac remembered as absent there or beneath (a restored or moved-in folder) may exist now.
+                        try db.deleteSubtree("absent", path)
                         try invalidatePins(under: path)
                         if path != "/" { note(parent(path)) }
                         if change.kind == "directory", change.change != "delete", change.change != "purge", value == change.path { note(path) }
