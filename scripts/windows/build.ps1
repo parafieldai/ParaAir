@@ -86,6 +86,34 @@ if (-not (Test-Path $SqliteHeader) -or -not (Test-Path $SqliteLib)) {
 }
 Write-Host "Using SQLite3: $SqliteDir"
 
+# 3b. Compile Windows icon, DPI/VisualStyles manifest, and VERSIONINFO resource (.res)
+$ResDir = Join-Path $BuildWork "resources"
+New-Item -ItemType Directory -Force -Path $ResDir | Out-Null
+$ResFile = Join-Path $ResDir "paraair.res"
+$RcSource = Join-Path $RepoRoot "windows\resources\paraair.rc"
+if (Test-Path $RcSource) {
+    $llvmRc = Get-Command llvm-rc -ErrorAction SilentlyContinue
+    $winRc = Get-Command rc -ErrorAction SilentlyContinue
+    Push-Location (Join-Path $RepoRoot "windows\resources")
+    try {
+        if ($llvmRc) {
+            & llvm-rc /fo "$ResFile" "paraair.rc"
+        } elseif ($winRc) {
+            & rc /nologo /fo "$ResFile" "paraair.rc"
+        } else {
+            Write-Warning "Neither llvm-rc nor rc.exe found; building without embedded Windows icon/VERSIONINFO resource."
+            $ResFile = ""
+        }
+        if ($ResFile -and $LASTEXITCODE -ne 0) {
+            throw "Failed to compile Windows resource file paraair.rc"
+        }
+    } finally {
+        Pop-Location
+    }
+} else {
+    $ResFile = ""
+}
+
 # 4. Build Swift targets
 # Visual Studio 2026 (MSVC 14.52) enforces STL1000 for Clang < 22 while Swift 6.4.3 bundles Clang 21.
 # Defining _ALLOW_COMPILER_AND_STL_VERSION_MISMATCH lets swift-crypto's C++ sources compile cleanly.
@@ -98,6 +126,10 @@ $SwiftFlags = @(
     "-Xlinker", "-L$WinFspLib",
     "-Xlinker", "-L$SqliteDir"
 )
+if ($ResFile -and (Test-Path $ResFile)) {
+    $SwiftFlags += @("-Xlinker", $ResFile)
+    Write-Host "Embedding Windows resource (icon + manifest + VERSIONINFO): $ResFile"
+}
 
 Push-Location $RepoRoot
 try {

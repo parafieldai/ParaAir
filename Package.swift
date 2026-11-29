@@ -14,6 +14,8 @@ coreDependencies.append(.product(name: "Crypto", package: "swift-crypto"))
 
 var coreLinkerSettings: [LinkerSetting] = []
 var winFspBridgeLinkerSettings: [LinkerSetting] = []
+var winTrayUILinkerSettings: [LinkerSetting] = []
+var winAppLinkerSettings: [LinkerSetting] = []
 
 #if os(Windows)
 coreLinkerSettings += [
@@ -23,6 +25,18 @@ coreLinkerSettings += [
     .linkedLibrary("shell32"),
     .linkedLibrary("ws2_32"),
     .linkedLibrary("sqlite3")
+]
+winTrayUILinkerSettings += [
+    .linkedLibrary("user32"),
+    .linkedLibrary("shell32"),
+    .linkedLibrary("gdi32"),
+    .linkedLibrary("comctl32"),
+    .linkedLibrary("dwmapi"),
+    .linkedLibrary("advapi32")
+]
+// ParaAir.exe is a native Windows GUI tray app (no console window flash on Start Menu launch).
+winAppLinkerSettings += [
+    .unsafeFlags(["-Xlinker", "/SUBSYSTEM:WINDOWS", "-Xlinker", "/ENTRY:mainCRTStartup"])
 ]
 #if arch(arm64)
 winFspBridgeLinkerSettings += [
@@ -41,6 +55,26 @@ winFspBridgeLinkerSettings += [
 #endif
 #endif
 
+var packageProducts: [Product] = [
+    .library(name: "StreamDriveCore", targets: ["StreamDriveCore"]),
+    .library(name: "StreamDriveWinFsp", targets: ["StreamDriveWinFsp"]),
+    .executable(name: "paraair-winfsp", targets: ["StreamDriveWinFspCLI"])
+]
+
+#if os(Windows)
+// On case-insensitive NTFS, name the GUI app ParaAir.exe and the CLI paraair-cli.exe so they never collide.
+packageProducts += [
+    .executable(name: "ParaAir", targets: ["StreamDriveWinApp"]),
+    .executable(name: "paraair-cli", targets: ["StreamDriveCLI"])
+]
+#else
+packageProducts += [
+    .executable(name: "paraair", targets: ["StreamDriveCLI"]),
+    .executable(name: "streamdrive", targets: ["StreamDriveCLI"]),
+    .executable(name: "paraair-win-app", targets: ["StreamDriveWinApp"])
+]
+#endif
+
 var packageTargets: [Target] = [
     .systemLibrary(name: "CSQLite", pkgConfig: "sqlite3"),
     .target(
@@ -54,8 +88,13 @@ var packageTargets: [Target] = [
         linkerSettings: winFspBridgeLinkerSettings
     ),
     .target(
+        name: "CWinTrayUI",
+        publicHeadersPath: "include",
+        linkerSettings: winTrayUILinkerSettings
+    ),
+    .target(
         name: "StreamDriveWinFsp",
-        dependencies: ["StreamDriveCore", "CWinFspBridge"]
+        dependencies: ["StreamDriveCore", "CWinFspBridge", "CWinTrayUI"]
     ),
     .executableTarget(
         name: "StreamDriveCLI",
@@ -65,9 +104,14 @@ var packageTargets: [Target] = [
         name: "StreamDriveWinFspCLI",
         dependencies: ["StreamDriveWinFsp", "StreamDriveCore"]
     ),
+    .executableTarget(
+        name: "StreamDriveWinApp",
+        dependencies: ["StreamDriveWinFsp", "StreamDriveCore"],
+        linkerSettings: winAppLinkerSettings
+    ),
     .testTarget(
         name: "StreamDriveWinFspTests",
-        dependencies: ["StreamDriveWinFsp", "StreamDriveWinFspCLI", "StreamDriveCore", "CWinFspBridge"]
+        dependencies: ["StreamDriveWinFsp", "StreamDriveWinFspCLI", "StreamDriveCore", "CWinFspBridge", "CWinTrayUI"]
     )
 ]
 
@@ -82,13 +126,7 @@ packageTargets += [
 let package = Package(
     name: "ParaAir",
     platforms: [.macOS(.v14)],
-    products: [
-        .library(name: "StreamDriveCore", targets: ["StreamDriveCore"]),
-        .library(name: "StreamDriveWinFsp", targets: ["StreamDriveWinFsp"]),
-        .executable(name: "paraair", targets: ["StreamDriveCLI"]),
-        .executable(name: "streamdrive", targets: ["StreamDriveCLI"]),
-        .executable(name: "paraair-winfsp", targets: ["StreamDriveWinFspCLI"])
-    ],
+    products: packageProducts,
     dependencies: packageDependencies,
     targets: packageTargets,
     swiftLanguageModes: [.v5]

@@ -10,13 +10,28 @@
     <MajorUpgrade DowngradeErrorMessage="A newer version of ParaAir is already installed." />
     <MediaTemplate EmbedCab="yes" />
 
+    <Icon Id="ParaAirIcon" SourceFile="$(var.ResourceDir)\paraair.ico" />
+    <Property Id="ARPPRODUCTICON" Value="ParaAirIcon" />
+
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="ParaAir" />
     </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
 
     <ComponentGroup Id="ParaAirBinaries" Directory="INSTALLFOLDER">
+      <Component Id="ParaAirApp" Guid="9C231400-6A55-4E6B-8A12-104B3A902100">
+        <File Id="ParaAirExe" Source="$(var.StageDir)\ParaAir.exe" KeyPath="yes">
+          <Shortcut
+            Id="ParaAirStartMenuShortcut"
+            Directory="ProgramMenuFolder"
+            Name="ParaAir"
+            Description="ParaAir streaming cloud drive"
+            WorkingDirectory="INSTALLFOLDER"
+            Icon="ParaAirIcon" />
+        </File>
+      </Component>
       <Component Id="ParaAirCLI" Guid="9C231401-6A55-4E6B-8A12-104B3A902101">
-        <File Source="$(var.StageDir)\paraair.exe" KeyPath="yes" />
+        <File Source="$(var.StageDir)\paraair-cli.exe" KeyPath="yes" />
         <Environment Id="AddParaAirToPath" Name="PATH" Value="[INSTALLFOLDER]" Permanent="no" Part="last" Action="set" System="yes" />
       </Component>
       <Component Id="ParaAirWinFsp" Guid="9C231402-6A55-4E6B-8A12-104B3A902102">
