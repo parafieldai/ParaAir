@@ -760,6 +760,22 @@ struct UISnapshots {
                "a drive mounted from another folder at its old mount point doesn't keep it listed")
         let signedIn = try seedSignedIn(base.appendingPathComponent("still-signed-in", isDirectory: true), vault: vault, drive: true)
         expect(!SignedOutFolders.idle(signedIn, accountID: nil, mountedRoots: [], pending: none), "a signed-in folder stays listed")
+
+        // Which mounts are a folder's drives (sign-out's eject, Remove from List): the folder the mount came from decides.
+        expect(SignedOutFolders.stateRoot(fromMountSource: URL(fileURLWithPath: second.path).absoluteString) == secondPath, "a file URL source")
+        expect(SignedOutFolders.stateRoot(fromMountSource: second.path) == secondPath, "a plain path source")
+        expect(SignedOutFolders.stateRoot(fromMountSource: "streamdrive") == nil, "a source naming no folder")
+        let table: [(path: String, stateRoot: String?)] = [
+            ("/Volumes/ParaOS-B", secondPath),
+            ("/Volumes/Elsewhere", "/Users/other/Cloud Drives/x"),
+            ("/Volumes/Unknown", nil),
+            ("/Volumes/Other Unknown", nil),
+        ]
+        expect(SignedOutFolders.mounts(of: second, savedMountPoints: ["/Volumes/Unknown"], in: table) == ["/Volumes/ParaOS-B", "/Volumes/Unknown"],
+               "its own mount, and one naming no folder at its saved mount point")
+        let reused: [(path: String, stateRoot: String?)] = [("/Volumes/ParaOS-B", "/Users/other/Cloud Drives/x")]
+        expect(SignedOutFolders.mounts(of: second, savedMountPoints: ["/Volumes/ParaOS-B"], in: reused).isEmpty,
+               "another account's drive at its old mount point isn't its drive")
         return failures
     }
 

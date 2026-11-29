@@ -113,6 +113,22 @@ enum CloudAccountUploads {
 /// After a sign-out: whether a state folder other than the selected one can leave the Drives list (MenuModel
 /// forgetSignedOutFolders).
 enum SignedOutFolders {
+    /// The state folder a ParaAir mount's source names: a file URL or an absolute path, resolved; nil otherwise.
+    static func stateRoot(fromMountSource source: String) -> String? {
+        if let url = URL(string: source), url.isFileURL { return url.standardizedFileURL.resolvingSymlinksInPath().path }
+        if source.hasPrefix("/") { return URL(fileURLWithPath: source).standardizedFileURL.resolvingSymlinksInPath().path }
+        return nil
+    }
+
+    /// The mount points of drives mounted from `root`, given ParaAir's mounts with the state folder each came from
+    /// (ParaAirVolumes.mountedByStateRoot). A mount naming another folder never counts, even at one of this folder's
+    /// saved mount points (another account's drive may now use it); a mount whose source names no folder counts only
+    /// at one of `savedMountPoints`.
+    static func mounts(of root: URL, savedMountPoints: Set<String>, in mounts: [(path: String, stateRoot: String?)]) -> [String] {
+        let wanted = root.standardizedFileURL.resolvingSymlinksInPath().path
+        return mounts.filter { $0.stateRoot.map { $0 == wanted } ?? savedMountPoints.contains($0.path) }.map(\.path)
+    }
+
     /// Every drive in the folder is a ParaAir Cloud drive whose account is signed out here (and is `accountID`'s, when
     /// given), nothing is mounted from the folder (`mountedRoots`: the state folders of mounted drives, resolved), and
     /// none has files waiting to upload; a count that can't be read counts as waiting. A folder holding any other kind

@@ -30,12 +30,9 @@ public enum CloudDriveSetup {
     /// of the account there in step.
     public static func ownedCloudDriveFolders(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> [URL] {
         let parent = cloudDrivesFolder(home: home).standardizedFileURL
-        func ownedDirectory(_ url: URL) -> Bool {
-            var info = Darwin.stat()
-            return lstat(url.path, &info) == 0 && info.st_mode & S_IFMT == S_IFDIR && info.st_uid == getuid()
-        }
-        guard ownedDirectory(parent), let children = try? FileManager.default.contentsOfDirectory(at: parent, includingPropertiesForKeys: nil) else { return [] }
-        return children.map(\.standardizedFileURL).filter(ownedDirectory).sorted { $0.path < $1.path }
+        guard PlatformFS.isDirectoryOwnedByCurrentUser(parent),
+              let children = try? FileManager.default.contentsOfDirectory(at: parent, includingPropertiesForKeys: nil) else { return [] }
+        return children.map(\.standardizedFileURL).filter(PlatformFS.isDirectoryOwnedByCurrentUser).sorted { $0.path < $1.path }
     }
 
     /// A new, empty state folder for one more drive of `account`, signed in in another folder: `Cloud Drives/<uuid>/`

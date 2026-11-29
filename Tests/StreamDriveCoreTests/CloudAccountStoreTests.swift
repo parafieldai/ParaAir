@@ -112,6 +112,9 @@ final class CloudAccountStoreTests: XCTestCase {
 
     /// The Cloud Drives folders sign-out keeps in step: real folders of this user only, not links or files.
     func testOwnedCloudDriveFoldersSkipsLinksAndFiles() throws {
+        #if !os(macOS)
+        throw XCTSkip("Cloud Drives follows LOCALAPPDATA or XDG_DATA_HOME there, not the test's home folder")
+        #endif
         let home = try cloudTestRoot(self)
         XCTAssertEqual(CloudDriveSetup.ownedCloudDriveFolders(home: home), [], "no Cloud Drives folder yet")
         let parent = CloudDriveSetup.cloudDrivesFolder(home: home)

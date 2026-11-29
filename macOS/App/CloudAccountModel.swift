@@ -115,6 +115,9 @@ final class CloudAccountModel: ObservableObject {
     /// in). It lets mounts start again and, after a sign-out, takes the account's drives in other folders off the Drives
     /// list once they are unmounted with nothing left to upload.
     var signOutFinished: (@MainActor (_ accountID: String, _ signedOut: Bool) -> Void)?
+    /// Set by the app: folders whose copies of the account a sign-in restored, so their drives reconnect as they would at
+    /// login (sign-out ejected them and took them off the queue).
+    var copiesRestored: (@MainActor (_ roots: [URL]) -> Void)?
     /// State folders that hold copies of a sign-in besides the ones the app knows: the "Cloud Drives" folders
     /// `connect --new-state-folder` makes, which the app may not have learned yet. Tests replace it.
     var extraStateRoots: @Sendable () -> [URL] = { CloudDriveSetup.ownedCloudDriveFolders() }
@@ -288,16 +291,12 @@ final class CloudAccountModel: ObservableObject {
                 self.authorizationURL = nil
                 self.summary = result.me; self.summaryState = .loaded; self.summaryLoadedAt = Date()
                 self.signedInFolder?(result.stateRoot)
-                // Copies of this sign-in that an earlier sign-out marked signed out work again.
-                let account = result.account, copies = self.copyRoots(excluding: result.stateRoot), log = self.log
-                Task.detached {
-                    let outcome = CloudAccountCopies.restore(account, in: copies, vault: vault)
-                    if !outcome.changed.isEmpty || !outcome.failed.isEmpty {
-                        log.notice("cloud sign-in restored copies=\(outcome.changed.count) failed=\(outcome.failed.count)")
-                    }
-                }
                 self.log.notice("cloud sign-in finished drives=\(result.drives.count) hasDrive=\(driveExists) newFolder=\(result.createdStateRoot)")
                 if driveExists {
+                    // The sign-in is complete (a drive is there): copies an earlier sign-out marked signed out work
+                    // again, before the account counts as signed in, so a sign-out can't start while they're restored.
+                    await self.restoreCopies(of: result.account, root: result.stateRoot)
+                    guard self.generation == id else { return }
                     self.phase = .signedIn(result.account)
                     onReady(result.stateRoot)
                     if result.stateRoot == self.stateRoot { self.reload() }
@@ -414,6 +413,8 @@ final class CloudAccountModel: ObservableObject {
             do {
                 _ = try await ParaAirCloudBlocking.run(setup)
                 log.notice("cloud drive ready newFolder=\(root != self.stateRoot)")
+                // The sign-in is complete only now (a cancelled choice removes the tokens again): copies follow.
+                await restoreCopies(of: account, root: root)
                 pending = nil
                 self.workspaceID = workspaceID
                 phase = .signedIn(account)
@@ -550,6 +551,20 @@ final class CloudAccountModel: ObservableObject {
                 Task.detached { await ParaAirCloudSignIn.revoke(tokens, issuer: issuer, policy: policy, configuration: configuration) }
             }
         }
+    }
+
+    /// After a complete sign-in: copies of the account that an earlier sign-out marked signed out are signed in again
+    /// (CloudAccountCopies.restore checks the vault holds its tokens), and the app reconnects their drives. Awaited
+    /// before the account counts as signed in, so a sign-out never runs while copies are being restored.
+    private func restoreCopies(of account: CloudAccount, root: URL) async {
+        let copies = copyRoots(excluding: root), vault = dependencies.cloudVault
+        guard !copies.isEmpty else { return }
+        let outcome = (try? await ParaAirCloudBlocking.run { CloudAccountCopies.restore(account, in: copies, vault: vault) })
+            ?? CloudAccountCopies.Outcome()
+        if !outcome.changed.isEmpty || !outcome.failed.isEmpty {
+            log.notice("cloud sign-in restored copies=\(outcome.changed.count) failed=\(outcome.failed.count)")
+        }
+        if !outcome.changed.isEmpty { copiesRestored?(outcome.changed) }
     }
 
     /// Every other folder that may hold a copy of a sign-in: those the app knows and the Cloud Drives folders.

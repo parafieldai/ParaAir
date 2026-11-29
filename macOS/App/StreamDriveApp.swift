@@ -356,11 +356,12 @@ final class MenuModel: ObservableObject {
     /// closed). Ejecting keeps files waiting to upload on this Mac.
     func ejectDrives(ofAccount accountID: String) async -> [String] {
         signingOutAccounts.insert(accountID)
-        var roots: [URL] = []
+        var roots: [URL] = [], saved: [String: Set<String>] = [:]
         for root in knownStateRoots() {
             let drives = ((try? ProfileStore(root: root).list()) ?? []).filter { $0.backend == .paraairCloud && $0.cloudAccountID == accountID }
             guard !drives.isEmpty else { continue }
             roots.append(root)
+            saved[root.path] = Set(drives.compactMap(\.mountPoint))
             pendingLoginMounts.removeAll { $0.path == root.path }
             if root == stateRoot { finderSetup.cancelContinuation() }
         }
@@ -372,7 +373,7 @@ final class MenuModel: ObservableObject {
             AppLog.mount.notice("sign-out waits: a drive is still connecting")
             return [((try? ProfileStore(root: root).list())?.first?.finderName) ?? root.lastPathComponent]
         }
-        let paths = roots.flatMap { ParaAirVolumes.mountedPaths(fromStateRoot: $0) }
+        let paths = roots.flatMap { ParaAirVolumes.mountedPaths(fromStateRoot: $0, savedMountPoints: saved[$0.path] ?? []) }
         guard !paths.isEmpty else { return [] }
         AppLog.mount.notice("eject for sign-out drives=\(paths.count)")
         let results = await withCheckedContinuation { continuation in
@@ -389,6 +390,19 @@ final class MenuModel: ObservableObject {
         if signedOut { forgetSignedOutFolders(accountID: accountID) }
     }
 
+    /// After signing in again: other folders whose copies of the account were restored mount again, as they would at
+    /// login (sign-out ejected them and took them off the queue), when ParaAir mounts drives when it opens and the
+    /// folder is one that mounts at login. Each is renewed first; resumeLoginMounts applies every gate as at login.
+    func requeueRestoredDrives(_ roots: [URL]) {
+        guard mountOnLaunch else { return }
+        let kept = Set(loginMounts.kept)
+        for root in roots.map(\.standardizedFileURL) where root != stateRoot && isKnown(root) && kept.contains(root.path) && Self.hasDrive(root) {
+            if !pendingLoginMounts.contains(where: { $0.path == root.path }) { pendingLoginMounts.append(root) }
+            renewNow(root)
+        }
+        resumeLoginMounts()
+    }
+
     /// Takes other folders off the Drives list once their account is signed out there, their drives are unmounted and
     /// nothing in them waits to upload: Remove from List, done for the person, so a signed-out account's drive doesn't
     /// stay listed as needing sign-in. Never the selected folder, and never a folder holding another kind of drive.
@@ -398,7 +412,7 @@ final class MenuModel: ObservableObject {
         let selected = stateRoot.standardizedFileURL
         let candidates = knownStateRoots().filter { $0 != selected && mountingFolder != $0.path }
         guard !candidates.isEmpty else { return }
-        let mountedRoots = Set(ParaAirVolumes.mountedByStateRoot().map(\.stateRoot))
+        let mountedRoots = Set(ParaAirVolumes.mountedByStateRoot().compactMap(\.stateRoot))
         Task {
             let idle = (try? await ParaAirCloudBlocking.run {
                 candidates.filter { SignedOutFolders.idle($0, accountID: accountID, mountedRoots: mountedRoots) }
@@ -455,6 +469,7 @@ final class MenuModel: ObservableObject {
         cloudAccount.signedInFolder = { [weak self] root in self?.rememberStateRoot(root) }
         cloudAccount.ejectAccountDrives = { [weak self] accountID in await self?.ejectDrives(ofAccount: accountID) ?? [] }
         cloudAccount.signOutFinished = { [weak self] accountID, signedOut in self?.finishSignOut(accountID: accountID, signedOut: signedOut) }
+        cloudAccount.copiesRestored = { [weak self] roots in self?.requeueRestoredDrives(roots) }
     }
 
     private func logLifecycle(_ event: String) {
@@ -661,9 +676,10 @@ final class MenuModel: ObservableObject {
         let root = url.standardizedFileURL
         guard root != stateRoot, mountingFolder != root.path else { return }
         // The list may be a refresh old: read the folder's drive and the mount table now, before changing anything.
-        let live = Set(ParaAirVolumes.mountedPaths())
-        let drives = (try? ProfileStore(root: root).list()) ?? []
-        guard !drives.contains(where: { $0.mountPoint.map(live.contains) ?? false }) else {
+        // A drive mounted from this folder, whatever its mount point; another folder's drive at its old mount point
+        // doesn't count.
+        let saved = Set(((try? ProfileStore(root: root).list()) ?? []).compactMap(\.mountPoint))
+        guard ParaAirVolumes.mountedPaths(fromStateRoot: root, savedMountPoints: saved).isEmpty else {
             AppLog.lifecycle.notice("forget refused: the drive is mounted")
             reload()
             return

@@ -168,14 +168,15 @@ enum ParaAirVolumes {
         return paths.sorted()
     }
 
-    /// ParaAir's mounted drives with the state folder each was mounted from (an FSKit mount names it as a file URL in
-    /// its source), as NativeMountOperation.verifyMountedResource reads them. A mount point alone doesn't say whose drive
-    /// it is: after one drive is ejected, another account's drive can take the same /Volumes name.
-    static func mountedByStateRoot() -> [(path: String, stateRoot: String)] {
+    /// ParaAir's mounted drives with the state folder each was mounted from: an FSKit mount names it in its source, as a
+    /// file URL (NativeMountOperation.verifyMountedResource) or a plain path; nil when the source names neither. A mount
+    /// point alone doesn't say whose drive it is: after one drive is ejected, another account's drive can take the same
+    /// /Volumes name.
+    static func mountedByStateRoot() -> [(path: String, stateRoot: String?)] {
         var mounts: UnsafeMutablePointer<statfs>?
         let count = getmntinfo(&mounts, MNT_NOWAIT)
         guard let mounts else { return [] }
-        var result: [(path: String, stateRoot: String)] = []
+        var result: [(path: String, stateRoot: String?)] = []
         for index in 0..<Int(count) {
             var entry = mounts[index]
             let type = withUnsafePointer(to: &entry.f_fstypename) {
@@ -185,19 +186,18 @@ enum ParaAirVolumes {
             let source = withUnsafePointer(to: &entry.f_mntfromname) {
                 $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) { String(cString: $0) }
             }
-            guard let url = URL(string: source), url.isFileURL else { continue }
             let path = withUnsafePointer(to: &entry.f_mntonname) {
                 $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) { String(cString: $0) }
             }
-            result.append((path, url.standardizedFileURL.resolvingSymlinksInPath().path))
+            result.append((path, SignedOutFolders.stateRoot(fromMountSource: source)))
         }
         return result
     }
 
-    /// The mount points of drives mounted from `root`.
-    static func mountedPaths(fromStateRoot root: URL) -> [String] {
-        let wanted = root.standardizedFileURL.resolvingSymlinksInPath().path
-        return mountedByStateRoot().filter { $0.stateRoot == wanted }.map(\.path)
+    /// The mount points of drives mounted from `root` (with `savedMountPoints`, its drives' saved mount points, for a
+    /// mount whose source doesn't name a folder).
+    static func mountedPaths(fromStateRoot root: URL, savedMountPoints: Set<String>) -> [String] {
+        SignedOutFolders.mounts(of: root, savedMountPoints: savedMountPoints, in: mountedByStateRoot())
     }
 
     /// Ejects each drive without forcing open files closed; reports each drive's name and result.
