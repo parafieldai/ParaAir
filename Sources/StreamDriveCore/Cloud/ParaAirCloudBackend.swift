@@ -54,7 +54,7 @@ public final class ParaAirCloudBackend: StorageBackend, @unchecked Sendable {
     private let options: Options
     private let makeAPI: () throws -> ParaAirCloudAPI
     private let now: () -> Date
-    private let lock = NSLock()
+    private let lock = NSCondition()
     private var apiInstance: ParaAirCloudAPI?
     private var closed = false
     private var manifests: [String: ParaAirCloudManifestPage] = [:]
@@ -62,8 +62,9 @@ public final class ParaAirCloudBackend: StorageBackend, @unchecked Sendable {
     private var token: (workspaceID: String, token: String, expiresAt: Date)?
     private var quotaBlockedUntil: Date?
     private var cachedCapacity: (value: VolumeCapacity, at: Date)?
-    /// Transactions whose open upload could not be fenced yet (see `abandon`).
+    /// Transactions whose open upload could not be fenced yet (see `abandon`), and those currently being fenced.
     private var unfenced = Set<String>()
+    private var fencingInFlight = Set<String>()
     private var readBytes: Int64 = 0
     private var getRequests: Int64 = 0
     /// Cancelled by `close`: every call in flight stops, including uploads' waits.
@@ -217,7 +218,7 @@ public final class ParaAirCloudBackend: StorageBackend, @unchecked Sendable {
     /// Also stops what is in flight: requests end with ECANCELED and an upload stops where it is (the engine keeps its
     /// change), so an unmounted drive's extension doesn't keep uploading.
     public func close() throws {
-        lock.lock(); closed = true; manifests = [:]; manifestOrder = []; token = nil; lock.unlock()
+        lock.lock(); closed = true; manifests = [:]; manifestOrder = []; token = nil; lock.broadcast(); lock.unlock()
         stopping.cancel()
     }
 
@@ -232,6 +233,7 @@ public final class ParaAirCloudBackend: StorageBackend, @unchecked Sendable {
             cancelledCommits.remove(transaction)
         }
         let running = cancelled ? commitsInFlight[transaction] : nil
+        lock.broadcast()
         lock.unlock()
         running?.cancel()
     }
@@ -386,11 +388,19 @@ public final class ParaAirCloudBackend: StorageBackend, @unchecked Sendable {
     static let maxChunkRounds = 8
 
     /// Registers the upload of `transaction` so `cancelCommit` and `close` can stop it.
+    /// Waits if another lane is currently fencing an abandoned attempt of `transaction` so the fence cannot delete the
+    /// retry's freshly reserved upload.
     private func beginCommit(_ transaction: String) throws -> ParaAirCloudCancellation {
         lock.lock(); defer { lock.unlock() }
-        guard !cancelledCommits.contains(transaction) else { throw ParaAirCloudCancellation.stopped(disposition: .attemptNotDispatched) }
+        while fencingInFlight.contains(transaction) && !closed && !cancelledCommits.contains(transaction) {
+            lock.wait()
+        }
+        guard !closed, !cancelledCommits.contains(transaction) else {
+            throw ParaAirCloudCancellation.stopped(disposition: .attemptNotDispatched)
+        }
         let running = stopping.child()
         commitsInFlight[transaction] = running
+        unfenced.remove(transaction)
         return running
     }
     private func endCommit(_ transaction: String, _ running: ParaAirCloudCancellation) {
@@ -542,17 +552,21 @@ public final class ParaAirCloudBackend: StorageBackend, @unchecked Sendable {
         while true {
             let candidate: String? = {
                 lock.lock(); defer { lock.unlock() }
-                guard let next = unfenced.first(where: { !commitsInFlight.keys.contains($0) }) else { return nil }
+                guard let next = unfenced.first(where: { !commitsInFlight.keys.contains($0) && !fencingInFlight.contains($0) }) else { return nil }
                 unfenced.remove(next)
+                fencingInFlight.insert(next)
                 return next
             }()
             guard let transaction = candidate else { return }
-            guard (try? api.rawFence(driveID: driveID, transactionID: transaction, path: nil)) != nil else {
-                lock.lock()
-                if !commitsInFlight.keys.contains(transaction) { unfenced.insert(transaction) }
-                lock.unlock()
-                return
+            let ok = (try? api.rawFence(driveID: driveID, transactionID: transaction, path: nil)) != nil
+            lock.lock()
+            fencingInFlight.remove(transaction)
+            if !ok && !commitsInFlight.keys.contains(transaction) {
+                unfenced.insert(transaction)
             }
+            lock.broadcast()
+            lock.unlock()
+            guard ok else { return }
         }
     }
 

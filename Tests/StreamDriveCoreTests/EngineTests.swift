@@ -1845,4 +1845,73 @@ final class EngineTests: XCTestCase {
         XCTAssertThrowsError(try write.result()) { XCTAssertEqual(($0 as? DriveError)?.code, ENOENT) }
         XCTAssertTrue(try writer.uploads().isEmpty, "the write started a journal at the old path")
     }
+
+    /// Upgraded databases contain cached rows written before `seq` existed; explicit Decodable defaults missing `seq`
+    /// to zero instead of failing with `keyNotFound`.
+    func testLegacyStateRecordsWithoutSeqDecodeCleanly() throws {
+        try seed("legacy.txt", Data("ok".utf8))
+        let drive = try cloudLikeEngine(listings: true)
+        _ = try drive.stat("/legacy.txt")
+        let rawDB = try Database(state.appendingPathComponent("state.sqlite3"))
+        let nowNs = Int64(Date().timeIntervalSince1970 * 1_000_000_000)
+        struct LegacyMeta: Encodable { var entry: FileEntry; var verified: Int64 }
+        struct LegacyStamp: Encodable { var verified: Int64 }
+        struct LegacyMark: Encodable { var at: Int64 }
+        let entry = FileEntry(id: 1, path: "/legacy.txt", kind: .file, size: 2, modifiedNanoseconds: nowNs, version: "v1", mode: 0o644)
+        try rawDB.put("metadata", "/legacy.txt", LegacyMeta(entry: entry, verified: nowNs))
+        try rawDB.put("absent", "/missing.txt", LegacyStamp(verified: nowNs))
+        try rawDB.put("listingat", "/", LegacyStamp(verified: nowNs))
+        try rawDB.put("feed", "invalidated", LegacyMark(at: nowNs - 1_000_000_000))
+        try rawDB.put("feed", "listings", LegacyMark(at: nowNs - 1_000_000_000))
+
+        XCTAssertEqual(try drive.stat("/legacy.txt").size, 2)
+        expectError(ENOENT, try drive.stat("/missing.txt"))
+    }
+
+    /// Two concurrent forced stats sharing a nonzero `startSeq` must not let the slower response or a delayed ENOENT
+    /// overwrite or erase metadata recorded by the faster response.
+    func testDelayedConcurrentStatSharingNonzeroStartSeqDoesNotClobberNewerMetadata() throws {
+        try seed("race.txt", Data("v1".utf8))
+        let gated = GatedBackend(backend)
+        let drive = try gatedEngine(gated, lifetime: 60_000_000_000)
+        // Advance ("feed", "seq") to a nonzero value first.
+        _ = try drive.create("/warmup", directory: true)
+
+        let slowENOENT = gated.hold(.stat, "/race.txt", timing: .before, failing: DriveError(ENOENT, "stale ENOENT"))
+        let slowStat = Background { try drive.statFromStorage("/race.txt") }
+        XCTAssertEqual(slowENOENT.entered.wait(timeout: .now() + 5), .success)
+
+        // Second stat starts at the SAME nonzero startSeq, finishes first, and records "/race.txt" ("v1", 2 bytes).
+        XCTAssertEqual(try drive.statFromStorage("/race.txt").size, 2)
+
+        // Release the delayed ENOENT from the earlier concurrent stat; it must NOT delete the recorded metadata.
+        slowENOENT.release.signal()
+        _ = try? slowStat.result()
+        // Cached metadata must still answer 2 bytes without hitting a newly seeded ENOENT.
+        XCTAssertEqual(try drive.stat("/race.txt").size, 2)
+    }
+
+    /// SQLite triggers enforce `nsbusy` inside `state.sqlite3` so an older binary bypassing `fenced()` cannot commit
+    /// a journal write under a path whose rename, removal, or mkdir is in flight.
+    func testSQLiteTriggerBlocksUnfencedLegacyWriteDuringNamespaceFence() throws {
+        try FileManager.default.createDirectory(at: remote.appendingPathComponent("src"), withIntermediateDirectories: false)
+        try seed("src/file.txt", Data("x".utf8))
+        let gated = GatedBackend(backend)
+        let drive = try gatedEngine(gated, lifetime: 0)
+        let moveGate = gated.hold(.move, "/src", timing: .before)
+        let moving = Background { try drive.move("/src", to: "/dst") }
+        XCTAssertEqual(moveGate.entered.wait(timeout: .now() + 5), .success)
+
+        let rawDB = try Database(state.appendingPathComponent("state.sqlite3"))
+        struct DummyJournal: Encodable { var path: String }
+        XCTAssertThrowsError(try rawDB.put("journal", "/src/file.txt", DummyJournal(path: "/src/file.txt"))) { err in
+            XCTAssertEqual((err as? DriveError)?.code, EBUSY)
+        }
+        // Unrelated paths remain writable even to raw SQLite callers.
+        XCTAssertNoThrow(try rawDB.put("metadata", "/unrelated", DummyJournal(path: "/unrelated")))
+        try? rawDB.delete("metadata", "/unrelated")
+
+        moveGate.release.signal()
+        XCTAssertNoThrow(try moving.result())
+    }
 }

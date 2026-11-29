@@ -237,17 +237,24 @@ public final class WinFspVolume: @unchecked Sendable {
         return try body(resolvedOpen, resolvedPath)
     }
 
-    private func withRenameBarrier<T>(_ paths: [String], _ body: () throws -> T) rethrows -> T {
+    private func withRenameBarrier<T>(_ resolvePaths: () -> [String], _ body: (_ claimedPaths: [String]) throws -> T) rethrows -> T {
         let id = UUID()
+        var claimedPaths: [String] = []
         pathGate.lock()
-        while activeRenamePrefixes.contains(where: { existing in
-            existing.paths.contains { a in paths.contains { b in Self.pathsOverlap(a, b) } }
-        }) {
-            pathGate.wait()
+        while true {
+            let candidatePaths = resolvePaths()
+            if activeRenamePrefixes.contains(where: { existing in
+                existing.paths.contains { a in candidatePaths.contains { b in Self.pathsOverlap(a, b) } }
+            }) {
+                pathGate.wait()
+                continue
+            }
+            claimedPaths = candidatePaths
+            activeRenamePrefixes.append((id, claimedPaths))
+            break
         }
-        activeRenamePrefixes.append((id, paths))
         while inFlightHandleOps.keys.contains(where: { opPath in
-            paths.contains { Self.pathsOverlap($0, opPath) }
+            claimedPaths.contains { Self.pathsOverlap($0, opPath) }
         }) {
             pathGate.wait()
         }
@@ -258,7 +265,7 @@ public final class WinFspVolume: @unchecked Sendable {
             pathGate.broadcast()
             pathGate.unlock()
         }
-        return try body()
+        return try body(claimedPaths)
     }
 
     // MARK: - Background uploads & remote change polling
@@ -731,11 +738,10 @@ public final class WinFspVolume: @unchecked Sendable {
         _ = fromWindowsPath
         guard !configuration.readOnly else { return NTStatus.mediaWriteProtected }
         guard let open = locked({ handles[handle] }) else { return NTStatus.invalidHandle }
-        let sourcePath = locked { open.canonicalPath }
-        guard sourcePath != "/" else { return NTStatus.accessDenied }
+        guard locked({ open.canonicalPath }) != "/" else { return NTStatus.accessDenied }
         do {
             let target = try resolveCreationTarget(toWindowsPath)
-            return try withRenameBarrier([sourcePath, target.canonicalPath]) {
+            return try withRenameBarrier({ [locked { open.canonicalPath }, target.canonicalPath] }) { _ in
                 let currentSource = locked { open.canonicalPath }
                 guard currentSource != "/" else { return NTStatus.accessDenied }
                 if currentSource == target.canonicalPath { return NTStatus.success }

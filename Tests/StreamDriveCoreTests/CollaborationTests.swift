@@ -124,6 +124,8 @@ final class CollaborationTests: XCTestCase {
         try save(a, "/records/r.json", "1"); XCTAssertTrue(try a.flushUploads().isEmpty)
         let start = try XCTUnwrap(try b.followChanges(consumer: "test"))
         XCTAssertTrue(start.changes.isEmpty)
+        XCTAssertTrue(start.reset)
+        XCTAssertEqual(start.folders, ["/"])
         let before = try b.stat("/records/r.json").version
         try save(a, "/records/r.json", "22"); XCTAssertTrue(try a.flushUploads().isEmpty)
         _ = try a.create("/people", directory: true)
