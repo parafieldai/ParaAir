@@ -87,8 +87,12 @@ if (-not (Test-Path $SqliteHeader) -or -not (Test-Path $SqliteLib)) {
 Write-Host "Using SQLite3: $SqliteDir"
 
 # 4. Build Swift targets
+# Visual Studio 2026 (MSVC 14.52) enforces STL1000 for Clang < 22 while Swift 6.4.3 bundles Clang 21.
+# Defining _ALLOW_COMPILER_AND_STL_VERSION_MISMATCH lets swift-crypto's C++ sources compile cleanly.
 $SwiftFlags = @(
     "-c", $Configuration,
+    "-Xcc", "-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH",
+    "-Xcxx", "-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH",
     "-Xcc", "-I$WinFspInc",
     "-Xcc", "-I$SqliteDir",
     "-Xlinker", "-L$WinFspLib",

@@ -18,17 +18,18 @@ from pathlib import Path
 REPO = "https://github.com/parafieldai/ParaAir"
 SITE = Path(__file__).resolve().parent.parent / "site"
 PAGES = ("index.html", "pricing.html", "get-started.html")
-TAG = re.compile(r"^v(\d+)\.(\d+)\.(\d+)(?:-(alpha|beta|rc)\.(\d+))?$")
+TAG = re.compile(r"^v(\d+)\.(\d+)\.(\d+)(?:-(win-)?(alpha|beta|rc)\.(\d+))?$")
 
 
 def label(tag: str) -> str:
-    """v0.1.0-alpha.2 -> 0.1.0 alpha 2, with non-breaking spaces so it never wraps inside."""
+    """v0.1.0-alpha.2 -> 0.1.0 alpha 2, v0.1.0-win-alpha.1 -> 0.1.0 win alpha 1."""
     m = TAG.match(tag)
     if not m:
-        sys.exit(f"tag must look like v1.2.3 or v1.2.3-alpha.4, got {tag!r}")
+        sys.exit(f"tag must look like v1.2.3, v1.2.3-alpha.4, or v1.2.3-win-alpha.1, got {tag!r}")
     text = ".".join(m.group(1, 2, 3))
-    if m.group(4):
-        text += f" {m.group(4)} {m.group(5)}"
+    if m.group(5):
+        prefix = "win " if m.group(4) else ""
+        text += f" {prefix}{m.group(5)} {m.group(6)}"
     return text.replace(" ", "&nbsp;")
 
 
@@ -49,32 +50,56 @@ def set_text(html: str, marker: str, value: str) -> tuple[str, int]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--tag", required=True)
-    parser.add_argument("--asset", "--zip", dest="asset", required=True, type=Path,
-                        help="the file the buttons download (the notarized .dmg)")
+    parser.add_argument("--tag", help="macOS release tag (e.g. v0.1.0-alpha.14)")
+    parser.add_argument("--asset", "--zip", dest="asset", type=Path,
+                        help="the macOS file the buttons download (the notarized .dmg)")
+    parser.add_argument("--windows-tag", help="Windows release tag (e.g. v0.1.0-win-alpha.1)")
+    parser.add_argument("--windows-msi", help="Windows MSI filename on the release")
+    parser.add_argument("--windows-zip", help="Windows portable ZIP filename on the release")
     parser.add_argument("--page", dest="pages", action="append", type=Path,
                         help="a page to update; repeat for several (default: %s in site/)" % " and ".join(PAGES))
     args = parser.parse_args()
-    if not args.asset.is_file():
+    if not args.tag and not args.windows_tag:
+        sys.exit("provide --tag/--asset (Mac) and/or --windows-tag (Windows)")
+    if args.tag and (not args.asset or not args.asset.is_file()):
         sys.exit(f"no such file: {args.asset}")
     pages = args.pages or [SITE / name for name in PAGES]
-    download = f"{REPO}/releases/download/{args.tag}/{args.asset.name}"
-    notes = f"{REPO}/releases/tag/{args.tag}"
-    release_label, release_size = label(args.tag), size(args.asset)
     updated = []
     for page in pages:
         html = page.read_text(encoding="utf-8")
-        html, downloads = set_attr(html, "data-release-download", "href", download)
-        html, note_links = set_attr(html, "data-release-notes", "href", notes)
-        html, labels = set_text(html, "data-release-label", release_label)
-        html, sizes = set_text(html, "data-release-size", release_size)
-        if not (downloads and note_links and labels and sizes):
-            sys.exit(f"{page} is missing a data-release-download, -notes, -label or -size element; nothing was written")
-        updated.append((page, html, downloads))
+        count = 0
+        if args.tag:
+            download = f"{REPO}/releases/download/{args.tag}/{args.asset.name}"
+            notes = f"{REPO}/releases/tag/{args.tag}"
+            release_label, release_size = label(args.tag), size(args.asset)
+            html, downloads = set_attr(html, "data-release-download", "href", download)
+            html, note_links = set_attr(html, "data-release-notes", "href", notes)
+            html, labels = set_text(html, "data-release-label", release_label)
+            html, sizes = set_text(html, "data-release-size", release_size)
+            if not (downloads and note_links and labels and sizes):
+                sys.exit(f"{page} is missing a data-release-download, -notes, -label or -size element; nothing was written")
+            count += downloads
+        if args.windows_tag:
+            version = args.windows_tag[1:] if args.windows_tag.startswith("v") else args.windows_tag
+            msi_name = args.windows_msi or f"ParaAir-{version}-windows-x64.msi"
+            zip_name = args.windows_zip or f"ParaAir-{version}-windows-x64.zip"
+            win_msi = f"{REPO}/releases/download/{args.windows_tag}/{msi_name}"
+            win_zip = f"{REPO}/releases/download/{args.windows_tag}/{zip_name}"
+            win_notes = f"{REPO}/releases/tag/{args.windows_tag}"
+            win_label = label(args.windows_tag)
+            html, win_downloads = set_attr(html, "data-release-download", "data-win-download", win_msi)
+            html, win_zips = set_attr(html, "data-win-zip", "href", win_zip)
+            html, win_note_links = set_attr(html, "data-win-notes", "href", win_notes)
+            html, win_labels = set_text(html, "data-win-label", win_label)
+            if not (win_downloads and win_zips and win_note_links and win_labels):
+                sys.exit(f"{page} is missing a Windows release marker; nothing was written")
+            count += win_downloads
+        updated.append((page, html, count))
     for page, html, _ in updated:
         page.write_text(html, encoding="utf-8")
+    tags = " + ".join(t for t in (args.tag, args.windows_tag) if t)
     links = ", ".join(f"{page.name}: {count}" for page, _, count in updated)
-    print(f"site now offers {args.tag} (download links in {links})")
+    print(f"site now offers {tags} (download links in {links})")
     return 0
 
 
