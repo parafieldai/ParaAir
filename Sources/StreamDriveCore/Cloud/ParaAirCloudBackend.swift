@@ -165,7 +165,6 @@ public final class ParaAirCloudBackend: StorageBackend, @unchecked Sendable {
         guard (try? canonicalPath(commit.path)) == commit.path, commit.path != "/" else {
             throw DriveError(EINVAL, "Invalid file path", disposition: .attemptNotDispatched)
         }
-        fenceAbandoned(except: commit.transactionID.lowercased(), api: api)
         do {
             return try publish(commit, api: api)
         } catch let error as DriveError {
@@ -430,6 +429,7 @@ public final class ParaAirCloudBackend: StorageBackend, @unchecked Sendable {
         let transaction = commit.transactionID.lowercased()
         let running = try beginCommit(transaction)
         defer { endCommit(transaction, running) }
+        fenceAbandoned(except: transaction, api: api)
         var base: (refs: [ParaAirCloudManifestPage.ChunkRef], workspaceID: String)?
         let plan: ParaAirCloudChunkPlan
         var hashes: [String] = []
@@ -534,13 +534,25 @@ public final class ParaAirCloudBackend: StorageBackend, @unchecked Sendable {
         throw failure
     }
 
-    /// Fences transactions `abandon` could not, stopping at the first failure. `current` is being
-    /// retried under the same identity: reserve resumes its upload instead.
+    /// Fences transactions `abandon` could not, stopping at the first failure. Active transactions in `commitsInFlight`
+    /// (including `current`) are skipped, and each candidate is claimed under `lock` so concurrent upload lanes never
+    /// issue duplicate fences or fence an active retry.
     private func fenceAbandoned(except current: String, api: ParaAirCloudAPI) {
-        lock.lock(); unfenced.remove(current); let waiting = unfenced; lock.unlock()
-        for transaction in waiting {
-            guard (try? api.rawFence(driveID: driveID, transactionID: transaction, path: nil)) != nil else { return }
-            lock.lock(); unfenced.remove(transaction); lock.unlock()
+        lock.lock(); unfenced.remove(current); lock.unlock()
+        while true {
+            let candidate: String? = {
+                lock.lock(); defer { lock.unlock() }
+                guard let next = unfenced.first(where: { !commitsInFlight.keys.contains($0) }) else { return nil }
+                unfenced.remove(next)
+                return next
+            }()
+            guard let transaction = candidate else { return }
+            guard (try? api.rawFence(driveID: driveID, transactionID: transaction, path: nil)) != nil else {
+                lock.lock()
+                if !commitsInFlight.keys.contains(transaction) { unfenced.insert(transaction) }
+                lock.unlock()
+                return
+            }
         }
     }
 

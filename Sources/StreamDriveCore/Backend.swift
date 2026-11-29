@@ -21,7 +21,10 @@ public struct FileEntry: Codable, Equatable, Sendable {
     public var accessedNanoseconds: Int64?
     public var version: String
     public var mode: UInt32
-    public var name: String { path == "/" ? "/" : (path as NSString).lastPathComponent }
+    public var name: String {
+        guard path != "/", let slash = path.lastIndex(of: "/") else { return "/" }
+        return String(path[path.index(after: slash)...])
+    }
     public init(id: UInt64, path: String, kind: NodeKind, size: Int64, modifiedNanoseconds: Int64, version: String, mode: UInt32 = 0o644, accessedNanoseconds: Int64? = nil) {
         self.id = id; self.path = path; self.kind = kind; self.size = size
         self.modifiedNanoseconds = modifiedNanoseconds; self.version = version; self.mode = mode

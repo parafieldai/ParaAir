@@ -171,6 +171,9 @@ public final class WinFspVolume: @unchecked Sendable {
     public var onRemoteChange: (@Sendable (_ windowsPath: String, _ isDirectory: Bool) -> Void)?
 
     private let lock = NSRecursiveLock()
+    private let pathGate = NSCondition()
+    private var activeRenamePrefixes: [(id: UUID, paths: [String])] = []
+    private var inFlightHandleOps: [String: Int] = [:]
     private var nextHandleID: UInt64 = 1
     private var handles: [UInt64: OpenHandle] = [:]
     private var writeOpenCounts: [String: Int] = [:]
@@ -178,7 +181,6 @@ public final class WinFspVolume: @unchecked Sendable {
     private var changeTimer: DispatchSourceTimer?
     private let uploadQueue = DispatchQueue(label: "dev.streamdrive.winfsp.upload", qos: .utility)
     private let changeQueue = DispatchQueue(label: "dev.streamdrive.winfsp.changes", qos: .utility)
-    private var changeCursor: Int64?
 
     public init(engine: Engine, configuration: Configuration = .init()) {
         self.engine = engine
@@ -191,6 +193,71 @@ public final class WinFspVolume: @unchecked Sendable {
 
     private func locked<T>(_ body: () throws -> T) rethrows -> T {
         lock.lock(); defer { lock.unlock() }
+        return try body()
+    }
+
+    private static func pathsOverlap(_ a: String, _ b: String) -> Bool {
+        a == "/" || b == "/" || a == b || a.hasPrefix(b + "/") || b.hasPrefix(a + "/")
+    }
+
+    /// Snapshots an open handle's canonical path while coordinating with in-flight renames: waits if an active rename
+    /// covers the handle's path (re-reading `canonicalPath` after `updateHandlesAfterMove` finishes) and holds an
+    /// in-flight count until `body` returns so no overlapping rename can move the path mid-operation.
+    private func withHandlePath<T>(_ handle: UInt64, _ body: (_ open: OpenHandle, _ path: String) throws -> T) rethrows -> T? {
+        let resolvedOpen: OpenHandle
+        let resolvedPath: String
+        pathGate.lock()
+        while true {
+            guard let candidate = locked({ handles[handle] }) else {
+                pathGate.unlock()
+                return nil
+            }
+            let current = locked { candidate.canonicalPath }
+            let blocked = activeRenamePrefixes.contains { entry in
+                entry.paths.contains { Self.pathsOverlap($0, current) }
+            }
+            if blocked {
+                pathGate.wait()
+                continue
+            }
+            inFlightHandleOps[current, default: 0] += 1
+            resolvedOpen = candidate
+            resolvedPath = current
+            pathGate.unlock()
+            break
+        }
+        defer {
+            pathGate.lock()
+            let rem = (inFlightHandleOps[resolvedPath] ?? 1) - 1
+            if rem <= 0 { inFlightHandleOps.removeValue(forKey: resolvedPath) }
+            else { inFlightHandleOps[resolvedPath] = rem }
+            pathGate.broadcast()
+            pathGate.unlock()
+        }
+        return try body(resolvedOpen, resolvedPath)
+    }
+
+    private func withRenameBarrier<T>(_ paths: [String], _ body: () throws -> T) rethrows -> T {
+        let id = UUID()
+        pathGate.lock()
+        while activeRenamePrefixes.contains(where: { existing in
+            existing.paths.contains { a in paths.contains { b in Self.pathsOverlap(a, b) } }
+        }) {
+            pathGate.wait()
+        }
+        activeRenamePrefixes.append((id, paths))
+        while inFlightHandleOps.keys.contains(where: { opPath in
+            paths.contains { Self.pathsOverlap($0, opPath) }
+        }) {
+            pathGate.wait()
+        }
+        pathGate.unlock()
+        defer {
+            pathGate.lock()
+            activeRenamePrefixes.removeAll { $0.id == id }
+            pathGate.broadcast()
+            pathGate.unlock()
+        }
         return try body()
     }
 
@@ -209,6 +276,7 @@ public final class WinFspVolume: @unchecked Sendable {
                 uploadTimer = timer
             }
             if changeTimer == nil && configuration.changePollInterval > 0 {
+                changeQueue.async { [weak self] in self?.pollRemoteChanges() }
                 let timer = DispatchSource.makeTimerSource(queue: changeQueue)
                 let intervalMs = max(500, Int(configuration.changePollInterval * 1000))
                 timer.schedule(deadline: .now() + .milliseconds(intervalMs),
@@ -243,15 +311,19 @@ public final class WinFspVolume: @unchecked Sendable {
     }
 
     private func pollRemoteChanges() {
-        let cursor = locked { changeCursor }
-        guard let page = try? engine.readChanges(since: cursor) else { return }
-        locked { changeCursor = page.cursor }
-        guard !page.changes.isEmpty else { return }
-        _ = try? engine.applyRemoteChanges(page.changes)
+        guard let batch = try? engine.followChanges(consumer: "winfsp") else { return }
+        if batch.reset {
+            onRemoteChange?("\\", true)
+            return
+        }
+        guard !batch.changes.isEmpty else { return }
         if let notify = onRemoteChange {
-            for change in page.changes {
-                let winPath = WindowsNameMapping.drivePathToWindowsPath(change.path)
-                notify(winPath, change.kind == "dir")
+            for change in batch.changes {
+                let isDir = change.kind == "directory"
+                if let from = change.fromPath {
+                    notify(WindowsNameMapping.drivePathToWindowsPath(from), isDir)
+                }
+                notify(WindowsNameMapping.drivePathToWindowsPath(change.path), isDir)
             }
         }
     }
@@ -448,24 +520,23 @@ public final class WinFspVolume: @unchecked Sendable {
     }
 
     public func read(handle: UInt64, offset: UInt64, length: UInt32) -> WinFspResult<Data> {
-        guard let path = locked({ () -> String? in
-            guard let h = handles[handle], !h.isDirectory else { return nil }
-            return h.canonicalPath
-        }) else {
-            let isDir = locked { handles[handle]?.isDirectory ?? false }
-            return .failure(isDir ? NTStatus.fileIsADirectory : NTStatus.invalidHandle)
-        }
         guard offset <= UInt64(Int64.max) else { return .failure(NTStatus.endOfFile) }
-        if length == 0 { return .success(Data()) }
-        do {
-            let data = try engine.read(path, offset: Int64(offset), length: Int(length))
-            if data.isEmpty {
-                return .failure(NTStatus.endOfFile)
+        guard let result = withHandlePath(handle, { open, path -> WinFspResult<Data> in
+            guard !open.isDirectory else { return .failure(NTStatus.fileIsADirectory) }
+            if length == 0 { return .success(Data()) }
+            do {
+                let data = try engine.read(path, offset: Int64(offset), length: Int(length))
+                if data.isEmpty {
+                    return .failure(NTStatus.endOfFile)
+                }
+                return .success(data)
+            } catch {
+                return .failure(WindowsErrorMap.ntStatus(for: error))
             }
-            return .success(data)
-        } catch {
-            return .failure(WindowsErrorMap.ntStatus(for: error))
+        }) else {
+            return .failure(NTStatus.invalidHandle)
         }
+        return result
     }
 
     public func write(handle: UInt64,
@@ -474,38 +545,41 @@ public final class WinFspVolume: @unchecked Sendable {
                       writeToEndOfFile: Bool,
                       constrainedIo: Bool) -> WinFspResult<(bytesTransferred: UInt32, info: WinFspFileInfo)> {
         guard !configuration.readOnly else { return .failure(NTStatus.mediaWriteProtected) }
-        guard let open = locked({ handles[handle] }) else { return .failure(NTStatus.invalidHandle) }
-        guard !open.isDirectory else { return .failure(NTStatus.fileIsADirectory) }
-        let path = locked { open.canonicalPath }
-        do {
-            let current = try engine.stat(path)
-            let writeOffset: Int64
-            let payload: Data
-            if constrainedIo {
-                guard offset < UInt64(max(0, current.size)) else {
+        guard let result = withHandlePath(handle, { open, path -> WinFspResult<(bytesTransferred: UInt32, info: WinFspFileInfo)> in
+            guard !open.isDirectory else { return .failure(NTStatus.fileIsADirectory) }
+            do {
+                let current = try engine.stat(path)
+                let writeOffset: Int64
+                let payload: Data
+                if constrainedIo {
+                    guard offset < UInt64(max(0, current.size)) else {
+                        return .success((0, fileInfo(for: current, handle: handle)))
+                    }
+                    writeOffset = Int64(offset)
+                    let maxWritable = Int(min(Int64(data.count), current.size - writeOffset))
+                    payload = maxWritable == data.count ? data : data.prefix(maxWritable)
+                } else if writeToEndOfFile {
+                    writeOffset = current.size
+                    payload = data
+                } else {
+                    guard offset <= UInt64(Int64.max) else { return .failure(NTStatus.fileTooLarge) }
+                    writeOffset = Int64(offset)
+                    payload = data
+                }
+                if payload.isEmpty {
                     return .success((0, fileInfo(for: current, handle: handle)))
                 }
-                writeOffset = Int64(offset)
-                let maxWritable = Int(min(Int64(data.count), current.size - writeOffset))
-                payload = maxWritable == data.count ? data : data.prefix(maxWritable)
-            } else if writeToEndOfFile {
-                writeOffset = current.size
-                payload = data
-            } else {
-                guard offset <= UInt64(Int64.max) else { return .failure(NTStatus.fileTooLarge) }
-                writeOffset = Int64(offset)
-                payload = data
+                let written = try engine.write(path, offset: writeOffset, data: payload)
+                let updated = try engine.stat(path)
+                locked { open.dirty = true }
+                return .success((UInt32(written), fileInfo(for: updated, handle: handle)))
+            } catch {
+                return .failure(WindowsErrorMap.ntStatus(for: error))
             }
-            if payload.isEmpty {
-                return .success((0, fileInfo(for: current, handle: handle)))
-            }
-            let written = try engine.write(path, offset: writeOffset, data: payload)
-            let updated = try engine.stat(path)
-            locked { open.dirty = true }
-            return .success((UInt32(written), fileInfo(for: updated, handle: handle)))
-        } catch {
-            return .failure(WindowsErrorMap.ntStatus(for: error))
+        }) else {
+            return .failure(NTStatus.invalidHandle)
         }
+        return result
     }
 
     public func flush(handle: UInt64?) -> WinFspResult<WinFspFileInfo?> {
@@ -514,27 +588,34 @@ public final class WinFspVolume: @unchecked Sendable {
             flushPendingUploads(immediate: false)
             return .success(nil)
         }
-        guard let open = locked({ handles[handle] }) else { return .failure(NTStatus.invalidHandle) }
-        let path = locked { open.canonicalPath }
-        do {
-            if !open.isDirectory && !configuration.readOnly {
-                try engine.fsync(path)
+        guard let result = withHandlePath(handle, { open, path -> WinFspResult<WinFspFileInfo?> in
+            do {
+                if !open.isDirectory && !configuration.readOnly {
+                    try engine.fsync(path)
+                }
+                let entry = try engine.stat(path)
+                return .success(fileInfo(for: entry, handle: handle))
+            } catch {
+                return .failure(WindowsErrorMap.ntStatus(for: error))
             }
-            let entry = try engine.stat(path)
-            return .success(fileInfo(for: entry, handle: handle))
-        } catch {
-            return .failure(WindowsErrorMap.ntStatus(for: error))
+        }) else {
+            return .failure(NTStatus.invalidHandle)
         }
+        return result
     }
 
     public func getFileInfo(handle: UInt64) -> WinFspResult<WinFspFileInfo> {
-        guard let path = locked({ handles[handle]?.canonicalPath }) else { return .failure(NTStatus.invalidHandle) }
-        do {
-            let entry = try engine.stat(path)
-            return .success(fileInfo(for: entry, handle: handle))
-        } catch {
-            return .failure(WindowsErrorMap.ntStatus(for: error))
+        guard let result = withHandlePath(handle, { _, path -> WinFspResult<WinFspFileInfo> in
+            do {
+                let entry = try engine.stat(path)
+                return .success(fileInfo(for: entry, handle: handle))
+            } catch {
+                return .failure(WindowsErrorMap.ntStatus(for: error))
+            }
+        }) else {
+            return .failure(NTStatus.invalidHandle)
         }
+        return result
     }
 
     public func setBasicInfo(handle: UInt64,
@@ -558,30 +639,33 @@ public final class WinFspVolume: @unchecked Sendable {
                             newSize: UInt64,
                             setAllocationSize: Bool) -> WinFspResult<WinFspFileInfo> {
         guard !configuration.readOnly else { return .failure(NTStatus.mediaWriteProtected) }
-        guard let open = locked({ handles[handle] }) else { return .failure(NTStatus.invalidHandle) }
-        guard !open.isDirectory else { return .failure(NTStatus.fileIsADirectory) }
         guard newSize <= UInt64(Int64.max) else { return .failure(NTStatus.fileTooLarge) }
-        let path = locked { open.canonicalPath }
-        do {
-            let current = try engine.stat(path)
-            if setAllocationSize {
-                // NTFS rule: shrinking allocation size truncates EOF; growing allocation size does NOT move EOF.
-                if Int64(newSize) < current.size {
+        guard let result = withHandlePath(handle, { open, path -> WinFspResult<WinFspFileInfo> in
+            guard !open.isDirectory else { return .failure(NTStatus.fileIsADirectory) }
+            do {
+                let current = try engine.stat(path)
+                if setAllocationSize {
+                    // NTFS rule: shrinking allocation size truncates EOF; growing allocation size does NOT move EOF.
+                    if Int64(newSize) < current.size {
+                        try engine.truncate(path, size: Int64(newSize))
+                        let updated = try engine.stat(path)
+                        locked { open.dirty = true }
+                        return .success(fileInfo(for: updated, handle: handle))
+                    }
+                    return .success(fileInfo(for: current, handle: handle))
+                } else {
                     try engine.truncate(path, size: Int64(newSize))
                     let updated = try engine.stat(path)
                     locked { open.dirty = true }
                     return .success(fileInfo(for: updated, handle: handle))
                 }
-                return .success(fileInfo(for: current, handle: handle))
-            } else {
-                try engine.truncate(path, size: Int64(newSize))
-                let updated = try engine.stat(path)
-                locked { open.dirty = true }
-                return .success(fileInfo(for: updated, handle: handle))
+            } catch {
+                return .failure(WindowsErrorMap.ntStatus(for: error))
             }
-        } catch {
-            return .failure(WindowsErrorMap.ntStatus(for: error))
+        }) else {
+            return .failure(NTStatus.invalidHandle)
         }
+        return result
     }
 
     public func canDelete(handle: UInt64, windowsPath: String) -> UInt32 {
@@ -651,31 +735,40 @@ public final class WinFspVolume: @unchecked Sendable {
         guard sourcePath != "/" else { return NTStatus.accessDenied }
         do {
             let target = try resolveCreationTarget(toWindowsPath)
-            // No-op rename onto exact same canonical path.
-            if sourcePath == target.canonicalPath { return NTStatus.success }
+            return try withRenameBarrier([sourcePath, target.canonicalPath]) {
+                let currentSource = locked { open.canonicalPath }
+                guard currentSource != "/" else { return NTStatus.accessDenied }
+                if currentSource == target.canonicalPath { return NTStatus.success }
 
-            let sourceParent = (sourcePath as NSString).deletingLastPathComponent
-            let sourceName = (sourcePath as NSString).lastPathComponent
-            let isCaseOnlyRename = (sourceParent == target.parentPath)
-                && (WindowsDirectoryMap.fold(sourceName) == WindowsDirectoryMap.fold(target.childName))
+                let sourceParent: String = {
+                    guard let slash = currentSource.lastIndex(of: "/"), slash > currentSource.startIndex else { return "/" }
+                    return String(currentSource[..<slash])
+                }()
+                let sourceName: String = {
+                    guard let slash = currentSource.lastIndex(of: "/") else { return currentSource }
+                    return String(currentSource[currentSource.index(after: slash)...])
+                }()
+                let isCaseOnlyRename = (sourceParent == target.parentPath)
+                    && (WindowsDirectoryMap.fold(sourceName) == WindowsDirectoryMap.fold(target.childName))
 
-            if !isCaseOnlyRename {
-                // Check for existing target (case-insensitively).
-                let siblings = try engine.list(target.parentPath)
-                let dirMap = WindowsDirectoryMap(entries: siblings)
-                if let existing = dirMap.resolve(WindowsNameMapping.encodeComponent(target.childName)) {
-                    guard replaceIfExists else { return NTStatus.objectNameCollision }
-                    if existing.kind == .directory { return NTStatus.accessDenied }
-                    if existing.path != target.canonicalPath {
-                        // Replace case-variant target first so Engine.move lands cleanly at target spelling.
-                        try engine.remove(existing.path, directory: false)
+                if !isCaseOnlyRename {
+                    // Check for existing target (case-insensitively).
+                    let siblings = try engine.list(target.parentPath)
+                    let dirMap = WindowsDirectoryMap(entries: siblings)
+                    if let existing = dirMap.resolve(WindowsNameMapping.encodeComponent(target.childName)) {
+                        guard replaceIfExists else { return NTStatus.objectNameCollision }
+                        if existing.kind == .directory { return NTStatus.accessDenied }
+                        if existing.path != target.canonicalPath {
+                            // Replace case-variant target first so Engine.move lands cleanly at target spelling.
+                            try engine.remove(existing.path, directory: false)
+                        }
                     }
                 }
-            }
 
-            try engine.move(sourcePath, to: target.canonicalPath)
-            updateHandlesAfterMove(from: sourcePath, to: target.canonicalPath)
-            return NTStatus.success
+                try engine.move(currentSource, to: target.canonicalPath)
+                updateHandlesAfterMove(from: currentSource, to: target.canonicalPath)
+                return NTStatus.success
+            }
         } catch {
             return WindowsErrorMap.ntStatus(for: error)
         }

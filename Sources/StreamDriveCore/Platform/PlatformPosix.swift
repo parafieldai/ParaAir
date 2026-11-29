@@ -771,6 +771,32 @@ enum PlatformFS {
         )
     }
     #endif
+
+    // MARK: - Process identity & liveness
+
+    static func currentProcessID() -> Int32 {
+        #if os(Windows)
+        return Int32(bitPattern: GetCurrentProcessId())
+        #else
+        return getpid()
+        #endif
+    }
+
+    static func isProcessAlive(_ pid: Int32) -> Bool {
+        guard pid > 0 else { return false }
+        #if os(Windows)
+        let handle = OpenProcess(DWORD(PROCESS_QUERY_LIMITED_INFORMATION), false, DWORD(bitPattern: pid))
+        if handle == nil {
+            return GetLastError() == DWORD(ERROR_ACCESS_DENIED)
+        }
+        defer { CloseHandle(handle) }
+        var code: DWORD = 0
+        guard GetExitCodeProcess(handle, &code) else { return false }
+        return code == DWORD(STILL_ACTIVE)
+        #else
+        return kill(pid, 0) == 0 || errno == EPERM
+        #endif
+    }
 }
 
 /// Opens an HTTPS (or loopback HTTP) URL in the user's default system browser.

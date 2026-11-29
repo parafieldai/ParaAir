@@ -249,7 +249,11 @@ final class StateLock {
         guard replaceable else { return }
         local.lock(); defer { local.unlock() }
         guard depth > 0 else { return }
+        #if !os(Windows)
+        // On Windows NTFS, DeleteFileW marks an open file handle as delete-pending until CloseHandle, causing
+        // concurrent CreateFileW openings of the same per-path lock file to fail with ERROR_ACCESS_DENIED.
         PlatformFS.unlinkFile(url)
+        #endif
     }
 }
 

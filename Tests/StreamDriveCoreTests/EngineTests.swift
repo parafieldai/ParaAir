@@ -1776,7 +1776,7 @@ final class EngineTests: XCTestCase {
     /// A pass stops starting uploads once the minute's change budget is spent (each upload counts two); the next pass
     /// goes on from there, and an explicit flush isn't held back.
     func testTheChangeBudgetStopsABackgroundPass() throws {
-        let drive = try sideBySideEngine(lanes: 1, changesPerMinute: 6)
+        let drive = try sideBySideEngine(lanes: 4, changesPerMinute: 6)
         for index in 0..<5 {
             _ = try drive.create("/f\(index)", directory: false)
             _ = try drive.write("/f\(index)", offset: 0, data: Data("f".utf8))
