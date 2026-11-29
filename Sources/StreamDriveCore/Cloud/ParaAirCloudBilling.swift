@@ -1,5 +1,13 @@
 import Foundation
+#if canImport(Darwin)
 import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#elseif os(Windows)
+import ucrt
+#endif
 
 /// `billing` of a workspace in `GET /v1/me` (contract README "Billing"). A service without billing omits it, and a
 /// malformed object decodes as nil (`ParaAirCloudMe.Workspace`), so the app then offers neither checkout nor the

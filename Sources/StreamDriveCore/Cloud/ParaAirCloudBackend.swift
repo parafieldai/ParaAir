@@ -1,6 +1,21 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+#if canImport(CryptoKit)
 import CryptoKit
+#else
+import Crypto
+#endif
+#if canImport(Darwin)
 import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#elseif os(Windows)
+import ucrt
+#endif
 
 /// `StorageBackend` over the ParaAir Cloud HTTPS API. Files are lists of 4 MiB
 /// content-addressed chunks; reads use cached immutable manifests plus chunk GETs

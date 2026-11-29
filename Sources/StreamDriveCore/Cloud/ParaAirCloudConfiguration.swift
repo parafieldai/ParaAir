@@ -1,5 +1,13 @@
 import Foundation
+#if canImport(Darwin)
 import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#elseif os(Windows)
+import ucrt
+#endif
 
 /// Which service addresses this build may contact. Release builds reach HTTPS only;
 /// loopback HTTP exists for `wrangler dev` and is opted into per build.
@@ -48,7 +56,53 @@ public enum ParaAirCloudIssuer {
 }
 
 public enum ParaAirCloudConfiguration {
-    public static let clientID = "paraair-macos"
+    /// Platform prefix sent in `X-ParaAir-Client: <platform>/<version>`.
+    public static var clientPlatform: String {
+        #if os(Windows)
+        return "win"
+        #elseif os(Linux)
+        return "linux"
+        #else
+        return "mac"
+        #endif
+    }
+
+    /// Public OAuth client identifier. On macOS this is always `paraair-macos`. On Windows/Linux
+    /// it defaults to `paraair-windows` / `paraair-linux`, and can be overridden via
+    /// `PARAAIR_CLOUD_CLIENT_ID` when talking to a service deployment that has not enabled those
+    /// client IDs yet.
+    public static var clientID: String {
+        #if os(macOS)
+        return "paraair-macos"
+        #else
+        if let override = ProcessInfo.processInfo.environment["PARAAIR_CLOUD_CLIENT_ID"],
+           !override.isEmpty, override.count <= 64,
+           override.range(of: "^[a-z0-9-]+$", options: .regularExpression) != nil {
+            return override
+        }
+        #if os(Windows)
+        return "paraair-windows"
+        #else
+        return "paraair-linux"
+        #endif
+        #endif
+    }
+
+    /// Full `X-ParaAir-Client` header value (`mac/<version>`, `win/<version>`, or `linux/<version>`).
+    /// Returns nil when `PARAAIR_CLOUD_CLIENT_HEADER=none` on non-macOS hosts (compatibility with
+    /// services whose `checkClient` accepts only `mac/` or an omitted header).
+    public static var clientHeader: String? {
+        #if os(macOS)
+        return "\(clientPlatform)/\(clientVersion)"
+        #else
+        if let override = ProcessInfo.processInfo.environment["PARAAIR_CLOUD_CLIENT_HEADER"] {
+            if override.lowercased() == "none" || override.isEmpty { return nil }
+            return override
+        }
+        return "\(clientPlatform)/\(clientVersion)"
+        #endif
+    }
+
     public static let scopes = ["drive", "offline_access"]
     public static let chunkSize = 4_194_304
     static let developerOverrideFile = "paraair-cloud-service.json"
@@ -119,8 +173,7 @@ public enum ParaAirCloudConfiguration {
 
     private static func developerBaseURL(stateRoot: URL, policy: ParaAirCloudTransportPolicy) -> URL? {
         let file = stateRoot.appendingPathComponent(developerOverrideFile)
-        var s = Darwin.stat()
-        guard lstat(file.path, &s) == 0, s.st_mode & S_IFMT == S_IFREG, s.st_size <= 4096,
+        guard let info = try? PlatformFS.lstatInfo(file), info.isRegular, info.size <= 4096,
               let data = try? Data(contentsOf: file),
               let value = try? JSONDecoder().decode([String: String].self, from: data)["baseURL"],
               let url = try? ParaAirCloudIssuer.validate(value), (try? policy.validate(url)) != nil else { return nil }

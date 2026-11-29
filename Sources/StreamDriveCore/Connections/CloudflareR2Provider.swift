@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 
 public enum CloudflareConnectionError: Error, Equatable, LocalizedError, Sendable {
     case invalidAccount, invalidBucket, invalidCredential, invalidScope

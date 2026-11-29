@@ -1,6 +1,16 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+#if canImport(Darwin)
 import Darwin
-import os
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#elseif os(Windows)
+import ucrt
+#endif
 
 /// The pushed side of a drive's change feed (cloud README "Change feed": `GET /v1/drives/{d}/changes/stream`, a
 /// WebSocket). The service first sends the newest cursor it knows of for the drive (nil when it knows none), then the
@@ -61,7 +71,7 @@ public final class ParaAirCloudChangeStream: NSObject, @unchecked Sendable {
     private var lastCheck = (wall: Date(), uptime: DispatchTime.now())
     private var received = false
     private var finished = false
-    private static let logger = Logger(subsystem: "dev.streamdrive.cloud", category: "changestream")
+    private static let logger = PlatformLogger(subsystem: "dev.streamdrive.cloud", category: "changestream")
 
     /// `baseURL` is the service issuer, held to `policy` like ParaAirCloudHTTP (https; loopback http only where the
     /// policy allows it); nothing is sent until `start()`.
@@ -82,7 +92,9 @@ public final class ParaAirCloudChangeStream: NSObject, @unchecked Sendable {
         config.httpCookieStorage = nil; config.urlCredentialStorage = nil; config.urlCache = nil
         config.httpShouldSetCookies = false; config.httpCookieAcceptPolicy = .never
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        #if canImport(Darwin)
         config.waitsForConnectivity = false
+        #endif
         // A quiet drive sends nothing for hours. URLSession's own timeouts must not end the connection; the handshake
         // and pong checks below decide when it is lost.
         config.timeoutIntervalForRequest = Self.longest; config.timeoutIntervalForResource = Self.longest
@@ -119,7 +131,16 @@ public final class ParaAirCloudChangeStream: NSObject, @unchecked Sendable {
         bearer = token
         var request = URLRequest(url: url, timeoutInterval: Self.longest)
         request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
-        request.setValue("mac/" + ParaAirCloudConfiguration.clientVersion, forHTTPHeaderField: "X-ParaAir-Client")
+        if let clientHeader = ParaAirCloudConfiguration.clientHeader {
+            request.setValue(clientHeader, forHTTPHeaderField: "X-ParaAir-Client")
+        }
+        #if !canImport(Darwin)
+        // On non-Apple platforms URLSessionWebSocketTask depends on libcurl WebSocket support
+        // and DelegateProxy signatures differ; drop cleanly so callers fall back to polling.
+        Self.logger.notice("change stream WebSocket unavailable on this platform; using change-feed polling")
+        finish(.dropped)
+        return
+        #else
         let delegateQueue = OperationQueue()
         delegateQueue.underlyingQueue = queue; delegateQueue.maxConcurrentOperationCount = 1
         let proxy = DelegateProxy(); proxy.owner = self
@@ -132,11 +153,12 @@ public final class ParaAirCloudChangeStream: NSObject, @unchecked Sendable {
         task.resume()
         receive(task)
         let timer = DispatchSource.makeTimerSource(queue: queue)
-        // Every few seconds, with leeway, so an idle Mac isn't woken every second per drive.
+        // Every few seconds, with leeway, so an idle machine isn't woken every second per drive.
         timer.schedule(deadline: .now() + Self.tick, repeating: Self.tick, leeway: .seconds(1))
         timer.setEventHandler { [weak self] in self?.tick() }
         timer.resume()
         self.timer = timer
+        #endif
     }
 
     private func receive(_ task: URLSessionWebSocketTask) {
@@ -242,11 +264,12 @@ public final class ParaAirCloudChangeStream: NSObject, @unchecked Sendable {
         guard text.utf8.count <= 256, let object = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
               let value = object["cursor"] else { return nil }
         if value is NSNull { return .some(nil) }
-        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return .some(nil) }
+        guard let number = PlatformJSON.nonBooleanNumber(value) else { return .some(nil) }
         let cursor = number.int64Value
         return .some(cursor >= 0 && NSNumber(value: cursor) == number ? cursor : nil)
     }
 
+    #if canImport(Darwin)
     /// Keeps the session from retaining the stream; refuses redirects like ParaAirCloudHTTP.
     private final class DelegateProxy: NSObject, URLSessionWebSocketDelegate {
         weak var owner: ParaAirCloudChangeStream?
@@ -262,4 +285,5 @@ public final class ParaAirCloudChangeStream: NSObject, @unchecked Sendable {
             completionHandler(nil)
         }
     }
+    #endif
 }

@@ -1,5 +1,13 @@
 import Foundation
+#if canImport(Darwin)
 import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#elseif os(Windows)
+import ucrt
+#endif
 
 /// Spec 2.6: how a `FileCommit` becomes an ordered list of content-addressed chunks.
 /// Pure apart from reading journal blobs in `bytes`.
@@ -105,19 +113,10 @@ struct ParaAirCloudChunkPlan: Equatable {
     }
 
     private static func readBlob(_ url: URL, offset: Int64, length: Int) throws -> Data {
-        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW)
-        guard fd >= 0 else { throw DriveError(errno, "Pending local data is unavailable", disposition: .attemptNotDispatched) }
-        defer { Darwin.close(fd) }
-        var data = Data(count: length)
-        try data.withUnsafeMutableBytes { raw in
-            var read = 0
-            while read < length {
-                let count = Darwin.pread(fd, raw.baseAddress!.advanced(by: read), length - read, off_t(offset + Int64(read)))
-                if count < 0 { if errno == EINTR { continue }; throw DriveError(errno, "Cannot read pending local data", disposition: .attemptNotDispatched) }
-                guard count > 0 else { throw DriveError(EIO, "Pending local data is incomplete", disposition: .attemptNotDispatched) }
-                read += count
-            }
-        }
-        return data
+        try PlatformFS.readRange(from: url, offset: offset, length: length,
+                                 unavailableMessage: "Pending local data is unavailable",
+                                 readErrorMessage: "Cannot read pending local data",
+                                 shortMessage: "Pending local data is incomplete",
+                                 disposition: .attemptNotDispatched)
     }
 }

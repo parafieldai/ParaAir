@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+    Name="ParaAir"
+    Manufacturer="Parafield"
+    Version="$(var.ProductVersion)"
+    UpgradeCode="8A7F9B10-5E4B-4E12-A31B-7F54D108D1C4"
+    Scope="perMachine">
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of ParaAir is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="ParaAir" />
+    </StandardDirectory>
+
+    <ComponentGroup Id="ParaAirBinaries" Directory="INSTALLFOLDER">
+      <Component Id="ParaAirCLI" Guid="9C231401-6A55-4E6B-8A12-104B3A902101">
+        <File Source="$(var.StageDir)\paraair.exe" KeyPath="yes" />
+        <Environment Id="AddParaAirToPath" Name="PATH" Value="[INSTALLFOLDER]" Permanent="no" Part="last" Action="set" System="yes" />
+      </Component>
+      <Component Id="ParaAirWinFsp" Guid="9C231402-6A55-4E6B-8A12-104B3A902102">
+        <File Source="$(var.StageDir)\paraair-winfsp.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="ParaAirNotices" Guid="9C231403-6A55-4E6B-8A12-104B3A902103">
+        <File Source="$(var.StageDir)\LICENSE" KeyPath="yes" />
+        <File Source="$(var.StageDir)\NOTICE" />
+        <File Source="$(var.StageDir)\THIRD-PARTY-NOTICES-WINDOWS.md" />
+      </Component>
+      <!-- Register ParaAir with WinFsp.Launcher so drives can mount on demand via `net use` or launcherctl -->
+      <Component Id="WinFspLauncherService" Guid="9C231404-6A55-4E6B-8A12-104B3A902104">
+        <RegistryKey Root="HKLM" Key="SOFTWARE\WinFsp\Services\ParaAir">
+          <RegistryValue Name="Executable" Type="string" Value="[INSTALLFOLDER]paraair-winfsp.exe" KeyPath="yes" />
+          <RegistryValue Name="CommandLine" Type="string" Value="service --profile %1 --mount-point %2" />
+          <RegistryValue Name="Security" Type="string" Value="D:P(A;;RPWPLC;;;WD)" />
+        </RegistryKey>
+      </Component>
+    </ComponentGroup>
+
+    <Feature Id="MainFeature" Title="ParaAir Streaming Drive" Level="1">
+      <ComponentGroupRef Id="ParaAirBinaries" />
+    </Feature>
+  </Package>
+</Wix>

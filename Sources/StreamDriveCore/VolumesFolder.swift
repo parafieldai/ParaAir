@@ -1,8 +1,12 @@
 import Foundation
+#if os(macOS)
+import Darwin
+#endif
 
 // Shared by the app and ParaAir's small root helper (ParaAirVolumes), which is compiled from this file and its own
 // main.swift only. Keep it free of other StreamDriveCore types.
 
+#if os(macOS)
 /// The root helper's XPC interface. Its only job: on macOS 26, where an app can't use FSKit's own mount
 /// (`FSClient.mountSingleVolume`, macOS 27), make the drive's folder directly in /Volumes and give it to the user, who
 /// then mounts there as themselves (FSKit mounts must not run as root). macFUSE's FSKit backend does the same.
@@ -12,6 +16,7 @@ import Foundation
     /// Removes /Volumes/<name> when it is the calling user's empty folder with nothing mounted on it.
     func removeMountPoint(_ name: String, reply: @escaping (Int32, String?) -> Void)
 }
+#endif
 
 public struct VolumesFolderError: Error, LocalizedError, Equatable {
     public let code: Int32
@@ -51,6 +56,7 @@ public enum VolumesFolder {
         return [base] + (2...9).map { "\(base) \($0)" }
     }
 
+    #if os(macOS)
     /// Makes `<root>/<name>` owned by `uid`:`gid` (0755), or reuses it when it already is that user's empty folder with
     /// nothing mounted on it. Anything else at that name is refused with EEXIST, so the caller can try the next name.
     @discardableResult
@@ -97,4 +103,5 @@ public enum VolumesFolder {
             throw VolumesFolderError(EEXIST, "\(path) isn’t empty.")
         }
     }
+    #endif
 }

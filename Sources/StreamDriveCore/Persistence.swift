@@ -1,5 +1,14 @@
 import Foundation
+#if canImport(Darwin)
 import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#elseif os(Windows)
+import WinSDK
+import ucrt
+#endif
 import CSQLite
 
 final class Database {
@@ -96,20 +105,47 @@ final class StateLock {
     private let local = NSRecursiveLock()
     private let url: URL
     private let replaceable: Bool
+    #if os(Windows)
+    private var handle: HANDLE = INVALID_HANDLE_VALUE
+    #else
     private var fd: Int32
+    #endif
     private var depth = 0
     /// A replaceable lock file may be unlinked by its holder (`removeFileWhileHeld`).
     /// Every acquisition then checks that it locked the file currently at `url`.
     init(_ url: URL, replaceable: Bool = false) throws {
         self.url = url; self.replaceable = replaceable
+        #if os(Windows)
+        handle = try Self.openWindows(url)
+        #else
         fd = try Self.open(url)
+        #endif
     }
-    deinit { if fd >= 0 { Darwin.close(fd) } }
+    deinit {
+        #if os(Windows)
+        if handle != INVALID_HANDLE_VALUE { CloseHandle(handle) }
+        #else
+        if fd >= 0 { close(fd) }
+        #endif
+    }
+    #if os(Windows)
+    private static func openWindows(_ url: URL) throws -> HANDLE {
+        let wide = PlatformFS.windowsWidePath(url.path)
+        let h = wide.withUnsafeBufferPointer {
+            CreateFileW($0.baseAddress, DWORD(GENERIC_READ | GENERIC_WRITE),
+                        DWORD(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE),
+                        nil, DWORD(OPEN_ALWAYS), DWORD(FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT), nil)
+        }
+        guard h != INVALID_HANDLE_VALUE else { throw DriveError(PlatformFS.windowsLastErrorToErrno(), "Cannot lock drive state") }
+        return h
+    }
+    #else
     private static func open(_ url: URL) throws -> Int32 {
-        let fd = Darwin.open(url.path, O_RDWR | O_CREAT | O_NOFOLLOW, 0o600)
+        let fd = StreamDriveCore_open(url.path, O_RDWR | O_CREAT | O_NOFOLLOW, 0o600)
         guard fd >= 0 else { throw DriveError(errno, "Cannot lock drive state") }
         return fd
     }
+    #endif
     /// Only meaningful for assertions: true while the calling thread holds this lock.
     var isHeldByCurrentThread: Bool {
         guard local.try() else { return false }
@@ -118,7 +154,7 @@ final class StateLock {
     }
     func withLock<T>(_ body: () throws -> T) throws -> T { try withLock(timeout: nil, body) }
     /// A nil timeout waits indefinitely. Otherwise both the in-process lock and the
-    /// cross-process flock (polled every 20 ms) give up with EBUSY at the deadline.
+    /// cross-process lock (polled every 20 ms) give up with EBUSY at the deadline.
     func withLock<T>(timeout: TimeInterval?, _ body: () throws -> T) throws -> T {
         let deadline = timeout.map { DispatchTime.now() + max(0, $0) }
         if let timeout {
@@ -127,10 +163,50 @@ final class StateLock {
         defer { local.unlock() }
         if depth == 0 { try acquire(deadline: deadline) }
         depth += 1
-        defer { depth -= 1; if depth == 0 { flock(fd, LOCK_UN) } }
+        defer {
+            depth -= 1
+            if depth == 0 { releaseOSLock() }
+        }
         return try body()
     }
+    private func releaseOSLock() {
+        #if os(Windows)
+        if handle != INVALID_HANDLE_VALUE {
+            var overlapped = OVERLAPPED()
+            _ = UnlockFileEx(handle, 0, DWORD.max, DWORD.max, &overlapped)
+        }
+        #else
+        if fd >= 0 { flock(fd, LOCK_UN) }
+        #endif
+    }
     private func acquire(deadline: DispatchTime?) throws {
+        #if os(Windows)
+        while true {
+            if handle == INVALID_HANDLE_VALUE { handle = try Self.openWindows(url) }
+            if let deadline {
+                while true {
+                    var overlapped = OVERLAPPED()
+                    if LockFileEx(handle, DWORD(LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY),
+                                  0, DWORD.max, DWORD.max, &overlapped) {
+                        break
+                    }
+                    let err = GetLastError()
+                    guard err == DWORD(ERROR_LOCK_VIOLATION) || err == DWORD(ERROR_IO_PENDING) else {
+                        throw DriveError(PlatformFS.windowsErrorToErrno(err), "Cannot acquire drive state lock")
+                    }
+                    guard DispatchTime.now() < deadline else { throw DriveError(EBUSY, "Drive state is busy") }
+                    Sleep(20)
+                }
+            } else {
+                var overlapped = OVERLAPPED()
+                guard LockFileEx(handle, DWORD(LOCKFILE_EXCLUSIVE_LOCK), 0, DWORD.max, DWORD.max, &overlapped) else {
+                    throw DriveError(PlatformFS.windowsLastErrorToErrno(), "Cannot acquire drive state lock")
+                }
+            }
+            guard replaceable, !locksLinkedFile() else { return }
+            releaseOSLock(); CloseHandle(handle); handle = INVALID_HANDLE_VALUE
+        }
+        #else
         while true {
             // After a failed reopen there is no descriptor; never flock or close a
             // number the process may have handed to another file since.
@@ -150,13 +226,22 @@ final class StateLock {
             }
             guard replaceable, !locksLinkedFile() else { return }
             // The previous holder unlinked this file; lock the one now at `url`.
-            flock(fd, LOCK_UN); Darwin.close(fd); fd = -1
+            flock(fd, LOCK_UN); close(fd); fd = -1
         }
+        #endif
     }
     private func locksLinkedFile() -> Bool {
-        var held = Darwin.stat(), linked = Darwin.stat()
+        #if os(Windows)
+        var held = BY_HANDLE_FILE_INFORMATION()
+        guard GetFileInformationByHandle(handle, &held),
+              let linked = try? PlatformFS.lstatInfo(url) else { return false }
+        let heldInode = (UInt64(held.nFileIndexHigh) << 32) | UInt64(held.nFileIndexLow)
+        return UInt64(held.dwVolumeSerialNumber) == linked.device && heldInode == linked.inode
+        #else
+        var held = stat(), linked = stat()
         guard fstat(fd, &held) == 0, lstat(url.path, &linked) == 0 else { return false }
         return held.st_dev == linked.st_dev && held.st_ino == linked.st_ino
+        #endif
     }
     /// Unlinks a replaceable lock file. Call only while holding the lock; waiters
     /// and other processes move to a fresh file at the same path.
@@ -164,22 +249,53 @@ final class StateLock {
         guard replaceable else { return }
         local.lock(); defer { local.unlock() }
         guard depth > 0 else { return }
-        _ = Darwin.unlink(url.path)
+        PlatformFS.unlinkFile(url)
     }
 }
 
-/// A cross-process shared flock with an in-process holder count: the first holder
-/// takes LOCK_SH and the last releases it. A LOCK_EX holder on the same file (an
-/// older binary) excludes every shared holder, and they exclude it.
+#if !os(Windows)
+private func StreamDriveCore_open(_ path: String, _ flags: Int32, _ mode: mode_t) -> Int32 {
+    #if canImport(Darwin)
+    return Darwin.open(path, flags, mode)
+    #else
+    return open(path, flags, mode)
+    #endif
+}
+#endif
+
+/// A cross-process shared lock with an in-process holder count: the first holder
+/// takes a shared lock and the last releases it. An exclusive holder on the same file
+/// excludes every shared holder, and they exclude it.
 final class SharedStateLock {
     private let local = NSLock()
+    #if os(Windows)
+    private let handle: HANDLE
+    #else
     private let fd: Int32
+    #endif
     private var holders = 0
     init(_ url: URL) throws {
-        fd = Darwin.open(url.path, O_RDWR | O_CREAT | O_NOFOLLOW, 0o600)
+        #if os(Windows)
+        let wide = PlatformFS.windowsWidePath(url.path)
+        let h = wide.withUnsafeBufferPointer {
+            CreateFileW($0.baseAddress, DWORD(GENERIC_READ | GENERIC_WRITE),
+                        DWORD(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE),
+                        nil, DWORD(OPEN_ALWAYS), DWORD(FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT), nil)
+        }
+        guard h != INVALID_HANDLE_VALUE else { throw DriveError(PlatformFS.windowsLastErrorToErrno(), "Cannot lock drive state") }
+        handle = h
+        #else
+        fd = StreamDriveCore_open(url.path, O_RDWR | O_CREAT | O_NOFOLLOW, 0o600)
         guard fd >= 0 else { throw DriveError(errno, "Cannot lock drive state") }
+        #endif
     }
-    deinit { Darwin.close(fd) }
+    deinit {
+        #if os(Windows)
+        CloseHandle(handle)
+        #else
+        close(fd)
+        #endif
+    }
     func withShared<T>(_ body: () throws -> T) throws -> T {
         try acquire()
         defer { release() }
@@ -188,77 +304,55 @@ final class SharedStateLock {
     private func acquire() throws {
         local.lock(); defer { local.unlock() }
         if holders == 0 {
+            #if os(Windows)
+            var overlapped = OVERLAPPED()
+            guard LockFileEx(handle, 0, 0, DWORD.max, DWORD.max, &overlapped) else {
+                throw DriveError(PlatformFS.windowsLastErrorToErrno(), "Cannot acquire drive upload lock")
+            }
+            #else
             while flock(fd, LOCK_SH) != 0 {
                 if errno != EINTR { throw DriveError(errno, "Cannot acquire drive upload lock") }
             }
+            #endif
         }
         holders += 1
     }
     private func release() {
         local.lock(); defer { local.unlock() }
         holders -= 1
-        if holders == 0 { flock(fd, LOCK_UN) }
+        if holders == 0 {
+            #if os(Windows)
+            var overlapped = OVERLAPPED()
+            _ = UnlockFileEx(handle, 0, DWORD.max, DWORD.max, &overlapped)
+            #else
+            flock(fd, LOCK_UN)
+            #endif
+        }
     }
 }
 
 enum DurableIO {
     static func directory(_ url: URL) throws {
-        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try PlatformFS.createDirectoryHierarchy(url)
         let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
         guard attrs[.type] as? FileAttributeType == .typeDirectory else { throw DriveError(EACCES, "State path must be a directory") }
     }
     static func write(_ data: Data, to url: URL) throws {
-        let temp = url.deletingLastPathComponent().appendingPathComponent(".tmp-" + UUID().uuidString)
-        let fd = Darwin.open(temp.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
-        guard fd >= 0 else { throw DriveError(errno, "Cannot stage local data") }
-        defer { Darwin.close(fd); try? FileManager.default.removeItem(at: temp) }
-        try data.withUnsafeBytes { raw in
-            var offset = 0
-            while offset < data.count {
-                let wrote = Darwin.write(fd, raw.baseAddress!.advanced(by: offset), data.count - offset)
-                if wrote < 0 { if errno == EINTR { continue }; throw DriveError(errno, "Local write failed") }
-                guard wrote > 0 else { throw DriveError(EIO, "Local write made no progress") }
-                offset += wrote
-            }
-        }
-        guard Darwin.fsync(fd) == 0, fcntl(fd, F_FULLFSYNC) == 0 else { throw DriveError(errno, "Cannot persist local data") }
-        guard Darwin.rename(temp.path, url.path) == 0 else { throw DriveError(errno, "Cannot publish local data") }
-        try syncDirectory(url.deletingLastPathComponent())
+        try PlatformFS.atomicWrite(data, to: url)
     }
-    /// Appends `data` to the payload at `url` when it is still exactly `expectedSize` bytes long, durably (F_FULLFSYNC)
+    /// Appends `data` to the payload at `url` when it is still exactly `expectedSize` bytes long, durably
     /// before returning true; false, writing nothing, when the size differs (for example bytes a crash left past the
     /// recorded length). A failure midway leaves the file longer than `expectedSize`, so the next append refuses it.
     static func append(_ data: Data, to url: URL, expectedSize: Int64) throws -> Bool {
-        let fd = Darwin.open(url.path, O_WRONLY | O_NOFOLLOW)
-        guard fd >= 0 else { return false }
-        defer { Darwin.close(fd) }
-        var s = Darwin.stat()
-        guard fstat(fd, &s) == 0, Int64(s.st_size) == expectedSize else { return false }
-        try data.withUnsafeBytes { raw in
-            var offset = 0
-            while offset < data.count {
-                let wrote = Darwin.pwrite(fd, raw.baseAddress!.advanced(by: offset), data.count - offset, off_t(expectedSize) + off_t(offset))
-                if wrote < 0 { if errno == EINTR { continue }; throw DriveError(errno, "Local write failed") }
-                guard wrote > 0 else { throw DriveError(EIO, "Local write made no progress") }
-                offset += wrote
-            }
-        }
-        guard Darwin.fsync(fd) == 0, fcntl(fd, F_FULLFSYNC) == 0 else { throw DriveError(errno, "Cannot persist local data") }
-        return true
+        try PlatformFS.durableAppend(data, to: url, expectedSize: expectedSize)
     }
     static func syncDirectory(_ url: URL) throws {
-        let fd = Darwin.open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
-        guard fd >= 0 else { throw DriveError(errno, "Cannot open state directory") }
-        defer { Darwin.close(fd) }
-        guard Darwin.fsync(fd) == 0 else { throw DriveError(errno, "Cannot persist state directory") }
+        try PlatformFS.syncDirectory(url)
     }
     static func allocatedBytes(_ url: URL) -> Int64 {
-        var s = Darwin.stat()
-        return url.path.withCString { Darwin.lstat($0, &s) } == 0 ? Int64(s.st_blocks) * 512 : 0
+        PlatformFS.allocatedBytes(url)
     }
     static func freeBytes(_ url: URL) throws -> Int64 {
-        let attrs = try FileManager.default.attributesOfFileSystem(forPath: url.path)
-        guard let number = attrs[.systemFreeSize] as? NSNumber else { throw DriveError(EIO, "Cannot read local free space") }
-        return number.int64Value
+        try PlatformFS.freeBytes(url)
     }
 }

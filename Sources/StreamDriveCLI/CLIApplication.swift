@@ -1,6 +1,15 @@
 import Foundation
 import StreamDriveCore
+#if canImport(Darwin)
 import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#elseif os(Windows)
+import WinSDK
+import ucrt
+#endif
 
 struct CLIExecution {
     var stdout: String
@@ -24,17 +33,40 @@ final class CLIApplication {
         self.environment = environment; self.dependencies = dependencies; self.system = system; self.output = output; self.home = home
     }
 
-    /// Writes all of `data` to file descriptor 1, unbuffered, so each line of a followed feed reaches the reader at once.
+    /// Writes all of `data` to standard output, unbuffered, so each line of a followed feed reaches the reader at once.
     static func writeStandardOutput(_ data: Data) throws {
+        #if os(Windows)
+        let handle = GetStdHandle(DWORD(bitPattern: Int32(-11))) // STD_OUTPUT_HANDLE
+        guard let handle, handle != INVALID_HANDLE_VALUE else {
+            throw DriveError(EIO, "Couldn’t write to standard output")
+        }
         try data.withUnsafeBytes { raw in
             guard let base = raw.baseAddress else { return }
             var written = 0
             while written < raw.count {
-                let count = Darwin.write(STDOUT_FILENO, base.advanced(by: written), raw.count - written)
+                var count: DWORD = 0
+                let chunk = DWORD(min(raw.count - written, Int(DWORD.max)))
+                guard WriteFile(handle, base.advanced(by: written), chunk, &count, nil) else {
+                    let err = GetLastError()
+                    if err == DWORD(ERROR_BROKEN_PIPE) || err == DWORD(ERROR_NO_DATA) {
+                        throw DriveError(EPIPE, "Standard output closed")
+                    }
+                    throw DriveError(EIO, "Couldn’t write to standard output")
+                }
+                written += Int(count)
+            }
+        }
+        #else
+        try data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var written = 0
+            while written < raw.count {
+                let count = write(STDOUT_FILENO, base.advanced(by: written), raw.count - written)
                 if count < 0 { if errno == EINTR { continue }; throw DriveError(errno, "Couldn’t write to standard output") }
                 written += count
             }
         }
+        #endif
     }
     func run(_ arguments: [String]) -> CLIExecution {
         do { return try execute(CLIParser.parse(arguments)) }
@@ -684,7 +716,7 @@ final class CLIApplication {
         }
     }
     private func changesFeed(_ resolved: ResolvedTarget, follow: Bool, since: Int64?, interval: Int, push: Bool, json: Bool,
-                             parent: pid_t) throws -> CLIExecution {
+                             parent: Int32) throws -> CLIExecution {
         let engine = try open(cloudOnly(resolved.profile), root: resolved.root), folder = resolved.path
         let notices = follow && push ? ChangeNotices(open: { try engine.changeStream($0) }) : nil
         defer { notices?.close() }

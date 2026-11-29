@@ -1,5 +1,13 @@
 import Foundation
+#if canImport(Darwin)
 import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#elseif os(Windows)
+import ucrt
+#endif
 
 // Shared-editing shapes of the ParaAir Cloud service (cloud README: "Version history", "Change feed", "Folder access",
 // "Conflict copies"). Times stay the service's RFC 3339 strings, so the CLI passes them on unchanged. Encoders write

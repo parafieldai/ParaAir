@@ -1,5 +1,13 @@
 import Foundation
+#if canImport(Darwin)
 import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#elseif os(Windows)
+import ucrt
+#endif
 
 /// Spec 2.2 `Entry`. Ids are JSON integers below 2^53 and `mtimeNs` is a decimal string.
 public struct WireEntry: Codable, Equatable, Sendable {

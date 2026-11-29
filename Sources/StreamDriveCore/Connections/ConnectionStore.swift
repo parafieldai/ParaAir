@@ -1,8 +1,21 @@
 import Foundation
+#if canImport(Security)
 import Security
+#endif
+#if canImport(CryptoKit)
 import CryptoKit
+#else
+import Crypto
+#endif
+#if canImport(Darwin)
 import Darwin
-import os
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#elseif os(Windows)
+import ucrt
+#endif
 
 public enum ConnectionProvider: String, Codable, CaseIterable, Sendable {
     case cloudflareR2, awsS3, backblazeB2, customS3
@@ -102,6 +115,7 @@ public protocol ConnectionVault: Sendable {
     func remove(id: String) throws
 }
 
+#if canImport(Security)
 public struct KeychainConnectionVault: ConnectionVault {
     private let service: String
     private let configuration: KeychainAccessConfiguration
@@ -150,6 +164,17 @@ public struct KeychainConnectionVault: ConnectionVault {
         guard status == errSecSuccess || status == errSecItemNotFound else { throw DriveError(EACCES, "Cannot disconnect credentials from Keychain") }
     }
 }
+#else
+public struct KeychainConnectionVault: ConnectionVault {
+    private let underlying: any ConnectionVault
+    public init(service: String = "dev.streamdrive.connections") {
+        self.underlying = PlatformVault.live(service: service)
+    }
+    public func load(id: String) throws -> ConnectionSecrets { try underlying.load(id: id) }
+    public func save(_ secrets: ConnectionSecrets, id: String) throws { try underlying.save(secrets, id: id) }
+    public func remove(id: String) throws { try underlying.remove(id: id) }
+}
+#endif
 
 public final class ConnectionStore: @unchecked Sendable {
     public let root: URL
@@ -159,13 +184,13 @@ public final class ConnectionStore: @unchecked Sendable {
         guard UUID(uuidString: id) != nil, id == id.lowercased() else { throw DriveError(EINVAL, "Invalid connection identifier") }
     }
     private func check(_ url: URL, directory: Bool) throws {
-        var s = Darwin.stat()
-        if lstat(url.path, &s) == 0 {
-            guard s.st_mode & S_IFMT == (directory ? S_IFDIR : S_IFREG) else {
+        if let info = try PlatformFS.lstatInfo(url) {
+            let matches = directory ? info.isDirectory : info.isRegular
+            guard matches && !info.isSymlink else {
                 throw DriveError(EACCES, "Connection state cannot use symbolic links or special files")
             }
-            if !directory && s.st_size > 65536 { throw DriveError(EINVAL, "Connection record exceeds the permitted size") }
-        } else if errno != ENOENT { throw DriveError(errno, "Cannot access connection state") }
+            if !directory && info.size > 65536 { throw DriveError(EINVAL, "Connection record exceeds the permitted size") }
+        }
     }
     public func save(_ connection: StorageConnection) throws {
         try connection.validate(); try check(directory, directory: true); try DurableIO.directory(directory)
@@ -193,13 +218,12 @@ public final class ConnectionStore: @unchecked Sendable {
     }
     /// Identity of a saved record file. Every save replaces the file, so a changed
     /// stamp tells a session to re-check credentials without decoding the record.
-    struct RecordStamp: Equatable { var device: Int32; var inode: UInt64; var seconds: Int; var nanoseconds: Int }
+    struct RecordStamp: Equatable { var device: UInt64; var inode: UInt64; var seconds: Int64; var nanoseconds: Int64 }
     func recordStamp(_ id: String) -> RecordStamp? {
-        var info = Darwin.stat()
         guard (try? Self.validateID(id)) != nil,
-              lstat(directory.appendingPathComponent(id + ".json").path, &info) == 0 else { return nil }
-        return RecordStamp(device: info.st_dev, inode: UInt64(info.st_ino),
-                           seconds: info.st_mtimespec.tv_sec, nanoseconds: info.st_mtimespec.tv_nsec)
+              let info = try? PlatformFS.lstatInfo(directory.appendingPathComponent(id + ".json")) else { return nil }
+        return RecordStamp(device: info.device, inode: info.inode,
+                           seconds: info.modifiedSeconds, nanoseconds: info.modifiedNanoseconds)
     }
     /// Readable records only. One damaged or foreign record must not hide the
     /// others, or renewal of every remaining connection would stop.
@@ -216,12 +240,12 @@ public final class ConnectionStore: @unchecked Sendable {
             do { records.append(try load(file.deletingPathExtension().lastPathComponent)) }
             catch {
                 unreadable.append(file.lastPathComponent)
-                Self.log.notice("Skipped unreadable connection record \(file.lastPathComponent, privacy: .private(mask: .hash))")
+                Self.log.notice("Skipped unreadable connection record")
             }
         }
         return (records, unreadable)
     }
-    private static let log = Logger(subsystem: "dev.streamdrive.core", category: "connections")
+    private static let log = PlatformLogger(subsystem: "dev.streamdrive.core", category: "connections")
     /// Explicit user-authorized sign-in/reconnect. Keep renewal and disconnect
     /// serialized with credential replacement; failed persistence stays blocked.
     public func authorize(_ connection: StorageConnection, secrets: ConnectionSecrets,
@@ -300,15 +324,14 @@ public struct CloudflareClientRegistration: Codable, Sendable {
     }
     public static func load(stateRoot: URL) throws -> CloudflareClientRegistration {
         let url = stateRoot.appendingPathComponent("cloudflare-oauth-client.json")
-        var s = Darwin.stat()
-        let status = lstat(url.path, &s)
-        if status != 0, errno == ENOENT,
+        let info = try? PlatformFS.lstatInfo(url)
+        if info == nil,
            let clientID = Bundle.main.object(forInfoDictionaryKey: "StreamDriveCloudflareClientID") as? String,
            !clientID.isEmpty, clientID.count <= 1024,
            clientID.range(of: "^[A-Za-z0-9_-]+$", options: .regularExpression) != nil {
             return CloudflareClientRegistration(clientID: clientID)
         }
-        guard status == 0, s.st_mode & S_IFMT == S_IFREG, s.st_size <= 8192,
+        guard let info, info.isRegular, info.size <= 8192,
               let data = try? Data(contentsOf: url), let value = try? JSONDecoder().decode(Self.self, from: data),
               !value.clientID.isEmpty, value.clientID.count <= 1024, value.callbackPort > 1023,
               value.clientID.range(of: "^[A-Za-z0-9_-]+$", options: .regularExpression) != nil else {

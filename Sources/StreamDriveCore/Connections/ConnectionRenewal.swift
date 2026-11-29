@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 
 /// Per-record result of one renewal pass, keyed by connection id in the report.
 public enum RenewalOutcome: String, Sendable, Equatable {

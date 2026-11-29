@@ -55,8 +55,29 @@ if (paths) {
   if (!paths.cases?.length) problems.push("paths.json: no cases");
 }
 
+const ntstatus = load("errors-ntstatus.json");
+if (ntstatus) {
+  if (ntstatus.version !== 1) problems.push("errors-ntstatus.json: version must be 1");
+  const map = ntstatus.errnoToNtStatus ?? {};
+  for (const name of Object.keys(DARWIN)) {
+    const entry = map[name];
+    if (!entry) {
+      problems.push(`errors-ntstatus.json: missing mapping for ${name}`);
+      continue;
+    }
+    if (typeof entry.name !== "string" || !entry.name.startsWith("STATUS_")) {
+      problems.push(`errors-ntstatus.json ${name}: invalid NTSTATUS name`);
+    }
+    if (typeof entry.hex !== "string" || !/^0x[0-9A-Fa-f]{8}$/.test(entry.hex)) {
+      problems.push(`errors-ntstatus.json ${name}: invalid hex value`);
+    } else if (Number.parseInt(entry.hex, 16) !== entry.value) {
+      problems.push(`errors-ntstatus.json ${name}: hex ${entry.hex} does not match value ${entry.value}`);
+    }
+  }
+}
+
 if (problems.length) {
   for (const problem of problems) console.error(`contract check: ${problem}`);
   process.exit(1);
 }
-console.log(`contract check PASS: ${errors.errors.length} error codes, ${paths.cases.length} path vectors`);
+console.log(`contract check PASS: ${errors.errors.length} error codes, ${paths.cases.length} path vectors, ${Object.keys(ntstatus?.errnoToNtStatus ?? {}).length} NTSTATUS mappings`);
