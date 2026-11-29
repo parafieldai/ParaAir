@@ -452,11 +452,12 @@ final class MenuModel: ObservableObject {
             // A sign-in since may have restored some: skip the lot, and check each again now before removing it (its
             // files waiting to upload can't have grown while it was signed out and unmounted).
             guard generation == folderCleanupGeneration else { return }
-            let mountedNow = Set(ParaAirVolumes.mountedByStateRoot(blockDeviceMap: idleResult.blockMap).compactMap(\.stateRoot))
+            let snapshotNow = ParaAirVolumes.mountedByStateRoot(blockDeviceMap: idleResult.blockMap)
+            let mountedNow = Set(snapshotNow.compactMap(\.stateRoot))
             for root in idleResult.idle where root != stateRoot.standardizedFileURL && isKnown(root)
                 && SignedOutFolders.idle(root, accountID: accountID, mountedRoots: mountedNow, pending: { _, _ in 0 }) {
                 AppLog.lifecycle.notice("forgetting a signed-out folder")
-                forgetKnownFolder(root)
+                forgetKnownFolder(root, mountSnapshot: snapshotNow)
             }
         }
     }
@@ -751,14 +752,30 @@ final class MenuModel: ObservableObject {
     /// Remove from List: ParaAir forgets another folder's drive. It is no longer listed, renewed, mounted at login or
     /// followed for changes. Its files in storage and its state folder stay, and Choose State Folder… brings it back.
     /// Never the selected folder, nor a drive that is mounted or mounting.
-    func forgetKnownFolder(_ url: URL) {
+    func requestForgetKnownFolder(_ url: URL) {
+        let initial = ParaAirVolumes.mountedByStateRoot()
+        guard initial.contains(where: { $0.stateRoot == nil }) else {
+            forgetKnownFolder(url, mountSnapshot: initial)
+            return
+        }
+        Task { @MainActor [weak self] in
+            let map = (try? await ParaAirCloudBlocking.run {
+                StandInDiskConfig.attachedDeviceStateRoots(timeout: 3)
+            }) ?? [:]
+            guard let self else { return }
+            let freshSnapshot = ParaAirVolumes.mountedByStateRoot(blockDeviceMap: map)
+            self.forgetKnownFolder(url, mountSnapshot: freshSnapshot)
+        }
+    }
+
+    func forgetKnownFolder(_ url: URL, mountSnapshot: [(path: String, stateRoot: String?)]? = nil) {
         let root = url.standardizedFileURL
         guard root != stateRoot, mountingFolder != root.path else { return }
         // The list may be a refresh old: read the folder's drive and the mount table now, before changing anything.
         // A drive mounted from this folder, whatever its mount point; another folder's drive at its old mount point
         // doesn't count.
         let saved = Set(((try? ProfileStore(root: root).list()) ?? []).compactMap(\.mountPoint))
-        guard ParaAirVolumes.mountedPaths(fromStateRoot: root, savedMountPoints: saved).isEmpty else {
+        guard ParaAirVolumes.mountedPaths(fromStateRoot: root, savedMountPoints: saved, in: mountSnapshot).isEmpty else {
             AppLog.lifecycle.notice("forget refused: the drive is mounted")
             reload()
             return

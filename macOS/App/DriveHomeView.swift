@@ -133,7 +133,7 @@ extension MenuModel {
                     switch action {
                     case .openInFinder: self.reveal(other.profile); return
                     case .connectDrive: self.connectOther(other.profile, root: other.root); return
-                    case .removeFromList: self.forgetKnownFolder(other.root); return
+                    case .removeFromList: self.requestForgetKnownFolder(other.root); return
                     case .signInAgain: guard self.selectKnownFolder(other.root) else { return }
                     default: return
                     }
