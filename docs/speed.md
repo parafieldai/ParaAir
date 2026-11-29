@@ -1,6 +1,6 @@
 # ParaAir drive speed
 
-Last updated: 2026-11-26
+Last updated: 2026-11-29
 
 How fast ParaAir drives are, measured through the mounted Finder volume on one Mac, and what limits them. This is the canonical record for speed; the README's [acceptance matrix](../README.md#acceptance-matrix-and-remaining-gates) links here. **No speed claim against Space, Helumi or LucidLink is supported yet**: their drives weren't measured (each needs an account, see [Competitors](#competitors)), and ParaAir's own numbers on this Mac are limited by the network route and, for reads and uploads alike, by the service's per-request CPU limit.
 
@@ -74,6 +74,30 @@ Worker logs (`wrangler tail`, read-only) for the same PUTs:
 - Chunk PUTs that stored a 4 MiB chunk used **38–80 ms of CPU, median 62 ms** (31 samples). The service runs on Cloudflare Workers Free, whose limit is **10 ms of CPU per request** ([limits](https://developers.cloudflare.com/workers/platform/limits/)). Cloudflare let the first PUTs through and then cut more and more off with error 1102 (outcome `exceededCpu`): in run 2, 27 PUTs were cut off for 31 stored.
 - A PUT that is cut off never releases its chunk's lease, so for up to 120 s every retry of that chunk gets `503 chunk_busy`; run 2 logged 268 of them. The Mac retries a busy chunk three times, 5 s apart, then fails the whole file's pass and starts it again later.
 - Each rejected PUT still carries its full 4 MiB body, because the Mac sends the body before it sees the answer. Through this Mac's tunnel, which accepts bytes faster than it delivers them, the rejected bodies queue up: the extension pushed 3.5 GiB into the tunnel for 304 MiB stored in run 1, later requests waited behind them past the Mac's 30 s request timeout, and the retries made the queue longer.
+
+### Creates, renames and deletes
+
+Measured 2026-11-28 through a mounted ParaAir Cloud drive (build 92, about 0.26 s per request on this Mac's route), 20 of each in a hands-on comparison with a local-first drive: mkdir 1.4 s, create 1.0 s, rename 3.8 s, unlink 1.8 s, rmdir 2.0 s, medians. A local-first competitor took 2–60 ms. Every create, rename and delete waited for the service, one at a time, and asked it more than once:
+
+- a create asked twice whether the name existed (FSKit's lookup, then Engine.create's own check), as nothing remembered a 404;
+- a rename or delete forgot every saved file detail and listing on the drive, so the lookups after it all went to the service;
+- one serial FSKit queue, and mkdir, rename and removal requests sent under the drive's state lock, made each request hold up every other operation;
+- the background pass uploaded one file at a time.
+
+Since 2026-11-29 (branch `perf/namespace-ops`): a 404, a fresh listing without the name, or this Mac's own delete or rename away is remembered as absent for the metadata lifetime (until this Mac creates something there or the change feed names it); a rename or delete forgets only what it touched and updates its folders' saved listings; operations on unrelated paths run at once (mkdir, rename and removal requests no longer hold the state lock); the background pass uploads small files four at a time within 480 of the service's 600 changes a minute. mkdir still claims the name on the service (EEXIST across Macs), a rename still uploads pending changes first, and deletes still go to the service at once.
+
+Requests the service gets per operation, as FSKit makes them (a lookup first), 20 each in a folder made on the Mac, from `testNamespaceOperationsAskTheServiceOnce` against the in-memory service:
+
+| Operation | Before | After |
+|---|---|---|
+| mkdir | 3 | 1 |
+| create (until it uploads) | 2 | 0 |
+| rename | 2.95 | 1 |
+| unlink | 1.95 | 1 |
+| rmdir | 2 | 1 |
+| listing the folder after those | 1 | 0 |
+
+With 0.1 s added to every request of the in-memory service: 40 small files uploaded in 13.3 s one at a time and 2.4 s four at a time; 8 mkdirs in 8 folders took 0.87 s one after another and 0.12 s from 8 threads at once (before, the state lock serialized them). Not yet measured through a mounted drive on the live service; that needs the app swapped for this branch's build.
 
 ## Bottlenecks
 
