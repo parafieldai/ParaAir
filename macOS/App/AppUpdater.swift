@@ -168,6 +168,38 @@ enum ParaAirVolumes {
         return paths.sorted()
     }
 
+    /// ParaAir's mounted drives with the state folder each was mounted from: an FSKit mount names it in its source, as a
+    /// file URL (NativeMountOperation.verifyMountedResource) or a plain path; nil when the source names neither. A mount
+    /// point alone doesn't say whose drive it is: after one drive is ejected, another account's drive can take the same
+    /// /Volumes name.
+    static func mountedByStateRoot() -> [(path: String, stateRoot: String?)] {
+        var mounts: UnsafeMutablePointer<statfs>?
+        let count = getmntinfo(&mounts, MNT_NOWAIT)
+        guard let mounts else { return [] }
+        var result: [(path: String, stateRoot: String?)] = []
+        for index in 0..<Int(count) {
+            var entry = mounts[index]
+            let type = withUnsafePointer(to: &entry.f_fstypename) {
+                $0.withMemoryRebound(to: CChar.self, capacity: Int(MFSTYPENAMELEN)) { String(cString: $0) }
+            }
+            guard ParaAirBundle.volumeTypes.contains(type) else { continue }
+            let source = withUnsafePointer(to: &entry.f_mntfromname) {
+                $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) { String(cString: $0) }
+            }
+            let path = withUnsafePointer(to: &entry.f_mntonname) {
+                $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) { String(cString: $0) }
+            }
+            result.append((path, SignedOutFolders.stateRoot(fromMountSource: source)))
+        }
+        return result
+    }
+
+    /// The mount points of drives mounted from `root` (with `savedMountPoints`, its drives' saved mount points, for a
+    /// mount whose source doesn't name a folder).
+    static func mountedPaths(fromStateRoot root: URL, savedMountPoints: Set<String>) -> [String] {
+        SignedOutFolders.mounts(of: root, savedMountPoints: savedMountPoints, in: mountedByStateRoot())
+    }
+
     /// Ejects each drive without forcing open files closed; reports each drive's name and result.
     nonisolated static func eject(_ paths: [String]) -> [(name: String, ejected: Bool)] {
         paths.map { path in
@@ -176,7 +208,7 @@ enum ParaAirVolumes {
                 try NSWorkspace.shared.unmountAndEjectDevice(at: URL(fileURLWithPath: path, isDirectory: true))
                 return (name, true)
             } catch {
-                AppLog.mount.error("eject before replacing the app failed: \(error.localizedDescription, privacy: .public)")
+                AppLog.mount.error("eject failed: \(error.localizedDescription, privacy: .public)")
                 return (name, false)
             }
         }

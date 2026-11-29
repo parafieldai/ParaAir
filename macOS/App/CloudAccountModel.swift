@@ -107,6 +107,20 @@ final class CloudAccountModel: ObservableObject {
     @Published private(set) var accountPendingUploads: Int?
     /// Set by the app: every state folder it knows. Without it only this folder is counted.
     var knownStateRoots: (@MainActor () -> [URL])?
+    /// Set by the app: before signing out, it stops new mounts of the account's drives, waits for one already
+    /// connecting, ejects every mounted drive of the account in every folder it knows, and returns the names of drives
+    /// that stayed mounted (files open on them). Sign-out waits for those.
+    var ejectAccountDrives: (@MainActor (_ accountID: String) async -> [String])?
+    /// Set by the app: told how a sign-out that ejected drives ended (`signedOut` false: the account is still signed
+    /// in). It lets mounts start again and, after a sign-out, takes the account's drives in other folders off the Drives
+    /// list once they are unmounted with nothing left to upload.
+    var signOutFinished: (@MainActor (_ accountID: String, _ signedOut: Bool) -> Void)?
+    /// Set by the app: folders whose copies of the account a sign-in restored, so their drives reconnect as they would at
+    /// login (sign-out ejected them and took them off the queue).
+    var copiesRestored: (@MainActor (_ roots: [URL]) -> Void)?
+    /// State folders that hold copies of a sign-in besides the ones the app knows: the "Cloud Drives" folders
+    /// `connect --new-state-folder` makes, which the app may not have learned yet. Tests replace it.
+    var extraStateRoots: @Sendable () -> [URL] = { CloudDriveSetup.ownedCloudDriveFolders() }
     /// Counts an account's files not uploaded yet in the given folders (CloudAccountUploads); tests replace it.
     var accountUploadCounter: @Sendable (String, [URL]) -> Int? = { CloudAccountUploads.pending(accountID: $0, roots: $1) }
     private var accountUploadCount = UUID()
@@ -279,6 +293,10 @@ final class CloudAccountModel: ObservableObject {
                 self.signedInFolder?(result.stateRoot)
                 self.log.notice("cloud sign-in finished drives=\(result.drives.count) hasDrive=\(driveExists) newFolder=\(result.createdStateRoot)")
                 if driveExists {
+                    // The sign-in is complete (a drive is there): copies an earlier sign-out marked signed out work
+                    // again, before the account counts as signed in, so a sign-out can't start while they're restored.
+                    await self.restoreCopies(of: result.account, root: result.stateRoot)
+                    guard self.generation == id else { return }
                     self.phase = .signedIn(result.account)
                     onReady(result.stateRoot)
                     if result.stateRoot == self.stateRoot { self.reload() }
@@ -395,6 +413,8 @@ final class CloudAccountModel: ObservableObject {
             do {
                 _ = try await ParaAirCloudBlocking.run(setup)
                 log.notice("cloud drive ready newFolder=\(root != self.stateRoot)")
+                // The sign-in is complete only now (a cancelled choice removes the tokens again): copies follow.
+                await restoreCopies(of: account, root: root)
                 pending = nil
                 self.workspaceID = workspaceID
                 phase = .signedIn(account)
@@ -471,12 +491,16 @@ final class CloudAccountModel: ObservableObject {
         }
     }
 
-    /// `uploadFirst` tries the uploads and stays signed in if any remain.
+    /// `uploadFirst` tries the uploads and stays signed in if any remain. The account's drives are ejected first (a
+    /// drive left mounted after sign-out can't be used, removed from the list or have its place in /Volumes taken by
+    /// the next account's drive); one with files open keeps the account signed in and says so. The account is then
+    /// signed out in every folder that shares its sign-in, not only this one.
     func signOut(uploadFirst: Bool) {
         guard let account = signedInAccount, !isBusy else { return }
         isBusy = true; message = nil
         let root = stateRoot, vault = dependencies.cloudVault, uploader = uploader, profile = profile
         let policy = policy, configuration = dependencies.cloudConfiguration
+        let others = copyRoots(excluding: root)
         Task {
             defer { isBusy = false }
             if uploadFirst, let profile, profile.backend == .paraairCloud {
@@ -492,19 +516,69 @@ final class CloudAccountModel: ObservableObject {
                     return
                 }
             }
-            do {
-                let tokens = try await ParaAirCloudBlocking.run { try CloudAccountStore(root: root).signOut(account.id, vault: vault) }
-                log.notice("cloud signed out uploadFirst=\(uploadFirst)")
-                summary = nil; summaryState = .idle; summaryLoadedAt = nil; workspaceID = nil
-                endBilling(); members.hide(); deletion.hide()
-                phase = .signedOut
-                reload()
-                // Best effort, after the record already says signed out (spec 3.5).
-                if let tokens, let issuer = try? ParaAirCloudIssuer.validate(account.issuer) {
-                    Task.detached { await ParaAirCloudSignIn.revoke(tokens, issuer: issuer, policy: policy, configuration: configuration) }
+            if let eject = ejectAccountDrives {
+                let busy = await eject(account.id)
+                guard busy.isEmpty else {
+                    message = Self.busyMessage(busy)
+                    log.notice("cloud sign-out waits: drives in use=\(busy.count)")
+                    signOutFinished?(account.id, false)
+                    return
                 }
-            } catch { message = Self.message(error) }
+            }
+            var failure: Error?, tokens: OAuthTokens?
+            do { tokens = try await ParaAirCloudBlocking.run { try CloudAccountStore(root: root).signOut(account.id, vault: vault) } }
+            catch { failure = error }
+            // The record is marked signed out before the Keychain item goes, so a Keychain failure still leaves this
+            // folder signed out: the copies follow whenever this record says so.
+            let signedOutHere = (try? CloudAccountStore(root: root).load(account.id).state) == .signedOut
+            guard signedOutHere else {
+                message = Self.message(failure ?? DriveError(EIO, "ParaAir couldn’t sign out."))
+                signOutFinished?(account.id, false)
+                return
+            }
+            let copies = (try? await ParaAirCloudBlocking.run { CloudAccountCopies.signOut(account, in: others) })
+                ?? CloudAccountCopies.Outcome(failed: others)
+            log.notice("cloud signed out uploadFirst=\(uploadFirst) copies=\(copies.changed.count) copiesFailed=\(copies.failed.count) keychain=\(failure == nil)")
+            summary = nil; summaryState = .idle; summaryLoadedAt = nil; workspaceID = nil
+            endBilling(); members.hide(); deletion.hide()
+            phase = .signedOut
+            reload()
+            signOutFinished?(account.id, true)
+            if let failure { message = Self.message(failure) }
+            else if !copies.failed.isEmpty { message = Self.copiesMessage(copies.failed) }
+            // Best effort, after the record already says signed out (spec 3.5).
+            if let tokens, let issuer = try? ParaAirCloudIssuer.validate(account.issuer) {
+                Task.detached { await ParaAirCloudSignIn.revoke(tokens, issuer: issuer, policy: policy, configuration: configuration) }
+            }
         }
+    }
+
+    /// After a complete sign-in: copies of the account that an earlier sign-out marked signed out are signed in again
+    /// (CloudAccountCopies.restore checks the vault holds its tokens), and the app reconnects their drives. Awaited
+    /// before the account counts as signed in, so a sign-out never runs while copies are being restored.
+    private func restoreCopies(of account: CloudAccount, root: URL) async {
+        let copies = copyRoots(excluding: root), vault = dependencies.cloudVault
+        guard !copies.isEmpty else { return }
+        // Busy throughout, even if the sign-in is cancelled meanwhile (cancelling reloads the saved, signed-in account):
+        // sign-out waits for isBusy, so it can't remove the tokens while a copy is still being signed in again.
+        let wasBusy = isBusy
+        isBusy = true
+        defer { isBusy = wasBusy }
+        let outcome = (try? await ParaAirCloudBlocking.run { CloudAccountCopies.restore(account, in: copies, vault: vault) })
+            ?? CloudAccountCopies.Outcome()
+        if !outcome.changed.isEmpty || !outcome.failed.isEmpty {
+            log.notice("cloud sign-in restored copies=\(outcome.changed.count) failed=\(outcome.failed.count)")
+        }
+        if !outcome.changed.isEmpty { copiesRestored?(outcome.changed) }
+    }
+
+    /// Every other folder that may hold a copy of a sign-in: those the app knows and the Cloud Drives folders.
+    private func copyRoots(excluding root: URL) -> [URL] {
+        var seen = Set([root.standardizedFileURL.path]), roots: [URL] = []
+        for url in (knownStateRoots?() ?? []) + extraStateRoots() where seen.insert(url.standardizedFileURL.path).inserted {
+            roots.append(url.standardizedFileURL)
+        }
+        return roots
     }
 
     // MARK: Plans and billing
@@ -823,6 +897,21 @@ final class CloudAccountModel: ObservableObject {
     }
 
     /// Fixed, user-facing text. Service messages are already fixed per error code.
+    /// Signed out, but a folder sharing the sign-in couldn't be marked (its record busy or unreadable): it still says
+    /// signed in, though its drive can't use the removed sign-in.
+    nonisolated static func copiesMessage(_ folders: [URL]) -> String {
+        let count = folders.count
+        return "You’re signed out, but \(count == 1 ? "1 other folder" : "\(count) other folders") of this account still \(count == 1 ? "says" : "say") signed in. "
+            + "Its drives can’t use the sign-in. Sign in and out again to update \(count == 1 ? "it" : "them")."
+    }
+
+    /// Sign-out waits while a drive of the account has files open: ejecting it would close them.
+    nonisolated static func busyMessage(_ drives: [String]) -> String {
+        let names = drives.map { "“\($0)”" }
+        let list = names.count <= 1 ? (names.first ?? "A drive") : names.dropLast().joined(separator: ", ") + " and " + names.last!
+        return "\(list) \(drives.count == 1 ? "is" : "are") in use, so you’re still signed in. Close the files open on \(drives.count == 1 ? "it" : "them"), then sign out again."
+    }
+
     nonisolated static func message(_ error: Error) -> String {
         if let error = error as? OAuthError {
             return error == .authorizationDenied ? inviteOnly : error.localizedDescription

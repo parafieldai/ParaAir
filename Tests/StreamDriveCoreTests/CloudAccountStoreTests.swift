@@ -56,6 +56,79 @@ final class CloudAccountStoreTests: XCTestCase {
         expectDriveError(EACCES) { _ = try store.credentials(account.id, vault: vault) }
     }
 
+    /// A sign-out in one folder removes the shared Keychain item; the other folders' copies are marked signed out so
+    /// status readers stop reporting the account as signed in there. Another user's record, or one already signed out,
+    /// is left as it is.
+    func testMarkSignedOutUpdatesSharedCopiesOnly() throws {
+        let first = try cloudTestRoot(self), second = try cloudTestRoot(self), vault = TestConnectionVault()
+        let account = CloudAccount(issuer: issuer, userID: user(), email: "person@example.test")
+        try CloudAccountStore(root: first).signIn(account, tokens: tokens(), vault: vault)
+        try CloudAccountStore(root: second).share(try CloudAccountStore(root: first).load(account.id), vault: vault)
+        try CloudAccountStore(root: first).signOut(account.id, vault: vault)
+        XCTAssertEqual(try CloudAccountStore(root: second).load(account.id).state, .signedIn, "a copy keeps saying signed in until marked")
+        XCTAssertTrue(try CloudAccountStore(root: second).markSignedOut(account.id, binding: account.binding))
+        XCTAssertEqual(try CloudAccountStore(root: second).load(account.id).state, .signedOut)
+        XCTAssertFalse(try CloudAccountStore(root: second).markSignedOut(account.id, binding: account.binding), "already signed out")
+        let empty = try cloudTestRoot(self)
+        XCTAssertFalse(try CloudAccountStore(root: empty).markSignedOut(account.id, binding: account.binding), "no record here")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: empty.appendingPathComponent("cloud-accounts").path),
+                       "a folder without the account gets no cloud-accounts folder or lock file")
+        let third = try cloudTestRoot(self)
+        try CloudAccountStore(root: third).signIn(account, tokens: tokens("2"), vault: vault)
+        XCTAssertFalse(try CloudAccountStore(root: third).markSignedOut(account.id, binding: "another-binding"))
+        XCTAssertEqual(try CloudAccountStore(root: third).load(account.id).state, .signedIn, "a record bound to another user is untouched")
+    }
+
+    /// Sign out in one folder, then sign in again: the other folders' copies follow both ways, folders without a copy or
+    /// with another user's are left alone, and a copy that can't be updated is reported after one retry.
+    func testCopiesFollowSignOutAndSignInAgain() throws {
+        let first = try cloudTestRoot(self), second = try cloudTestRoot(self), stranger = try cloudTestRoot(self), empty = try cloudTestRoot(self)
+        let vault = TestConnectionVault()
+        let account = CloudAccount(issuer: issuer, userID: user(), email: "person@example.test")
+        try CloudAccountStore(root: first).signIn(account, tokens: tokens(), vault: vault)
+        let saved = try CloudAccountStore(root: first).load(account.id)
+        try CloudAccountStore(root: second).share(saved, vault: vault)
+        let other = CloudAccount(issuer: issuer, userID: user(), email: "other@example.test")
+        try CloudAccountStore(root: stranger).signIn(other, tokens: tokens("9"), vault: TestConnectionVault())
+        try CloudAccountStore(root: first).signOut(account.id, vault: vault)
+        let out = CloudAccountCopies.signOut(saved, in: [second, stranger, empty, second], retryDelay: 0)
+        XCTAssertEqual(out, .init(changed: [second.standardizedFileURL], failed: []))
+        XCTAssertEqual(try CloudAccountStore(root: second).load(account.id).state, .signedOut)
+        XCTAssertEqual(try CloudAccountStore(root: stranger).load(other.id).state, .signedIn)
+        // Restoring before the vault holds the tokens again is refused, and reported.
+        XCTAssertEqual(CloudAccountCopies.restore(saved, in: [second], vault: vault, retryDelay: 0), .init(changed: [], failed: [second.standardizedFileURL]))
+        try CloudAccountStore(root: first).signIn(saved, tokens: tokens("2"), vault: vault)
+        let back = CloudAccountCopies.restore(try CloudAccountStore(root: first).load(account.id), in: [second, stranger, empty], vault: vault, retryDelay: 0)
+        XCTAssertEqual(back, .init(changed: [second.standardizedFileURL], failed: []))
+        XCTAssertEqual(try CloudAccountStore(root: second).load(account.id).state, .signedIn)
+        XCTAssertEqual(try CloudAccountStore(root: second).credentials(account.id, vault: vault).1, tokens("2"), "the copy uses the new sign-in")
+        // An unreadable copy fails both tries and is reported, while the others still change.
+        let broken = try cloudTestRoot(self)
+        try FileManager.default.createDirectory(at: broken.appendingPathComponent("cloud-accounts"), withIntermediateDirectories: true)
+        try Data("not json".utf8).write(to: broken.appendingPathComponent("cloud-accounts/\(account.id).json"))
+        let third = try cloudTestRoot(self)
+        try CloudAccountStore(root: third).share(try CloudAccountStore(root: first).load(account.id), vault: vault)
+        XCTAssertEqual(CloudAccountCopies.signOut(saved, in: [broken, third], retryDelay: 0),
+                       .init(changed: [third.standardizedFileURL], failed: [broken.standardizedFileURL]))
+    }
+
+    /// The Cloud Drives folders sign-out keeps in step: real folders of this user only, not links or files.
+    func testOwnedCloudDriveFoldersSkipsLinksAndFiles() throws {
+        #if !os(macOS)
+        throw XCTSkip("Cloud Drives follows LOCALAPPDATA or XDG_DATA_HOME there, not the test's home folder")
+        #endif
+        let home = try cloudTestRoot(self)
+        XCTAssertEqual(CloudDriveSetup.ownedCloudDriveFolders(home: home), [], "no Cloud Drives folder yet")
+        let parent = CloudDriveSetup.cloudDrivesFolder(home: home)
+        let a = parent.appendingPathComponent("a", isDirectory: true), b = parent.appendingPathComponent("b", isDirectory: true)
+        try FileManager.default.createDirectory(at: a, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: b, withIntermediateDirectories: true)
+        try Data().write(to: parent.appendingPathComponent("file"))
+        let outside = try cloudTestRoot(self)
+        try FileManager.default.createSymbolicLink(at: parent.appendingPathComponent("link"), withDestinationURL: outside)
+        XCTAssertEqual(CloudDriveSetup.ownedCloudDriveFolders(home: home).map(\.lastPathComponent), ["a", "b"])
+    }
+
     func testUnreadableRecordDoesNotHideOthers() throws {
         let root = try cloudTestRoot(self), store = CloudAccountStore(root: root), vault = TestConnectionVault()
         let good = CloudAccount(issuer: issuer, userID: user(), email: "good@example.test")

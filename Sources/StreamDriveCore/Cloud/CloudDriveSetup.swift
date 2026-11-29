@@ -25,6 +25,16 @@ public enum CloudDriveSetup {
         PlatformFS.defaultCloudDrivesFolder(home: home)
     }
 
+    /// Every real folder of this user directly inside "Cloud Drives" (no links), whether or not the app has learned it:
+    /// where `connect --new-state-folder` puts extra drives, which `setup-status` reads too. Sign-out keeps the copies
+    /// of the account there in step.
+    public static func ownedCloudDriveFolders(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> [URL] {
+        let parent = cloudDrivesFolder(home: home).standardizedFileURL
+        guard PlatformFS.isDirectoryOwnedByCurrentUser(parent),
+              let children = try? FileManager.default.contentsOfDirectory(at: parent, includingPropertiesForKeys: nil) else { return [] }
+        return children.map(\.standardizedFileURL).filter(PlatformFS.isDirectoryOwnedByCurrentUser).sorted { $0.path < $1.path }
+    }
+
     /// A new, empty state folder for one more drive of `account`, signed in in another folder: `Cloud Drives/<uuid>/`
     /// with a copy of the account's public record (CloudAccountStore.share), so the folder needs no sign-in of its own.
     /// The folder is removed again if the record can't be saved.

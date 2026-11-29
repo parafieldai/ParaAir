@@ -110,6 +110,41 @@ enum CloudAccountUploads {
     }
 }
 
+/// After a sign-out: whether a state folder other than the selected one can leave the Drives list (MenuModel
+/// forgetSignedOutFolders).
+enum SignedOutFolders {
+    /// The state folder a ParaAir mount's source names: a file URL or an absolute path, resolved; nil otherwise.
+    static func stateRoot(fromMountSource source: String) -> String? {
+        if let url = URL(string: source), url.isFileURL { return url.standardizedFileURL.resolvingSymlinksInPath().path }
+        if source.hasPrefix("/") { return URL(fileURLWithPath: source).standardizedFileURL.resolvingSymlinksInPath().path }
+        return nil
+    }
+
+    /// The mount points of drives mounted from `root`, given ParaAir's mounts with the state folder each came from
+    /// (ParaAirVolumes.mountedByStateRoot). A mount naming another folder never counts, even at one of this folder's
+    /// saved mount points (another account's drive may now use it); a mount whose source names no folder counts only
+    /// at one of `savedMountPoints`.
+    static func mounts(of root: URL, savedMountPoints: Set<String>, in mounts: [(path: String, stateRoot: String?)]) -> [String] {
+        let wanted = root.standardizedFileURL.resolvingSymlinksInPath().path
+        return mounts.filter { $0.stateRoot.map { $0 == wanted } ?? savedMountPoints.contains($0.path) }.map(\.path)
+    }
+
+    /// Every drive in the folder is a ParaAir Cloud drive whose account is signed out here (and is `accountID`'s, when
+    /// given), nothing is mounted from the folder (`mountedRoots`: the state folders of mounted drives, resolved), and
+    /// none has files waiting to upload; a count that can't be read counts as waiting. A folder holding any other kind
+    /// of drive never qualifies.
+    static func idle(_ root: URL, accountID: String?, mountedRoots: Set<String>,
+                     pending: (String, [URL]) -> Int? = { CloudAccountUploads.pending(accountID: $0, roots: $1) }) -> Bool {
+        guard let drives = try? ProfileStore(root: root).list(), !drives.isEmpty,
+              drives.allSatisfy({ $0.backend == .paraairCloud && $0.cloudAccountID != nil }),
+              !mountedRoots.contains(root.standardizedFileURL.resolvingSymlinksInPath().path) else { return false }
+        let ids = Set(drives.compactMap(\.cloudAccountID)), store = CloudAccountStore(root: root)
+        if let accountID, !ids.contains(accountID) { return false }
+        guard ids.allSatisfy({ (try? store.load($0))?.state == .signedOut }) else { return false }
+        return ids.allSatisfy { pending($0, [root]) == 0 }
+    }
+}
+
 /// Closing the signed-in ParaAir Cloud account from Storage Settings: the service schedules it after a grace period,
 /// which Storage Settings and the home window show with its date, and which can be cancelled until it ends. A service
 /// that predates account deletion offers nothing here.

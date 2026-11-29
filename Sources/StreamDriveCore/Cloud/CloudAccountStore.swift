@@ -166,6 +166,27 @@ public final class CloudAccountStore: @unchecked Sendable {
         }
     }
 
+    /// Marks this folder's copy of an account signed out after it was signed out in another folder that shares its
+    /// Keychain item (`share`): that sign-out removed the tokens, so this record must stop saying `.signedIn` too, or
+    /// status readers (`paraair setup-status`) keep reporting the account as signed in here. Only a record with the
+    /// same id and binding changes; the vault isn't touched. Returns whether this folder held such a record that was
+    /// still signed in.
+    @discardableResult
+    public func markSignedOut(_ id: String, binding: String) throws -> Bool {
+        try ConnectionStore.validateID(id)
+        // Checked before the lock too: taking it creates `cloud-accounts` and its lock file, which a folder that never
+        // held this account shouldn't get.
+        guard FileManager.default.fileExists(atPath: file(id).path) else { return false }
+        return try withLock {
+            guard FileManager.default.fileExists(atPath: file(id).path) else { return false }
+            var record = try load(id)
+            guard record.binding == binding, record.state == .signedIn else { return false }
+            record.state = .signedOut; record.updatedAt = Date()
+            try write(record)
+            return true
+        }
+    }
+
     /// `.signedOut` → EACCES; tokens bound to another record → EXDEV; no refresh token → EACCES.
     public func credentials(_ id: String, vault: any ConnectionVault) throws -> (CloudAccount, OAuthTokens) {
         let record = try load(id)
@@ -175,5 +196,51 @@ public final class CloudAccountStore: @unchecked Sendable {
         guard let tokens = secrets.oauth, tokens.tokenType.lowercased() == "bearer", !tokens.accessToken.isEmpty,
               !(tokens.refreshToken ?? "").isEmpty else { throw DriveError(EACCES, "Sign in to ParaAir Cloud") }
         return (record, tokens)
+    }
+}
+
+/// Copies of one sign-in in other state folders (`CloudAccountStore.share`), kept in step with the folder where the
+/// person signs out or back in. They share one Keychain item, so a copy left saying `.signedIn` after a sign-out (or
+/// `.signedOut` after signing in again) misreports the account there and, after signing in again, blocks its drive.
+public enum CloudAccountCopies {
+    public struct Outcome: Equatable, Sendable {
+        /// Folders whose copy changed.
+        public var changed: [URL] = []
+        /// Folders whose copy couldn't be updated, after one retry (its lock held past the timeout, an unreadable record).
+        public var failed: [URL] = []
+        public init(changed: [URL] = [], failed: [URL] = []) { self.changed = changed; self.failed = failed }
+    }
+
+    /// Marks every copy of `account` (same id and binding) in `roots` signed out; folders without one, or whose copy
+    /// already says so, are left alone.
+    public static func signOut(_ account: CloudAccount, in roots: [URL], retryDelay: TimeInterval = 1) -> Outcome {
+        update(roots, retryDelay: retryDelay) { try CloudAccountStore(root: $0).markSignedOut(account.id, binding: account.binding) }
+    }
+
+    /// After signing in again: every copy of `account` that a sign-out marked signed out is signed in again (the
+    /// vault holds the account's tokens again; `share` checks that). Other folders are left alone.
+    public static func restore(_ account: CloudAccount, in roots: [URL], vault: any ConnectionVault, retryDelay: TimeInterval = 1) -> Outcome {
+        var record = account
+        record.state = .signedIn
+        return update(roots, retryDelay: retryDelay) { root in
+            let store = CloudAccountStore(root: root)
+            guard FileManager.default.fileExists(atPath: root.appendingPathComponent("cloud-accounts/\(account.id).json").path) else { return false }
+            let copy = try store.load(account.id)
+            guard copy.binding == account.binding, copy.state == .signedOut else { return false }
+            try store.share(record, vault: vault)
+            return true
+        }
+    }
+
+    private static func update(_ roots: [URL], retryDelay: TimeInterval, _ body: (URL) throws -> Bool) -> Outcome {
+        var outcome = Outcome(), retry: [URL] = [], seen = Set<String>()
+        for root in roots.map(\.standardizedFileURL) where seen.insert(root.path).inserted {
+            do { if try body(root) { outcome.changed.append(root) } } catch { retry.append(root) }
+        }
+        if !retry.isEmpty && retryDelay > 0 { Thread.sleep(forTimeInterval: retryDelay) }
+        for root in retry {
+            do { if try body(root) { outcome.changed.append(root) } } catch { outcome.failed.append(root) }
+        }
+        return outcome
     }
 }
