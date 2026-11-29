@@ -29,14 +29,14 @@ winFspBridgeLinkerSettings += [
     .linkedLibrary("advapi32"),
     .linkedLibrary("delayimp"),
     .linkedLibrary("winfsp-a64"),
-    .unsafeFlags(["-DELAYLOAD:winfsp-a64.dll"])
+    .unsafeFlags(["-Xlinker", "/DELAYLOAD:winfsp-a64.dll"])
 ]
 #else
 winFspBridgeLinkerSettings += [
     .linkedLibrary("advapi32"),
     .linkedLibrary("delayimp"),
     .linkedLibrary("winfsp-x64"),
-    .unsafeFlags(["-DELAYLOAD:winfsp-x64.dll"])
+    .unsafeFlags(["-Xlinker", "/DELAYLOAD:winfsp-x64.dll"])
 ]
 #endif
 #endif
