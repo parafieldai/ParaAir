@@ -5,10 +5,10 @@
 
 #ifdef _WIN32
 
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-#include <sddl.h>
+/* Include winfsp.h without WIN32_LEAN_AND_MEAN so <bcrypt.h> defines PNTSTATUS
+ * before winfsp.h declares directory-buffering helpers. */
 #include <winfsp/winfsp.h>
+#include <sddl.h>
 
 struct paraair_winfsp_host {
     FSP_FILE_SYSTEM *fs;
