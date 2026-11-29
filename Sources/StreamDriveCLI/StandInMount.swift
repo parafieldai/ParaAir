@@ -13,16 +13,26 @@ import StreamDriveCore
 /// Mounts a ParaAir drive on macOS 15.6–15.8 by attaching a 1 MiB raw stand-in disk image carrying
 /// the drive's app-group marker so Disk Arbitration probes and mounts it directly at `/Volumes/<name>`.
 enum StandInMount {
-    /// Default total mount budget (`22`s) leaves room for an 8s detach cleanup well inside `StreamDriveApp`'s 40s
-    /// mount-helper deadline (`runMountHelper`).
-    static let defaultTimeout: TimeInterval = 22
+    /// Default total mount budget (`30`s) including an 8s failure-cleanup reserve, staying strictly below
+    /// `StreamDriveApp`'s 40s mount-helper deadline (`runMountHelper`).
+    static let defaultTimeout: TimeInterval = 30
+    private static let cleanupReserve: TimeInterval = 8
 
     static func mount(stateRoot: URL, profile: DriveProfile, timeout: TimeInterval = defaultTimeout,
                       fromAppHelper: Bool = false) throws -> String {
         #if os(macOS)
-        // When invoked as the app's helper (`PARAAIR_MOUNT_ROUTE=direct`, 40s limit), cap the total mount + cleanup
-        // budget so detach cleanup finishes before the app kills the helper.
-        let effectiveTimeout = fromAppHelper ? min(max(timeout, 5), 26) : max(timeout, 5)
+        // Start a single aggregate deadline before discovery so pre-mount checks, attach, mount polling, and failure
+        // detach cleanup all share one bounded wall-clock budget (< 32s when invoked by the app's 40s helper).
+        let totalBudget = fromAppHelper ? min(max(timeout, 10), 32) : max(timeout, 10)
+        let overallDeadline = Date().addingTimeInterval(totalBudget)
+        let operationDeadline = overallDeadline.addingTimeInterval(-cleanupReserve)
+        func operationRemaining(floor: TimeInterval = 1) -> TimeInterval {
+            max(floor, operationDeadline.timeIntervalSinceNow)
+        }
+        func cleanupRemaining() -> TimeInterval {
+            max(1, overallDeadline.timeIntervalSinceNow)
+        }
+
         let canonicalRoot = stateRoot.standardizedFileURL
         try FileManager.default.createDirectory(at: canonicalRoot, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         guard let relativeState = StandInDiskConfig.relativeStatePath(for: canonicalRoot) else {
@@ -31,42 +41,49 @@ enum StandInMount {
         let imageURL = StandInDiskConfig.imageURL(stateRoot: canonicalRoot, profileName: profile.name)
         let canonicalImagePath = imageURL.resolvingSymlinksInPath().standardizedFileURL.path
 
-        // Reuse an active mount for this exact stand-in image, or detach any stale unmounted leftover.
-        for existing in attachedImages(matchingImagePath: canonicalImagePath) {
+        // Reuse an active mount for this exact stand-in image, or detach any stale unmounted leftover within the budget.
+        for existing in attachedImages(matchingImagePath: canonicalImagePath, timeout: min(operationRemaining(), 5)) {
             if let mounted = mountedStreamDrive(forDevice: existing.device) {
                 return mounted.mountPoint
             }
-            _ = try? SystemCommands.run(executable: "/usr/bin/hdiutil", arguments: ["detach", "-force", existing.device], timeout: 8)
+            guard Date() < operationDeadline else { break }
+            _ = try? SystemCommands.run(
+                executable: "/usr/bin/hdiutil",
+                arguments: ["detach", "-force", existing.device],
+                timeout: min(operationRemaining(), 5)
+            )
+        }
+
+        guard Date() < operationDeadline else {
+            throw DriveError(ETIMEDOUT, "Timed out cleaning up a previous stand-in disk before mounting.")
         }
 
         let marker = try StandInDiskConfig.markerData(relativeState: relativeState, profile: profile.name)
         try marker.write(to: imageURL, options: .atomic)
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: imageURL.path)
 
-        let overallDeadline = Date().addingTimeInterval(effectiveTimeout)
-        let attachTimeout = min(effectiveTimeout, 20)
         let attach: ProcessOutput
         do {
             attach = try SystemCommands.run(
                 executable: "/usr/bin/hdiutil",
                 arguments: ["attach", "-imagekey", "diskimage-class=CRawDiskImage", "-plist", imageURL.path],
-                timeout: attachTimeout
+                timeout: operationRemaining()
             )
         } catch {
-            // If `hdiutil attach` timed out after attaching the raw image, detach every matching device before rethrowing.
-            detachMatchingDevices(canonicalImagePath: canonicalImagePath)
+            // If `hdiutil attach` timed out after attaching the raw image, detach matching devices within the reserved cleanup budget.
+            detachMatchingDevices(canonicalImagePath: canonicalImagePath, deadline: overallDeadline)
             throw error
         }
 
         let attachedDevice = parseAttachedDevice(plistXML: attach.stdout)
-            ?? attachedImages(matchingImagePath: canonicalImagePath).first?.device
+            ?? attachedImages(matchingImagePath: canonicalImagePath, timeout: min(operationRemaining(), 4)).first?.device
 
         guard let dev = attachedDevice else {
-            detachMatchingDevices(canonicalImagePath: canonicalImagePath)
+            detachMatchingDevices(canonicalImagePath: canonicalImagePath, deadline: overallDeadline)
             throw DriveError(EIO, "macOS could not mount the drive. Turn on ParaAir file system in System Settings → General → Login Items & Extensions → File System Extensions, then try again.")
         }
 
-        while Date() < overallDeadline {
+        while Date() < operationDeadline {
             if let match = mountedStreamDrive(forDevice: dev) {
                 return match.mountPoint
             }
@@ -76,9 +93,13 @@ enum StandInMount {
             return match.mountPoint
         }
 
-        // Clean up so a failed mount never leaves an orphan disk in Disk Utility.
-        _ = try? SystemCommands.run(executable: "/usr/bin/hdiutil", arguments: ["detach", "-force", dev], timeout: 8)
-        detachMatchingDevices(canonicalImagePath: canonicalImagePath)
+        // Clean up within the reserved cleanup budget so a failed mount never leaves an orphan disk in Disk Utility.
+        _ = try? SystemCommands.run(
+            executable: "/usr/bin/hdiutil",
+            arguments: ["detach", "-force", dev],
+            timeout: min(cleanupRemaining(), 5)
+        )
+        detachMatchingDevices(canonicalImagePath: canonicalImagePath, deadline: overallDeadline, excluding: dev)
         throw DriveError(ETIMEDOUT, "macOS did not mount the ParaAir drive in time. Check that ParaAir file system is turned on in System Settings → General → Login Items & Extensions → File System Extensions.")
         #else
         _ = stateRoot; _ = profile; _ = timeout; _ = fromAppHelper
@@ -92,9 +113,18 @@ enum StandInMount {
         var imagePath: String
     }
 
-    private static func detachMatchingDevices(canonicalImagePath: String) {
-        for existing in attachedImages(matchingImagePath: canonicalImagePath) {
-            _ = try? SystemCommands.run(executable: "/usr/bin/hdiutil", arguments: ["detach", "-force", existing.device], timeout: 8)
+    private static func detachMatchingDevices(canonicalImagePath: String, deadline: Date, excluding alreadyDetached: String? = nil) {
+        let infoBudget = min(max(1, deadline.timeIntervalSinceNow * 0.5), 4)
+        guard Date() < deadline else { return }
+        let matches = attachedImages(matchingImagePath: canonicalImagePath, timeout: infoBudget)
+        for existing in matches where existing.device != alreadyDetached {
+            let remaining = deadline.timeIntervalSinceNow
+            guard remaining > 0.25 else { break }
+            _ = try? SystemCommands.run(
+                executable: "/usr/bin/hdiutil",
+                arguments: ["detach", "-force", existing.device],
+                timeout: max(1, remaining)
+            )
         }
     }
 
@@ -113,8 +143,8 @@ enum StandInMount {
         return entities.compactMap { $0["dev-entry"] as? String }.first
     }
 
-    private static func attachedImages(matchingImagePath canonicalPath: String) -> [AttachedImage] {
-        guard let output = try? SystemCommands.run(executable: "/usr/bin/hdiutil", arguments: ["info", "-plist"], timeout: 8),
+    private static func attachedImages(matchingImagePath canonicalPath: String, timeout: TimeInterval) -> [AttachedImage] {
+        guard let output = try? SystemCommands.run(executable: "/usr/bin/hdiutil", arguments: ["info", "-plist"], timeout: max(1, timeout)),
               output.exitCode == 0,
               let data = output.stdout.data(using: .utf8),
               let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],

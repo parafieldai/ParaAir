@@ -201,8 +201,8 @@ final class MenuModel: ObservableObject {
                                       path: $0.url.resolvingSymlinksInPath().path, isEnabled: $0.isEnabled)
             }
         } else {
-            modules = await Task.detached {
-                MacOS15ExtensionDiscovery.modules(bundleIdentifier: Self.extensionBundleID)
+            modules = try await Task.detached {
+                try MacOS15ExtensionDiscovery.modules(bundleIdentifier: Self.extensionBundleID, timeout: 5)
             }.value
         }
         self?.matchingModuleCount = modules.filter { $0.bundleIdentifier == Self.extensionBundleID }.count
@@ -398,7 +398,9 @@ final class MenuModel: ObservableObject {
             AppLog.mount.notice("sign-out waits: a drive is still connecting")
             return [((try? ProfileStore(root: root).list())?.first?.finderName) ?? root.lastPathComponent]
         }
-        let paths = roots.flatMap { ParaAirVolumes.mountedPaths(fromStateRoot: $0, savedMountPoints: saved[$0.path] ?? []) }
+        let mountSnapshot = (try? await ParaAirCloudBlocking.run { ParaAirVolumes.mountedByStateRootOffMainActor() })
+            ?? ParaAirVolumes.mountedByStateRoot()
+        let paths = roots.flatMap { ParaAirVolumes.mountedPaths(fromStateRoot: $0, savedMountPoints: saved[$0.path] ?? [], in: mountSnapshot) }
         guard !paths.isEmpty else { return [] }
         AppLog.mount.notice("eject for sign-out drives=\(paths.count)")
         let results = await withCheckedContinuation { continuation in
@@ -438,17 +440,20 @@ final class MenuModel: ObservableObject {
         let selected = stateRoot.standardizedFileURL
         let candidates = knownStateRoots().filter { $0 != selected && mountingFolder != $0.path }
         guard !candidates.isEmpty else { return }
-        let mountedRoots = Set(ParaAirVolumes.mountedByStateRoot().compactMap(\.stateRoot))
         let generation = folderCleanupGeneration
         Task {
-            let idle = (try? await ParaAirCloudBlocking.run {
-                candidates.filter { SignedOutFolders.idle($0, accountID: accountID, mountedRoots: mountedRoots) }
-            }) ?? []
+            let idleResult = try? await ParaAirCloudBlocking.run { () -> (idle: [URL], blockMap: [String: String]) in
+                let map = StandInDiskConfig.attachedDeviceStateRoots(timeout: 3)
+                let mountedRoots = Set(ParaAirVolumes.mountedByStateRoot(blockDeviceMap: map).compactMap(\.stateRoot))
+                let idle = candidates.filter { SignedOutFolders.idle($0, accountID: accountID, mountedRoots: mountedRoots) }
+                return (idle, map)
+            }
+            guard let idleResult else { return }
             // A sign-in since may have restored some: skip the lot, and check each again now before removing it (its
             // files waiting to upload can't have grown while it was signed out and unmounted).
             guard generation == folderCleanupGeneration else { return }
-            let mountedNow = Set(ParaAirVolumes.mountedByStateRoot().compactMap(\.stateRoot))
-            for root in idle where root != stateRoot.standardizedFileURL && isKnown(root)
+            let mountedNow = Set(ParaAirVolumes.mountedByStateRoot(blockDeviceMap: idleResult.blockMap).compactMap(\.stateRoot))
+            for root in idleResult.idle where root != stateRoot.standardizedFileURL && isKnown(root)
                 && SignedOutFolders.idle(root, accountID: accountID, mountedRoots: mountedNow, pending: { _, _ in 0 }) {
                 AppLog.lifecycle.notice("forgetting a signed-out folder")
                 forgetKnownFolder(root)

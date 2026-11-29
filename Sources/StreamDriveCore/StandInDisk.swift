@@ -111,9 +111,9 @@ public enum StandInDiskConfig {
         return map
     }
 
-    /// Resolves `/dev/diskN` (the mount source of a macOS 15 stand-in mount) back to its `stateRoot` folder path, or
-    /// nil if the device cannot be matched to an attached `.standin-*.img` image.
-    public static func stateRoot(forDevice device: String) -> String? {
+    /// Queries `hdiutil info -plist` once with a strict timeout and returns `(device: stateRootPath)` pairs for
+    /// attached ParaAir `.standin-*.img` images. Safe to call off the main actor; returns `[:]` on timeout or failure.
+    public static func attachedDeviceStateRoots(timeout: TimeInterval = 3) -> [String: String] {
         #if os(macOS)
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
@@ -122,19 +122,51 @@ public enum StandInDiskConfig {
         let stdout = Pipe()
         process.standardOutput = stdout
         process.standardError = FileHandle.nullDevice
+        let exited = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in exited.signal() }
         do {
             try process.run()
-            let data = stdout.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-            guard process.terminationStatus == 0 else { return nil }
-            let map = parseAttachedStateRoots(hdiutilPlistXML: data)
-            return map[device]
         } catch {
-            return nil
+            return [:]
         }
+        final class OutputBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var bytes = Data()
+            var data: Data { lock.lock(); defer { lock.unlock() }; return bytes }
+            func set(_ value: Data) { lock.lock(); bytes = value; lock.unlock() }
+        }
+        let box = OutputBox()
+        let reader = DispatchGroup()
+        reader.enter()
+        DispatchQueue.global().async {
+            let captured = stdout.fileHandleForReading.readDataToEndOfFile()
+            box.set(captured)
+            reader.leave()
+        }
+        if exited.wait(timeout: .now() + max(0.5, timeout)) == .timedOut {
+            if process.isRunning { process.terminate() }
+            if exited.wait(timeout: .now() + 0.5) == .timedOut, process.isRunning {
+                _ = kill(process.processIdentifier, SIGKILL)
+                _ = exited.wait(timeout: .now() + 0.5)
+            }
+            try? stdout.fileHandleForReading.close()
+            _ = reader.wait(timeout: .now() + 0.5)
+            return [:]
+        }
+        process.waitUntilExit()
+        _ = reader.wait(timeout: .now() + 1)
+        try? stdout.fileHandleForReading.close()
+        guard process.terminationStatus == 0 else { return [:] }
+        return parseAttachedStateRoots(hdiutilPlistXML: box.data)
         #else
-        _ = device
-        return nil
+        _ = timeout
+        return [:]
         #endif
+    }
+
+    /// Resolves `/dev/diskN` (the mount source of a macOS 15 stand-in mount) back to its `stateRoot` folder path, or
+    /// nil if the device cannot be matched to an attached `.standin-*.img` image within `timeout`.
+    public static func stateRoot(forDevice device: String, timeout: TimeInterval = 3) -> String? {
+        attachedDeviceStateRoots(timeout: timeout)[device]
     }
 }

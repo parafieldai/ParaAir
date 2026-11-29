@@ -224,7 +224,9 @@ private func liveExtensionState(appPath: String, bundleID: String?) -> String {
     #endif
     #if os(macOS)
     if ProcessInfo.processInfo.isOperatingSystemAtLeast(StandInDiskConfig.minimumMacOS15) {
-        let modules = MacOS15ExtensionDiscovery.modules(bundleIdentifier: fsBundleID)
+        guard let modules = try? MacOS15ExtensionDiscovery.modules(bundleIdentifier: fsBundleID, timeout: 5) else {
+            return "unknown"
+        }
         switch FinderExtensionState.resolve(modules, bundleIdentifier: fsBundleID, expectedPath: expected) {
         case .enabled: return "enabled"
         case .disabled: return "disabled"

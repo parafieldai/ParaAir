@@ -170,10 +170,10 @@ enum ParaAirVolumes {
     }
 
     /// ParaAir's mounted drives with the state folder each was mounted from: an FSKit mount names it in its source, as a
-    /// file URL (NativeMountOperation.verifyMountedResource) or a plain path; nil when the source names neither. A mount
-    /// point alone doesn't say whose drive it is: after one drive is ejected, another account's drive can take the same
-    /// /Volumes name.
-    static func mountedByStateRoot() -> [(path: String, stateRoot: String?)] {
+    /// file URL (NativeMountOperation.verifyMountedResource) or a plain path; on macOS 15 stand-in mounts (`source` is
+    /// `/dev/diskN`), `blockDeviceMap` supplies a pre-fetched device-to-stateRoot map so the main actor never blocks on
+    /// `hdiutil`.
+    nonisolated static func mountedByStateRoot(blockDeviceMap: [String: String] = [:]) -> [(path: String, stateRoot: String?)] {
         var mounts: UnsafeMutablePointer<statfs>?
         let count = getmntinfo(&mounts, MNT_NOWAIT)
         guard let mounts else { return [] }
@@ -190,15 +190,27 @@ enum ParaAirVolumes {
             let path = withUnsafePointer(to: &entry.f_mntonname) {
                 $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) { String(cString: $0) }
             }
-            result.append((path, SignedOutFolders.stateRoot(fromMountSource: source)))
+            result.append((path, SignedOutFolders.stateRoot(fromMountSource: source, resolveBlockDevice: { blockDeviceMap[$0] })))
         }
         return result
     }
 
+    /// Snapshot of ParaAir mounts resolved off the main actor: queries `hdiutil info -plist` at most once (bounded to
+    /// 3 seconds) and only when a mounted ParaAir volume has a `/dev/diskN` block-device source.
+    nonisolated static func mountedByStateRootOffMainActor() -> [(path: String, stateRoot: String?)] {
+        let initial = mountedByStateRoot()
+        let needsBlockMap = initial.contains { $0.stateRoot == nil }
+        guard needsBlockMap else { return initial }
+        let map = StandInDiskConfig.attachedDeviceStateRoots(timeout: 3)
+        guard !map.isEmpty else { return initial }
+        return mountedByStateRoot(blockDeviceMap: map)
+    }
+
     /// The mount points of drives mounted from `root` (with `savedMountPoints`, its drives' saved mount points, for a
     /// mount whose source doesn't name a folder).
-    static func mountedPaths(fromStateRoot root: URL, savedMountPoints: Set<String>) -> [String] {
-        SignedOutFolders.mounts(of: root, savedMountPoints: savedMountPoints, in: mountedByStateRoot())
+    nonisolated static func mountedPaths(fromStateRoot root: URL, savedMountPoints: Set<String>,
+                                         in snapshot: [(path: String, stateRoot: String?)]? = nil) -> [String] {
+        SignedOutFolders.mounts(of: root, savedMountPoints: savedMountPoints, in: snapshot ?? mountedByStateRoot())
     }
 
     /// Ejects each drive without forcing open files closed; reports each drive's name and result.

@@ -1,4 +1,13 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#elseif os(Windows)
+import ucrt
+#endif
 
 public struct FinderExtensionModule: Equatable, Sendable {
     public let bundleIdentifier: String
@@ -41,7 +50,8 @@ public enum MacOS15ExtensionDiscovery {
     }
 
     public static func modules(bundleIdentifier: String,
-                               home: URL = FileManager.default.homeDirectoryForCurrentUser) -> [FinderExtensionModule] {
+                               home: URL = FileManager.default.homeDirectoryForCurrentUser,
+                               timeout: TimeInterval = 5) throws -> [FinderExtensionModule] {
         #if os(macOS)
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/pluginkit")
@@ -50,21 +60,46 @@ public enum MacOS15ExtensionDiscovery {
         let stdout = Pipe()
         process.standardOutput = stdout
         process.standardError = FileHandle.nullDevice
-        do {
-            try process.run()
-            let data = stdout.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-            guard process.terminationStatus == 0 else { return [] }
-            let text = String(decoding: data, as: UTF8.self)
-            let enabled = isEnabledInSettings(bundleIdentifier: bundleIdentifier, home: home)
-            return parsePluginKitPaths(text, bundleIdentifier: bundleIdentifier).map {
-                FinderExtensionModule(bundleIdentifier: bundleIdentifier, path: $0, isEnabled: enabled)
+        let exited = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in exited.signal() }
+        try process.run()
+        final class OutputBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var bytes = Data()
+            var data: Data { lock.lock(); defer { lock.unlock() }; return bytes }
+            func set(_ value: Data) { lock.lock(); bytes = value; lock.unlock() }
+        }
+        let box = OutputBox()
+        let reader = DispatchGroup()
+        reader.enter()
+        DispatchQueue.global().async {
+            let captured = stdout.fileHandleForReading.readDataToEndOfFile()
+            box.set(captured)
+            reader.leave()
+        }
+        if exited.wait(timeout: .now() + max(0.5, timeout)) == .timedOut {
+            if process.isRunning { process.terminate() }
+            if exited.wait(timeout: .now() + 0.5) == .timedOut, process.isRunning {
+                _ = kill(process.processIdentifier, SIGKILL)
+                _ = exited.wait(timeout: .now() + 0.5)
             }
-        } catch {
-            return []
+            try? stdout.fileHandleForReading.close()
+            _ = reader.wait(timeout: .now() + 0.5)
+            throw DriveError(ETIMEDOUT, "pluginkit extension discovery timed out")
+        }
+        process.waitUntilExit()
+        _ = reader.wait(timeout: .now() + 1)
+        try? stdout.fileHandleForReading.close()
+        guard process.terminationStatus == 0 else {
+            throw DriveError(EIO, "pluginkit extension discovery failed (exit \(process.terminationStatus))")
+        }
+        let text = String(decoding: box.data, as: UTF8.self)
+        let enabled = isEnabledInSettings(bundleIdentifier: bundleIdentifier, home: home)
+        return parsePluginKitPaths(text, bundleIdentifier: bundleIdentifier).map {
+            FinderExtensionModule(bundleIdentifier: bundleIdentifier, path: $0, isEnabled: enabled)
         }
         #else
-        _ = bundleIdentifier; _ = home
+        _ = bundleIdentifier; _ = home; _ = timeout
         return []
         #endif
     }

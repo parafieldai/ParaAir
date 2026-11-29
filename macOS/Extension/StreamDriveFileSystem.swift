@@ -64,7 +64,11 @@ struct StandInDisk {
         guard count > StandInDiskConfig.magic.count,
               let parsed = StandInDiskConfig.parseMarker(Data(buffer.prefix(count))),
               let container = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: StandInDiskConfig.appGroup) else { return nil }
-        stateRoot = container.appendingPathComponent(parsed.state, isDirectory: true)
+        let resolvedContainer = container.resolvingSymlinksInPath().standardizedFileURL.path
+        let prefix = resolvedContainer.hasSuffix("/") ? resolvedContainer : resolvedContainer + "/"
+        let candidate = container.appendingPathComponent(parsed.state, isDirectory: true).resolvingSymlinksInPath().standardizedFileURL
+        guard candidate.path.hasPrefix(prefix) else { return nil }
+        stateRoot = candidate
         profile = parsed.profile
     }
 }
