@@ -328,6 +328,25 @@ final class SharedStateLock {
         defer { release() }
         return try body()
     }
+    /// Runs `body` only when no thread in this or any other process currently holds this lock (shared or exclusive).
+    func tryWithExclusive(_ body: () -> Void) {
+        local.lock(); defer { local.unlock() }
+        guard holders == 0 else { return }
+        #if os(Windows)
+        var overlapped = OVERLAPPED()
+        guard LockFileEx(handle, DWORD(LOCKFILE_EXCLUSIVE_LOCK) | DWORD(LOCKFILE_FAIL_IMMEDIATELY),
+                         0, DWORD.max, DWORD.max, &overlapped) else { return }
+        defer {
+            var rel = OVERLAPPED()
+            _ = UnlockFileEx(handle, 0, DWORD.max, DWORD.max, &rel)
+        }
+        body()
+        #else
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { return }
+        defer { flock(fd, LOCK_UN) }
+        body()
+        #endif
+    }
     private func acquire() throws {
         local.lock(); defer { local.unlock() }
         if holders == 0 {

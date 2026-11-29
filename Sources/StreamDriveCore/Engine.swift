@@ -561,6 +561,7 @@ public final class Engine {
             return try Database(root.appendingPathComponent("state.sqlite3"))
         }
         try lock.withLock { try reconcileBlockSize(); try recoverOrphans(); try trimCache(to: cacheLimit) }
+        reclaimIdleWindowsUploadLocks()
     }
     deinit { prefetchQueue.cancelAllOperations() }
 
@@ -1355,6 +1356,7 @@ public final class Engine {
         }
         if conflictCopies { saveConflictCopies(respectingBackoff: policy.respectsBackoff) }
         try? shareConflictRecords()
+        reclaimIdleWindowsUploadLocks()
         let remaining = try uploads()
         // Storage refused uploads as read-only: learn whether another Mac took the drive.
         if remaining.contains(where: { $0.lastErrno == EROFS }) { _ = try? ownedElsewhere(refresh: true) }
@@ -1569,25 +1571,13 @@ public final class Engine {
         }
         return continues
     }
-    /// The per-path upload lock: `<state>/uploads/<sha256(path)>.lock` on POSIX (unlinked once idle), and a fixed
-    /// 256-stripe pool (`stripe-00.lock`..`stripe-ff.lock`) on Windows so NTFS open-handle delete-pending semantics
-    /// never fail concurrent opens while keeping `<state>/uploads/` strictly bounded to at most 256 lock files.
+    /// The per-path upload lock: `<state>/uploads/<sha256(path)>.lock`. At most
+    /// 1,024 are cached; the cache drops paths that no longer have journals.
     private func uploadLock(for path: String) throws -> StateLock {
-        let digest = SHA256.hash(data: Data(path.utf8))
-        #if os(Windows)
-        let stripe = String(format: "stripe-%02x", digest.first ?? 0)
-        if let cached = memory.withLock({ pathLocks[stripe] }) { return cached }
-        let made = try StateLock(uploadLocks.appendingPathComponent(stripe + ".lock"), replaceable: false)
-        return memory.withLock {
-            if let cached = pathLocks[stripe] { return cached }
-            pathLocks[stripe] = made
-            return made
-        }
-        #else
         if let cached = memory.withLock({ pathLocks[path] }) { return cached }
         let live: Set<String>? = memory.withLock({ pathLocks.count >= 1024 })
             ? Set(try lock.withLock { () -> [Journal] in try db.all("journal") }.map(\.path)) : nil
-        let name = digest.map { String(format: "%02x", $0) }.joined() + ".lock"
+        let name = SHA256.hash(data: Data(path.utf8)).map { String(format: "%02x", $0) }.joined() + ".lock"
         let made = try StateLock(uploadLocks.appendingPathComponent(name), replaceable: true)
         return memory.withLock {
             if let cached = pathLocks[path] { return cached }
@@ -1595,7 +1585,6 @@ public final class Engine {
             if pathLocks.count < 1024 { pathLocks[path] = made }
             return made
         }
-        #endif
     }
     /// After a publication, while still holding the path lock: drop its lock file
     /// and idle record unless a newer write arrived.
@@ -1604,11 +1593,30 @@ public final class Engine {
         guard pending == nil else { return }
         pathLock.removeFileWhileHeld()
         memory.withLock {
-            #if !os(Windows)
             pathLocks[path] = nil
-            #endif
             if let written = lastWrite[path], written <= sealedAt { lastWrite[path] = nil }
         }
+    }
+    /// On Windows (`removeFileWhileHeld` skips unlinking open handles to avoid NTFS delete-pending `EACCES`),
+    /// reclaims unreferenced `.lock` files under an exclusive `upload.lock` using `dwShareMode = 0` +
+    /// `FILE_FLAG_DELETE_ON_CLOSE` so only files with zero open handles across all processes are removed.
+    private func reclaimIdleWindowsUploadLocks() {
+        #if os(Windows)
+        legacyUploadLock.tryWithExclusive {
+            let liveNames: Set<String> = {
+                guard let journals: [Journal] = try? lock.withLock(timeout: 0.2, { try db.all("journal") }) else { return [] }
+                let livePaths = Set(journals.map(\.path))
+                memory.withLock { pathLocks = pathLocks.filter { livePaths.contains($0.key) } }
+                return Set(livePaths.map { p in
+                    SHA256.hash(data: Data(p.utf8)).map { String(format: "%02x", $0) }.joined() + ".lock"
+                })
+            }()
+            guard let entries = try? FileManager.default.contentsOfDirectory(at: uploadLocks, includingPropertiesForKeys: nil) else { return }
+            for entry in entries where entry.pathExtension == "lock" && !liveNames.contains(entry.lastPathComponent) {
+                PlatformFS.unlinkIfUnopened(entry)
+            }
+        }
+        #endif
     }
     private func touched(_ path: String) {
         let uptime = DispatchTime.now().uptimeNanoseconds
