@@ -1,5 +1,5 @@
 # ParaAir Windows CI: builds StreamDriveCore, StreamDriveWinFsp, paraair, and paraair-winfsp
-# on windows-latest with WinFsp 2.x and SQLite3, and runs StreamDriveWinFspTests.
+# on windows-latest with WinFsp 2.2 and SQLite3, and runs StreamDriveWinFspTests.
 #
 # Security model matches .github/workflows/ci.yml:
 # - pull_request + push to main only, contents: read, persist-credentials: false
@@ -37,29 +37,27 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install WinFsp 2.x SDK (Developer feature)
+      - name: Install WinFsp 2.2 SDK (Core + Developer features)
         shell: pwsh
         run: |
-          $url = "https://github.com/winfsp/winfsp/releases/download/v2.0/winfsp-2.0.23075.msi"
+          $url = "https://github.com/winfsp/winfsp/releases/download/v2.2/winfsp-2.2.26323.msi"
           $msi = Join-Path $env:RUNNER_TEMP "winfsp.msi"
+          $log = Join-Path $env:RUNNER_TEMP "winfsp-install.log"
           Invoke-WebRequest -Uri $url -OutFile $msi -UseBasicParsing
-          $proc = Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /qn ADDLOCAL=Core,Developer" -Wait -PassThru
-          if ($proc.ExitCode -ne 0) { throw "WinFsp install failed with exit code $($proc.ExitCode)" }
-          Test-Path "${env:ProgramFiles(x86)}\WinFsp\inc\winfsp\winfsp.h" | Out-Null
+          $proc = Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /qn /norestart INSTALLLEVEL=1000 /l*v `"$log`"" -Wait -PassThru
+          if ($proc.ExitCode -ne 0 -and $proc.ExitCode -ne 3010) {
+            if (Test-Path $log) { Get-Content $log -Tail 80 | Out-Host }
+            throw "WinFsp install failed with exit code $($proc.ExitCode)"
+          }
+          $header = "${env:ProgramFiles(x86)}\WinFsp\inc\winfsp\winfsp.h"
+          if (-not (Test-Path $header)) {
+            throw "WinFsp SDK header missing after install: $header"
+          }
+          Write-Host "WinFsp SDK installed: $header"
 
-      - name: Install Swift 6 toolchain for Windows
-        shell: pwsh
-        run: |
-          if (-not (Get-Command swift -ErrorAction SilentlyContinue)) {
-            winget install --id Swift.Toolchain -e --silent --accept-package-agreements --accept-source-agreements
-          }
-          $swiftBins = @(
-            "${env:LOCALAPPDATA}\Programs\Swift\Toolchains\*\usr\bin",
-            "C:\Library\Developer\Toolchains\*\usr\bin"
-          ) | ForEach-Object { Get-Item $_ -ErrorAction SilentlyContinue } | Select-Object -First 1
-          if ($swiftBins) {
-            "$($swiftBins.FullName)" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          }
+      - uses: swift-actions/setup-swift@7ca6abe6b3b0e8b5421b88be48feee39cbf52c6a # v2.4.0
+        with:
+          swift-version: "6"
 
       - name: Build and test ParaAir for Windows
         shell: pwsh

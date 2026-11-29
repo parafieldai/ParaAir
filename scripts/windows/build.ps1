@@ -63,13 +63,24 @@ if (-not (Test-Path $SqliteHeader) -or -not (Test-Path $SqliteLib)) {
     $SqliteObj = Join-Path $SqliteDir "sqlite3.obj"
     $SqliteC = Join-Path $SrcDir "sqlite3.c"
 
-    $clang = Get-Command clang-cl -ErrorAction SilentlyContinue
-    if ($clang) {
+    $clangCl = Get-Command clang-cl -ErrorAction SilentlyContinue
+    $clang = Get-Command clang -ErrorAction SilentlyContinue
+    $cl = Get-Command cl -ErrorAction SilentlyContinue
+    if ($clangCl) {
         & clang-cl /nologo /O2 /MD /c $SqliteC /Fo"$SqliteObj" /DSQLITE_THREADSAFE=1 /DSQLITE_ENABLE_FTS5=1
         & llvm-lib /nologo /OUT:"$SqliteLib" "$SqliteObj"
-    } else {
+    } elseif ($clang) {
+        & clang -O2 -c $SqliteC -o "$SqliteObj" -DSQLITE_THREADSAFE=1 -DSQLITE_ENABLE_FTS5=1
+        if (Get-Command llvm-lib -ErrorAction SilentlyContinue) {
+            & llvm-lib /nologo /OUT:"$SqliteLib" "$SqliteObj"
+        } else {
+            & llvm-ar rcs "$SqliteLib" "$SqliteObj"
+        }
+    } elseif ($cl) {
         & cl /nologo /O2 /MD /c $SqliteC /Fo"$SqliteObj" /DSQLITE_THREADSAFE=1 /DSQLITE_ENABLE_FTS5=1
         & lib /nologo /OUT:"$SqliteLib" "$SqliteObj"
+    } else {
+        throw "No C compiler (clang-cl, clang, or cl) found on PATH to build sqlite3.lib"
     }
     if ($LASTEXITCODE -ne 0) { throw "Failed to compile sqlite3.lib" }
 }
