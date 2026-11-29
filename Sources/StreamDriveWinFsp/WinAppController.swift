@@ -367,6 +367,10 @@ public final class WinAppController: @unchecked Sendable {
     public static let winFspDownloadURL = URL(string: "https://github.com/winfsp/winfsp/releases/tag/v2.2")!
     public static let accountPortalURL = URL(string: "https://cloud.parafield.ai/account")!
 
+    public static func cleanupForUninstall() {
+        paraair_win_cleanup_uninstall()
+    }
+
     private let lock = NSLock()
     private let workQueue = DispatchQueue(label: "dev.streamdrive.winapp.work", qos: .userInitiated)
     private let defaultStateRoot: URL

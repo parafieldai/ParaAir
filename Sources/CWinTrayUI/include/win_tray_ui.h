@@ -84,6 +84,7 @@ int32_t paraair_win_open_explorer(const char *path_utf8);
 /* Reads/writes HKCU\Software\Microsoft\Windows\CurrentVersion\Run\ParaAir. */
 int32_t paraair_win_get_autostart(void);
 int32_t paraair_win_set_autostart(uint8_t enabled);
+void paraair_win_cleanup_uninstall(void);
 
 #ifdef __cplusplus
 }

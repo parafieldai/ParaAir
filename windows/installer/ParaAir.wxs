@@ -55,14 +55,21 @@
           <RegistryValue Name="Security" Type="string" Value="D:P(A;;RPWPLC;;;WD)" />
         </RegistryKey>
       </Component>
-      <!-- Clean up optional per-user Windows sign-in autostart Run entry on uninstall (HKCU KeyPath satisfies MSI ICE38/ICE57) -->
-      <Component Id="ParaAirAutostartCleanup" Guid="9C231405-6A55-4E6B-8A12-104B3A902105">
-        <RegistryValue Root="HKCU" Key="Software\Parafield\ParaAir" Name="Installed" Type="integer" Value="1" KeyPath="yes" />
-        <RemoveRegistryValue Root="HKCU" Key="Software\Microsoft\Windows\CurrentVersion\Run" Name="ParaAir" Action="removeOnUninstall" />
-      </Component>
       <!-- Bundle all staged Swift & dependency runtime DLLs alongside the executables -->
       <Files Include="$(var.StageDir)\*.dll" />
     </ComponentGroup>
+
+    <!-- Gracefully stop any running tray instance and remove HKCU\...\Run\ParaAir on full uninstall (preserved across upgrades) -->
+    <CustomAction
+      Id="CleanupParaAirOnUninstall"
+      FileRef="ParaAirExe"
+      ExeCommand="--cleanup-uninstall"
+      Execute="immediate"
+      Return="ignore" />
+
+    <InstallExecuteSequence>
+      <Custom Action="CleanupParaAirOnUninstall" After="CostFinalize" Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+    </InstallExecuteSequence>
 
     <Feature Id="MainFeature" Title="ParaAir Streaming Drive" Level="1">
       <ComponentGroupRef Id="ParaAirBinaries" />

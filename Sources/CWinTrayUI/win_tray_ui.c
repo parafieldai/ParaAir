@@ -61,6 +61,7 @@
 static const wchar_t *kWindowClass = L"ParaAirTrayPanelWindow";
 static const wchar_t *kSingleInstanceMutex = L"Local\\ParaAir.WindowsTrayApp";
 static const wchar_t *kShowWindowMessage = L"ParaAir.WindowsTrayApp.Show";
+static const wchar_t *kQuitWindowMessage = L"ParaAir.WindowsTrayApp.Quit";
 static const wchar_t *kRunKeyPath = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 static const wchar_t *kRunValueName = L"ParaAir";
 static const wchar_t *kDriveLetters[6] = { L"Auto", L"P:", L"Q:", L"R:", L"S:", L"Z:" };
@@ -104,6 +105,7 @@ struct paraair_tray_ui {
     HWND btn_quit;
     UINT msg_taskbar_created;
     UINT msg_show_window;
+    UINT msg_quit_window;
     int dpi;
     int suppress_combo_events;
     int quit_requested;
@@ -634,6 +636,10 @@ static LRESULT CALLBACK panel_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 position_panel_window(ui, 0);
                 return 0;
             }
+            if (ui->msg_quit_window != 0 && msg == ui->msg_quit_window) {
+                dispatch_action(ui, PARAAIR_ACTION_QUIT, 0);
+                return 0;
+            }
         }
         break;
     }
@@ -673,6 +679,7 @@ int32_t paraair_tray_run(const paraair_tray_state_t *initial_state,
     ui->hinst = GetModuleHandleW(NULL);
     ui->msg_taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
     ui->msg_show_window = showMsg;
+    ui->msg_quit_window = RegisterWindowMessageW(kQuitWindowMessage);
     ui->dpi = (int)GetDpiForSystem();
     if (ui->dpi <= 0) ui->dpi = 96;
 
@@ -862,6 +869,18 @@ int32_t paraair_win_set_autostart(uint8_t enabled) {
     return status == ERROR_SUCCESS ? 1 : 0;
 }
 
+void paraair_win_cleanup_uninstall(void) {
+    paraair_win_set_autostart(0);
+    UINT quitMsg = RegisterWindowMessageW(kQuitWindowMessage);
+    HWND existing = FindWindowW(kWindowClass, NULL);
+    if (existing && quitMsg != 0) {
+        PostMessageW(existing, quitMsg, 0, 0);
+        for (int i = 0; i < 30 && IsWindow(existing); i++) {
+            Sleep(50);
+        }
+    }
+}
+
 #else /* Non-Windows host stub so SwiftPM builds and unit-tests cleanly on macOS/Linux */
 
 int32_t paraair_tray_run(const paraair_tray_state_t *initial_state,
@@ -896,6 +915,9 @@ int32_t paraair_win_get_autostart(void) {
 int32_t paraair_win_set_autostart(uint8_t enabled) {
     (void)enabled;
     return 0;
+}
+
+void paraair_win_cleanup_uninstall(void) {
 }
 
 #endif
