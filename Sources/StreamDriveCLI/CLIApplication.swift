@@ -103,6 +103,7 @@ final class CLIApplication {
             let text = drives.map { "\($0.id)\t\($0.workspaceId)\t\($0.role)\t\(displayName($0.name))" }.joined(separator: "\n")
             return try render(drives, invocation: invocation, text: text.isEmpty ? "This account has no ParaAir Cloud drives.\n" : text + "\n")
         case .cloudSignIn(let wait):
+            #if os(macOS)
             let app = try installedApp()
             if let account = signedInAccounts(knownRoots(explicit: invocation.stateDirectory)).first {
                 return try render(account, invocation: invocation, text: "Signed in as \(displayName(account.email)).\n")
@@ -118,6 +119,29 @@ final class CLIApplication {
                 }
             }
             throw CLIOutcomeError(outcome: .notSignedIn, message: "Sign-in didn’t finish within \(wait) seconds")
+            #else
+            _ = wait
+            let issuer = ParaAirCloudConfiguration.baseURL(stateRoot: stateRoot, policy: dependencies.cloudPolicy)
+                ?? ParaAirCloudConfiguration.defaultServiceURL
+            final class Box: @unchecked Sendable { var result: Result<ParaAirCloudSignIn.Result, Error>? }
+            let box = Box(), done = DispatchSemaphore(value: 0)
+            let deps = dependencies
+            Task.detached {
+                do {
+                    let res = try await ParaAirCloudSignIn.run(
+                        issuer: issuer, currentStateRoot: stateRoot, policy: deps.cloudPolicy,
+                        vault: deps.cloudVault, configuration: deps.cloudConfiguration
+                    ) { authURL in
+                        try? PlatformBrowser.open(authURL)
+                    }
+                    box.result = .success(res)
+                } catch { box.result = .failure(error) }
+                done.signal()
+            }
+            done.wait()
+            let signedIn = try box.result!.get()
+            return try render(signedIn.account, invocation: invocation, text: "Signed in as \(displayName(signedIn.account.email)).\n")
+            #endif
         case .setupStatus:
             let value = setupStatus(explicit: invocation.stateDirectory)
             return try render(value, invocation: invocation, text: setupStatusText(value))

@@ -356,6 +356,13 @@ final class WinFspVolumeTests: XCTestCase {
     }
 
     func testWinFspCLIParserAndNotice() throws {
+        let signIn = try WinFspCLIParser.parse(["sign-in", "--drive", "drv-123", "--profile", "team", "--no-browser"])
+        XCTAssertEqual(signIn, .signIn(SignInRequest(driveID: "drv-123", profileName: "team", noBrowser: true)))
+
+        let attach = try WinFspCLIParser.parse(["attach", "--drive", "drv-123", "--name", "Team Drive", "--replace"])
+        XCTAssertEqual(attach, .attach(AttachRequest(driveID: "drv-123", name: "Team Drive", replace: true)))
+        XCTAssertThrowsError(try WinFspCLIParser.parse(["attach"]))
+
         let mount = try WinFspCLIParser.parse(["mount", "--profile", "team", "--mount-point", "P:", "--read-only"])
         XCTAssertEqual(mount, .mount(MountRequest(profile: "team", mountPoint: "P:", readOnly: true)))
 

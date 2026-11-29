@@ -20,20 +20,20 @@ ParaAir for Windows reuses the shared Swift `StreamDriveCore` engine (1 MiB/4 Mi
 2. **WinFsp 2.x** installed with both **Core** and **Developer** features from https://winfsp.dev/rel/.
 3. **SQLite3** (automatically fetched and compiled from the official amalgamation by `scripts/windows/build.ps1` unless `-SqliteDir` is provided).
 
-## Building and running on Windows
+## Quick start (pre-built Windows alpha download)
+
+Download `ParaAir-<version>-windows-x64.zip` (portable, includes Swift runtime DLLs) or `ParaAir-<version>-windows-x64.msi` from GitHub Releases (produced by `.github/workflows/windows-release.yml`):
 
 ```powershell
-# Build and run StreamDriveWinFspTests
-pwsh -File scripts/windows/build.ps1 -Configuration debug -Test
+# 1. Install WinFsp 2.2 (winfsp-2.2.26323.msi from https://github.com/winfsp/winfsp/releases/tag/v2.2)
 
-# Stage release portable zip (add -BuildMsi if WiX v4 is installed)
-pwsh -File scripts/windows/package.ps1 -Version 0.2.0
-```
+# 2. Sign in to ParaAir Cloud (opens default browser, saves tokens in Windows Credential Manager)
+paraair-winfsp sign-in
 
-Mount a configured drive:
+# 3. If you have multiple drives, attach one by ID:
+paraair-winfsp attach --drive <drive-id>
 
-```powershell
-# Assign drive letter P: in disk mode
+# 4. Mount your streaming drive (assign drive letter P: in disk mode)
 paraair-winfsp mount --profile my-drive --mount-point P:
 
 # Automatic free drive letter (Z: downward) in network-drive mode
@@ -43,13 +43,23 @@ paraair-winfsp mount --profile my-drive --mount-point * --network --volume-prefi
 paraair-winfsp service --profile my-drive --mount-point P:
 ```
 
-## Service-side prerequisites (`ParaAir/cloud`)
+## Building and running from source on Windows
 
-Before Windows clients connect to production `cloud.parafield.ai` without compatibility overrides:
+```powershell
+# Build and run StreamDriveWinFspTests
+pwsh -File scripts/windows/build.ps1 -Configuration debug -Test
 
-1. **`X-ParaAir-Client` header**: Update `checkClient` in `ParaAir/cloud` (`src/index.ts`) to accept `win/<version>` and `win/dev` alongside `mac/<version>` (with its own version floor). Until deployed, a Windows client can set `PARAAIR_CLOUD_CLIENT_HEADER=none` to omit the header.
-2. **OAuth client ID**: Allow public PKCE client `paraair-windows` alongside `paraair-macos` in `src/auth/tokens.ts` and `src/auth/oauth.ts`. Until deployed, set `PARAAIR_CLOUD_CLIENT_ID=paraair-macos` for staging tests.
-3. **Shared-workspace portable names & timestamps** (recommended before mixed Mac/Windows team writes): Add case-folded sibling uniqueness (`name_fold`) for new team drives and accept optional client modification times on upload commit so Explorer/robocopy preserve timestamps.
+# Stage self-contained portable ZIP + SHA-256 (add -BuildMsi if WiX v4/v5 is installed)
+pwsh -File scripts/windows/package.ps1 -Version 0.1.0-win-alpha.1 -BuildMsi
+```
+
+## Service-side compatibility & follow-ups (`ParaAir/cloud`)
+
+For immediate alpha compatibility with live `https://cloud.parafield.ai`, Windows builds default to `clientID = "paraair-macos"` and omit `X-ParaAir-Client` (both accepted by the live service today). Once `ParaAir/cloud` deploys dedicated Windows support:
+
+1. **`X-ParaAir-Client` header**: Update `checkClient` in `ParaAir/cloud` (`src/index.ts`) to accept `win/<version>` and `win/dev` alongside `mac/<version>` (with its own version floor). Override on Windows with `PARAAIR_CLOUD_CLIENT_HEADER=win/<version>` until made default.
+2. **OAuth client ID**: Allow public PKCE client `paraair-windows` alongside `paraair-macos` in `src/auth/tokens.ts` and `src/auth/oauth.ts`. Override with `PARAAIR_CLOUD_CLIENT_ID=paraair-windows`.
+3. **Shared-workspace portable names & timestamps**: Add case-folded sibling uniqueness (`name_fold`) for new team drives and accept optional client modification times on upload commit so Explorer/robocopy preserve timestamps.
 
 ## WinFsp FLOSS licence compliance
 

@@ -783,3 +783,39 @@ enum PlatformFS {
     }
     #endif
 }
+
+/// Opens an HTTPS (or loopback HTTP) URL in the user's default system browser.
+public enum PlatformBrowser {
+    public static func open(_ url: URL) throws {
+        guard let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http" else {
+            throw DriveError(EINVAL, "Only HTTP(S) URLs can be opened in the browser")
+        }
+        #if os(Windows)
+        let wideOp = Array("open".utf16) + [0]
+        let wideURL = Array(url.absoluteString.utf16) + [0]
+        let result = wideOp.withUnsafeBufferPointer { op in
+            wideURL.withUnsafeBufferPointer { target in
+                ShellExecuteW(nil, op.baseAddress, target.baseAddress, nil, nil, SW_SHOWNORMAL)
+            }
+        }
+        let code = Int(bitPattern: result)
+        guard code > 32 else {
+            throw DriveError(EIO, "Windows couldn't open the default browser (ShellExecute code \(code))")
+        }
+        #elseif os(macOS)
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        process.arguments = [url.absoluteString]
+        try process.run()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else {
+            throw DriveError(EIO, "macOS couldn't open the default browser")
+        }
+        #else
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        process.arguments = ["xdg-open", url.absoluteString]
+        try process.run()
+        #endif
+    }
+}

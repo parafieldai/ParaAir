@@ -56,6 +56,9 @@ public enum ParaAirCloudIssuer {
 }
 
 public enum ParaAirCloudConfiguration {
+    /// Production ParaAir Cloud service origin used on platforms without a macOS Info.plist bundle.
+    public static let defaultServiceURL = URL(string: "https://cloud.parafield.ai")!
+
     /// Platform prefix sent in `X-ParaAir-Client: <platform>/<version>`.
     public static var clientPlatform: String {
         #if os(Windows)
@@ -68,9 +71,9 @@ public enum ParaAirCloudConfiguration {
     }
 
     /// Public OAuth client identifier. On macOS this is always `paraair-macos`. On Windows/Linux
-    /// it defaults to `paraair-windows` / `paraair-linux`, and can be overridden via
-    /// `PARAAIR_CLOUD_CLIENT_ID` when talking to a service deployment that has not enabled those
-    /// client IDs yet.
+    /// it currently defaults to `paraair-macos` for compatibility with live `cloud.parafield.ai`
+    /// until `paraair-windows` / `paraair-linux` are enabled on the service, and can be overridden
+    /// via `PARAAIR_CLOUD_CLIENT_ID`.
     public static var clientID: String {
         #if os(macOS)
         return "paraair-macos"
@@ -80,17 +83,15 @@ public enum ParaAirCloudConfiguration {
            override.range(of: "^[a-z0-9-]+$", options: .regularExpression) != nil {
             return override
         }
-        #if os(Windows)
-        return "paraair-windows"
-        #else
-        return "paraair-linux"
-        #endif
+        return "paraair-macos"
         #endif
     }
 
-    /// Full `X-ParaAir-Client` header value (`mac/<version>`, `win/<version>`, or `linux/<version>`).
-    /// Returns nil when `PARAAIR_CLOUD_CLIENT_HEADER=none` on non-macOS hosts (compatibility with
-    /// services whose `checkClient` accepts only `mac/` or an omitted header).
+    /// Full `X-ParaAir-Client` header value. On macOS this is `mac/<version>`. On Windows/Linux
+    /// it is omitted by default until `cloud.parafield.ai` accepts `win/` and `linux/` headers
+    /// (live `checkClient` permits an absent header and rejects unknown prefixes with 400).
+    /// Set `PARAAIR_CLOUD_CLIENT_HEADER=win/<version>` when testing against a service build that
+    /// supports Windows client version floors.
     public static var clientHeader: String? {
         #if os(macOS)
         return "\(clientPlatform)/\(clientVersion)"
@@ -99,7 +100,7 @@ public enum ParaAirCloudConfiguration {
             if override.lowercased() == "none" || override.isEmpty { return nil }
             return override
         }
-        return "\(clientPlatform)/\(clientVersion)"
+        return nil
         #endif
     }
 
@@ -144,13 +145,25 @@ public enum ParaAirCloudConfiguration {
 
     /// The developer override `<stateRoot>/paraair-cloud-service.json` is read only
     /// when the policy allows loopback HTTP; otherwise Info.plist `ParaAirCloudBaseURL`;
-    /// otherwise nil, meaning ParaAir Cloud is not available in this build.
+    /// on Windows and Linux (which have no Info.plist bundle), falls back to `PARAAIR_CLOUD_BASE_URL`
+    /// and then `defaultServiceURL` (`https://cloud.parafield.ai`).
     public static func baseURL(stateRoot: URL, policy: ParaAirCloudTransportPolicy = .current,
                                info: [String: Any] = Bundle.main.infoDictionary ?? [:]) -> URL? {
         if policy.allowsLoopbackHTTP, let override = developerBaseURL(stateRoot: stateRoot, policy: policy) { return override }
-        guard let value = info["ParaAirCloudBaseURL"] as? String, let url = try? ParaAirCloudIssuer.validate(value),
-              (try? policy.validate(url)) != nil else { return nil }
-        return url
+        if let value = info["ParaAirCloudBaseURL"] as? String, let url = try? ParaAirCloudIssuer.validate(value),
+           (try? policy.validate(url)) != nil {
+            return url
+        }
+        #if !os(macOS)
+        if let envValue = ProcessInfo.processInfo.environment["PARAAIR_CLOUD_BASE_URL"],
+           let url = try? ParaAirCloudIssuer.validate(envValue),
+           (try? policy.validate(url)) != nil {
+            return url
+        }
+        return defaultServiceURL
+        #else
+        return nil
+        #endif
     }
 
     public static func saveDeveloperBaseURL(_ url: URL, stateRoot: URL, policy: ParaAirCloudTransportPolicy) throws {

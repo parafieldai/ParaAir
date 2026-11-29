@@ -20,6 +20,7 @@ coreLinkerSettings += [
     .linkedLibrary("advapi32"),
     .linkedLibrary("bcrypt"),
     .linkedLibrary("crypt32"),
+    .linkedLibrary("shell32"),
     .linkedLibrary("ws2_32"),
     .linkedLibrary("sqlite3")
 ]

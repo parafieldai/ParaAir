@@ -3,12 +3,57 @@ import StreamDriveCore
 import StreamDriveWinFsp
 
 public enum WinFspCLICommand: Equatable, Sendable {
+    case signIn(SignInRequest)
+    case attach(AttachRequest)
     case mount(MountRequest)
     case service(MountRequest, serviceName: String)
     case status(stateDir: String?, json: Bool)
     case notice
     case version
     case help
+}
+
+public struct SignInRequest: Equatable, Sendable {
+    public var issuer: String?
+    public var stateDir: String?
+    public var driveID: String?
+    public var profileName: String?
+    public var noBrowser: Bool
+
+    public init(issuer: String? = nil,
+                stateDir: String? = nil,
+                driveID: String? = nil,
+                profileName: String? = nil,
+                noBrowser: Bool = false) {
+        self.issuer = issuer
+        self.stateDir = stateDir
+        self.driveID = driveID
+        self.profileName = profileName
+        self.noBrowser = noBrowser
+    }
+}
+
+public struct AttachRequest: Equatable, Sendable {
+    public var driveID: String
+    public var name: String?
+    public var profileName: String?
+    public var accountID: String?
+    public var stateDir: String?
+    public var replace: Bool
+
+    public init(driveID: String,
+                name: String? = nil,
+                profileName: String? = nil,
+                accountID: String? = nil,
+                stateDir: String? = nil,
+                replace: Bool = false) {
+        self.driveID = driveID
+        self.name = name
+        self.profileName = profileName
+        self.accountID = accountID
+        self.stateDir = stateDir
+        self.replace = replace
+    }
 }
 
 public struct MountRequest: Equatable, Sendable {
@@ -54,6 +99,10 @@ public enum WinFspCLIParser {
             return .version
         case "notice", "license":
             return .notice
+        case "sign-in", "login":
+            return .signIn(try parseSignInRequest(rest))
+        case "attach":
+            return .attach(try parseAttachRequest(rest))
         case "status":
             var stateDir: String?
             var json = false
@@ -81,6 +130,75 @@ public enum WinFspCLIParser {
         default:
             throw WinFspCLIUsageError("Unknown command '\(first)'. Run 'paraair-winfsp help' for usage.")
         }
+    }
+
+    private static func parseSignInRequest(_ args: [String]) throws -> SignInRequest {
+        var req = SignInRequest()
+        var i = 0
+        while i < args.count {
+            let arg = args[i]
+            func nextValue(_ flag: String) throws -> String {
+                i += 1
+                guard i < args.count else { throw WinFspCLIUsageError("\(flag) requires a value") }
+                return args[i]
+            }
+            switch arg {
+            case "--issuer":
+                req.issuer = try nextValue(arg)
+            case "--state-dir":
+                req.stateDir = try nextValue(arg)
+            case "--drive":
+                req.driveID = try nextValue(arg)
+            case "--profile", "-p":
+                req.profileName = try nextValue(arg)
+            case "--no-browser":
+                req.noBrowser = true
+            default:
+                throw WinFspCLIUsageError("Unknown sign-in option: \(arg)")
+            }
+            i += 1
+        }
+        return req
+    }
+
+    private static func parseAttachRequest(_ args: [String]) throws -> AttachRequest {
+        var driveID: String?
+        var name: String?
+        var profileName: String?
+        var accountID: String?
+        var stateDir: String?
+        var replace = false
+        var i = 0
+        while i < args.count {
+            let arg = args[i]
+            func nextValue(_ flag: String) throws -> String {
+                i += 1
+                guard i < args.count else { throw WinFspCLIUsageError("\(flag) requires a value") }
+                return args[i]
+            }
+            switch arg {
+            case "--drive":
+                driveID = try nextValue(arg)
+            case "--name":
+                name = try nextValue(arg)
+            case "--profile", "-p":
+                profileName = try nextValue(arg)
+            case "--account":
+                accountID = try nextValue(arg)
+            case "--state-dir":
+                stateDir = try nextValue(arg)
+            case "--replace":
+                replace = true
+            default:
+                throw WinFspCLIUsageError("Unknown attach option: \(arg)")
+            }
+            i += 1
+        }
+        guard let driveID, !driveID.isEmpty else {
+            throw WinFspCLIUsageError("--drive <drive-id> is required")
+        }
+        return AttachRequest(driveID: driveID, name: name, profileName: profileName,
+                             accountID: accountID, stateDir: stateDir, replace: replace)
     }
 
     private static func parseMountRequest(_ args: [String], allowServiceName: Bool) throws -> (request: MountRequest, serviceName: String?) {
@@ -141,7 +259,7 @@ public enum WinFspCLIParser {
                              networkDrive: networkDrive, threadCount: threadCount), serviceName)
     }
 
-    /// Validates a Windows mount point: either a drive letter (`P:` or `P:\`) or an absolute path.
+    /// Validates a Windows mount point: either a drive letter (`P:` or `P:\`), an absolute path, or `*`.
     public static func validateMountPoint(_ value: String) throws {
         guard !value.isEmpty, !value.contains("\0") else {
             throw WinFspCLIUsageError("Invalid mount point")
@@ -173,9 +291,13 @@ public enum WinFspCLI {
     public static let helpText = """
     Usage: paraair-winfsp <command> [options]
 
-    Mount a ParaAir Cloud streaming drive on Windows using WinFsp.
+    Sign in to ParaAir Cloud and mount streaming drives on Windows using WinFsp.
 
     Commands:
+      sign-in  [--issuer <https://cloud.parafield.ai>] [--drive <id>]
+               [--profile <name>] [--state-dir <path>] [--no-browser]
+      attach   --drive <id> [--name <display-name>] [--profile <name>]
+               [--account <id>] [--state-dir <path>] [--replace]
       mount    --profile <name> [--mount-point <P:>] [--state-dir <path>]
                [--read-only] [--network] [--volume-prefix <\\paraair\\drive>]
                [--threads <N>]
@@ -202,6 +324,10 @@ public enum WinFspCLI {
             return WinFspCLIOutput(stdout: WinFspLicenseNotice.text + "\n")
         case .status(let stateDir, let asJSON):
             return runStatus(stateDir: stateDir, asJSON: asJSON, environment: environment)
+        case .signIn(let request):
+            return runSignIn(request, environment: environment)
+        case .attach(let request):
+            return runAttach(request, environment: environment)
         case .mount(let request):
             return runMount(request, serviceName: "ParaAir", environment: environment)
         case .service(let request, let serviceName):
@@ -240,6 +366,132 @@ public enum WinFspCLI {
             "Profiles: \(profiles.isEmpty ? "(none)" : profiles.joined(separator: ", "))"
         ]
         return WinFspCLIOutput(stdout: lines.joined(separator: "\n") + "\n")
+    }
+
+    private static func runSignIn(_ request: SignInRequest, environment: [String: String]) -> WinFspCLIOutput {
+        let root = ProfileStore.resolveRoot(explicit: request.stateDir, environment: environment)
+        let policy = ParaAirCloudTransportPolicy.current
+        let issuerURL: URL
+        do {
+            if let raw = request.issuer {
+                issuerURL = try ParaAirCloudIssuer.validate(raw)
+            } else if let configured = ParaAirCloudConfiguration.baseURL(stateRoot: root, policy: policy) {
+                issuerURL = configured
+            } else {
+                issuerURL = ParaAirCloudConfiguration.defaultServiceURL
+            }
+        } catch {
+            return WinFspCLIOutput(stderr: "paraair-winfsp: \(error.localizedDescription)\n", exitCode: 1)
+        }
+
+        final class Box: @unchecked Sendable { var result: Result<ParaAirCloudSignIn.Result, Error>? }
+        let box = Box()
+        let done = DispatchSemaphore(value: 0)
+        let noBrowser = request.noBrowser
+
+        Task.detached {
+            do {
+                let signedIn = try await ParaAirCloudSignIn.run(
+                    issuer: issuerURL,
+                    currentStateRoot: root,
+                    policy: policy
+                ) { authURL in
+                    let line = "Open this URL to sign in to ParaAir Cloud:\n\(authURL.absoluteString)\n"
+                    FileHandle.standardOutput.write(Data(line.utf8))
+                    if !noBrowser {
+                        try? PlatformBrowser.open(authURL)
+                    }
+                }
+                box.result = .success(signedIn)
+            } catch {
+                box.result = .failure(error)
+            }
+            done.signal()
+        }
+        done.wait()
+
+        guard let outcome = box.result else {
+            return WinFspCLIOutput(stderr: "paraair-winfsp: Sign-in did not complete\n", exitCode: 1)
+        }
+        switch outcome {
+        case .failure(let error):
+            return WinFspCLIOutput(stderr: "paraair-winfsp: \(error.localizedDescription)\n", exitCode: 1)
+        case .success(let signedIn):
+            var lines: [String] = [
+                "Signed in as \(signedIn.account.email) (account \(signedIn.account.id)).",
+                "State folder: \(signedIn.stateRoot.path)"
+            ]
+            let chosenDrive: ParaAirCloudDrive?
+            if let wanted = request.driveID {
+                chosenDrive = signedIn.drives.first { $0.id == wanted }
+            } else if signedIn.drives.count == 1 {
+                chosenDrive = signedIn.drives.first
+            } else {
+                chosenDrive = nil
+            }
+            if let drive = chosenDrive {
+                do {
+                    let profile = try CloudDriveSetup.attach(
+                        driveID: drive.id,
+                        finderName: drive.name,
+                        name: request.profileName,
+                        accountID: signedIn.account.id,
+                        stateRoot: signedIn.stateRoot,
+                        replace: true
+                    )
+                    lines.append("Attached drive '\(drive.name)' as profile '\(profile.name)'.")
+                    lines.append("Mount it with:")
+                    lines.append("  paraair-winfsp mount --profile \(profile.name) --mount-point P: --state-dir \"\(signedIn.stateRoot.path)\"")
+                } catch {
+                    lines.append("Signed in, but could not auto-attach drive '\(drive.name)': \(error.localizedDescription)")
+                }
+            } else if signedIn.drives.isEmpty {
+                lines.append("No drives found yet. Create a drive at https://cloud.parafield.ai/account, then run 'paraair-winfsp attach --drive <id>'.")
+            } else {
+                lines.append("Available drives:")
+                for drive in signedIn.drives {
+                    lines.append("  \(drive.id)  \(drive.name) (\(drive.role))")
+                }
+                lines.append("Attach a drive with:")
+                lines.append("  paraair-winfsp attach --drive <id> --state-dir \"\(signedIn.stateRoot.path)\"")
+            }
+            return WinFspCLIOutput(stdout: lines.joined(separator: "\n") + "\n")
+        }
+    }
+
+    private static func runAttach(_ request: AttachRequest, environment: [String: String]) -> WinFspCLIOutput {
+        let root = ProfileStore.resolveRoot(explicit: request.stateDir, environment: environment)
+        let accounts = CloudAccountStore(root: root).list().accounts.filter { $0.state == .signedIn }
+        let account: CloudAccount
+        if let wantedID = request.accountID {
+            guard let found = accounts.first(where: { $0.id == wantedID }) else {
+                return WinFspCLIOutput(stderr: "paraair-winfsp: Signed-in account '\(wantedID)' not found in \(root.path)\n", exitCode: 1)
+            }
+            account = found
+        } else if let first = accounts.first {
+            account = first
+        } else {
+            return WinFspCLIOutput(stderr: "paraair-winfsp: No signed-in ParaAir Cloud account in \(root.path). Run 'paraair-winfsp sign-in' first.\n", exitCode: 1)
+        }
+        do {
+            let displayName = request.name ?? CloudDriveSetup.defaultFinderName
+            let profile = try CloudDriveSetup.attach(
+                driveID: request.driveID,
+                finderName: displayName,
+                name: request.profileName,
+                accountID: account.id,
+                stateRoot: root,
+                replace: request.replace
+            )
+            let lines = [
+                "Attached drive \(request.driveID) as profile '\(profile.name)'.",
+                "Mount it with:",
+                "  paraair-winfsp mount --profile \(profile.name) --mount-point P: --state-dir \"\(root.path)\""
+            ]
+            return WinFspCLIOutput(stdout: lines.joined(separator: "\n") + "\n")
+        } catch {
+            return WinFspCLIOutput(stderr: "paraair-winfsp: \(error.localizedDescription)\n", exitCode: 1)
+        }
     }
 
     private static func runMount(_ request: MountRequest,
