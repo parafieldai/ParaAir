@@ -44,7 +44,7 @@ struct UISnapshots {
         where ["1-first-run", "3-turn-on", "5-connected", "6-connected-sign-in", "10-cloud-quota-blocked", "11-cloud-signed-out",
                "14-cloud-past-due", "15-cloud-read-only", "16-cloud-pending-deletion", "17-owned-elsewhere",
                "19-uploads-failing", "20-conflicts", "22-cloud-no-storage", "26-drives-one-needs-sign-in", "28-drives-all-blocked",
-               "29-drives-connecting", "31-drives-switch-off", "38-cloud-update-required", "39-drives-update-required"].contains(name) {
+               "29-drives-connecting", "31-drives-switch-off", "38-cloud-update-required", "39-drives-update-required", "41-cloud-start-trial"].contains(name) {
             let view = MenuBarPanel(input: input, details: details(for: input),
                                     connectAutomatically: .constant(true), actions: HomeActions())
             // Dark too for the states people see most: the menu bar panel follows the system appearance.
@@ -391,6 +391,9 @@ struct UISnapshots {
         noStorage.uploadActivity = nil
         noStorage.cloudUsage = CloudUsage(workspace: fixtureMe(stored: 0, retained: 0, transfer: 0, billing: billingUnpaid, unpaid: true).workspaces.first,
                                           state: .loaded, planChoiceAvailable: true)
+        // Setup for a new drive with no storage yet: it waits to go into Finder and offers the trial (owner 2026-11-29).
+        var startTrial = noStorage
+        startTrial.mounted = false
         var trial = cloudReady
         trial.uploadActivity = nil
         trial.cloudUsage = CloudUsage(workspace: fixtureMe(stored: 18_000_000_000, billing: billingTrial).workspaces.first, state: .loaded)
@@ -457,7 +460,7 @@ struct UISnapshots {
                 ("31-drives-switch-off", switchOffSeveral), ("32-drives-cloud-read-only", readOnlyListed),
                 ("36-couldnt-connect", couldntConnect), ("37-allow-login-items", allowLoginItems),
                 ("38-cloud-update-required", updateRequired), ("39-drives-update-required", updateRequiredListed),
-                ("40-cloud-update-required-off", updateRequiredOff)]
+                ("40-cloud-update-required-off", updateRequiredOff), ("41-cloud-start-trial", startTrial)]
     }()
 
     /// Drives of other state folders (folders of their own under Cloud Drives, and an older one kept for login).
@@ -1807,6 +1810,25 @@ struct UISnapshots {
 
         // The home window carries the billing notice for ParaAir Cloud only; the menu bar panel shows it first.
         let scenarios = Dictionary(uniqueKeysWithValues: homeScenarios)
+        let startTrial = HomePresentation.make(scenarios["41-cloud-start-trial"]!)
+        expect(startTrial.status.title == "Start your free trial" && startTrial.primary == .init(action: .choosePlan, title: "Start Free Trial…")
+               && startTrial.status.detail.contains("Start your 7-day free trial to give it storage, and ParaAir puts it in Finder.")
+               && !startTrial.notices.contains { $0.id == "billing" },
+               "a new drive with no storage offers the trial before it goes into Finder without duplicating the billing notice: \(startTrial.status.title)")
+        var checkingPlan = scenarios["41-cloud-start-trial"]!
+        checkingPlan.cloudUsage = CloudUsage(workspace: nil, state: .loading)
+        expect(HomePresentation.make(checkingPlan).status.title == "Checking plan and usage…", "an unmounted cloud drive waits for /v1/me")
+        var listedTrial = scenarios["41-cloud-start-trial"]!
+        listedTrial.otherDrives = [fixtureParaOS]
+        let listedTrialHome = HomePresentation.make(listedTrial)
+        let selectedTrialRow = listedTrialHome.drives.first { $0.id == HomePresentation.selectedDriveID }
+        expect(selectedTrialRow?.action == .choosePlan && selectedTrialRow?.actionTitle == "Start Free Trial…"
+               && selectedTrialRow?.stateTitle == CloudUsagePresentation.noStorage,
+               "in a multi-drive list, an unmounted unpaid drive offers Start Free Trial… instead of Connect")
+        var memberDrive = scenarios["41-cloud-start-trial"]!
+        memberDrive.cloudUsage = CloudUsage(workspace: fixtureMe(stored: 0, retained: 0, transfer: 0, billing: ParaAirCloudBilling(provider: .stripe, status: .none),
+                                                                 kind: "team", role: "member", unpaid: true).workspaces.first, state: .loaded)
+        expect(HomePresentation.make(memberDrive).status.title != "Start your free trial", "a member who can't buy isn't offered the trial")
         let noStorage = HomePresentation.make(scenarios["22-cloud-no-storage"]!)
         expect(noStorage.status.title == "Connected, no storage yet" && noStorage.primary == .init(action: .choosePlan, title: "Start Free Trial…"),
                "a drive with no storage yet leads with the free trial")
