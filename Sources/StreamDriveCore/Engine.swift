@@ -93,10 +93,16 @@ public struct EngineTuning: Sendable, Equatable {
     /// change this Mac makes, and every change the change feed names (applyRemoteChanges), drops saved listings at once,
     /// so this is only a safety net for changes no feed reported.
     public var listingLifetimeNanoseconds: Int64
+    /// How many small changes a pass that uploads side by side (UploadPolicy.uploadsSideBySide) sends at once.
+    public var uploadLanes: Int
+    /// The storage changes a minute (a file's upload counts two, its reserve and its commit; a mkdir, rename or removal
+    /// one) up to which such a pass starts uploads; nil: no limit. What this Mac sent in the last minute counts.
+    public var changesPerMinute: Int?
     public init(readahead: ReadaheadPolicy = .disabled, metadataLifetimeNanoseconds: Int64 = 1_000_000_000,
-                listingLifetimeNanoseconds: Int64 = 0) {
+                listingLifetimeNanoseconds: Int64 = 0, uploadLanes: Int = 1, changesPerMinute: Int? = nil) {
         self.readahead = readahead; self.metadataLifetimeNanoseconds = metadataLifetimeNanoseconds
         self.listingLifetimeNanoseconds = listingLifetimeNanoseconds
+        self.uploadLanes = uploadLanes; self.changesPerMinute = changesPerMinute
     }
     public static let byo = EngineTuning()
     /// ParaAir Cloud has a change feed the app follows (when the drive's change stream says a change committed; while the
@@ -106,8 +112,13 @@ public struct EngineTuning: Sendable, Equatable {
     /// only bounds how stale a listing can get if the feed stops (the app quit, the network is down). Both lifetimes
     /// match: a reused listing doesn't refresh its files' details, and a shorter detail lifetime would send every stat
     /// of a walk to storage.
+    ///
+    /// Background uploads of small files go four at a time: one at a time, a file's reserve, chunk and commit requests
+    /// left about 0.4 files a second end to end (2026-11-28). ParaAir Cloud takes 600 changes a minute from each person,
+    /// across their Macs (429 `rate_limited` past it), so background passes stop at 480 and leave the rest for what
+    /// someone does at once.
     public static let paraairCloud = EngineTuning(readahead: .standard, metadataLifetimeNanoseconds: 120_000_000_000,
-                                                  listingLifetimeNanoseconds: 120_000_000_000)
+                                                  listingLifetimeNanoseconds: 120_000_000_000, uploadLanes: 4, changesPerMinute: 480)
 }
 
 /// Which pending files one flush may publish. `.background` uploads only files that
@@ -123,15 +134,20 @@ public struct UploadPolicy: Sendable, Equatable {
     /// While storage looks unreachable, upload nothing until a probe (at most every 15 s) reaches it. Defaults to
     /// `respectsBackoff`.
     public var waitsWhileOffline: Bool
+    /// Small changes upload side by side (EngineTuning.uploadLanes at once), within the drive's change budget
+    /// (EngineTuning.changesPerMinute), unless the journal is under pressure. Only the background pass: an explicit
+    /// flush or sync goes one file at a time, as before.
+    public var uploadsSideBySide: Bool
     public init(closedIdleNanoseconds: Int64, openIdleNanoseconds: Int64, pressureFraction: Double, respectsBackoff: Bool,
-                waitsWhileOffline: Bool? = nil) {
+                waitsWhileOffline: Bool? = nil, uploadsSideBySide: Bool = false) {
         self.closedIdleNanoseconds = closedIdleNanoseconds; self.openIdleNanoseconds = openIdleNanoseconds
         self.pressureFraction = pressureFraction; self.respectsBackoff = respectsBackoff
         self.waitsWhileOffline = waitsWhileOffline ?? respectsBackoff
+        self.uploadsSideBySide = uploadsSideBySide
     }
     public static let immediate = UploadPolicy(closedIdleNanoseconds: 0, openIdleNanoseconds: 0, pressureFraction: 0, respectsBackoff: false)
     public static let background = UploadPolicy(closedIdleNanoseconds: 2_000_000_000, openIdleNanoseconds: 30_000_000_000,
-                                               pressureFraction: 0.5, respectsBackoff: true)
+                                               pressureFraction: 0.5, respectsBackoff: true, uploadsSideBySide: true)
     /// For a volume sync (FSKit `synchronize`), which macOS also sends on its own every so often: a file whose uploads keep
     /// failing waits for its retry instead of being sent again on every sync. Everything else is tried now, as before.
     public static let sync = UploadPolicy(closedIdleNanoseconds: 0, openIdleNanoseconds: 0, pressureFraction: 0, respectsBackoff: true,
@@ -429,6 +445,12 @@ public final class Engine {
     private var offline = false
     /// Namespace changes noted since the last pruning of old notes (noteNamespaceChange). Under the state lock.
     private var changesSincePrune = 0
+    /// Storage changes this engine sent in the last minute (uptime, count), for `tuning.changesPerMinute`. Guarded by `memory`.
+    private var recentChanges: [(at: UInt64, count: Int)] = []
+    /// Where small changes upload side by side (uploadSideBySide).
+    private let uploadLaneQueue = DispatchQueue(label: "dev.streamdrive.engine.uploads", qos: .utility, attributes: .concurrent)
+    /// A change up to this size uploads beside others in a background pass: one chunk of ParaAir Cloud's.
+    static let smallUploadBytes: Int64 = 4 << 20
     private let tuning: EngineTuning
     private var metadataLifetime: Int64 { tuning.metadataLifetimeNanoseconds }
     // Guarded by `memory`.
@@ -937,6 +959,7 @@ public final class Engine {
             return entry
         case .directory(let fence, let started):
             defer { endFence(fence) }
+            noteStorageChanges(1)
             let entry: FileEntry
             do { entry = try backend.createDirectory(path) }
             catch let error as DriveError where error.code == EEXIST {
@@ -1173,9 +1196,13 @@ public final class Engine {
         }
         if pressure { eligible.sort { $0.item.pendingLength > $1.item.pendingLength } }
         else { eligible.sort { $0.item.modified < $1.item.modified } }
-        for candidate in eligible {
-            if isClosed { break }
-            do { try syncOne(candidate.item.path, modifiedNoLaterThan: candidate.cutoff) } catch {}
+        if policy.uploadsSideBySide, !pressure, tuning.uploadLanes > 1 || tuning.changesPerMinute != nil {
+            uploadSideBySide(eligible.map { ($0.item.path, $0.cutoff, $0.item.pendingLength) })
+        } else {
+            for candidate in eligible {
+                if isClosed { break }
+                do { try syncOne(candidate.item.path, modifiedNoLaterThan: candidate.cutoff) } catch {}
+            }
         }
         if conflictCopies { saveConflictCopies(respectingBackoff: policy.respectsBackoff) }
         try? shareConflictRecords()
@@ -1183,6 +1210,54 @@ public final class Engine {
         // Storage refused uploads as read-only: learn whether another Mac took the drive.
         if remaining.contains(where: { $0.lastErrno == EROFS }) { _ = try? ownedElsewhere(refresh: true) }
         return remaining
+    }
+    /// A background pass on storage that takes several uploads at once: changes up to `smallUploadBytes` upload up to
+    /// `tuning.uploadLanes` at a time, oldest first; a larger one goes alone once those before it are done. The pass
+    /// stops starting uploads when this Mac's change budget for the minute is spent or storage asks it to slow down
+    /// (EAGAIN: `rate_limited`, `too_many_uploads`); the next pass, a second later, goes on. Each file keeps its own
+    /// retry backoff, as before.
+    private func uploadSideBySide(_ eligible: [(path: String, cutoff: Int64, length: Int64)]) {
+        final class SlowDown: @unchecked Sendable {
+            private let lock = NSLock(); private var asked = false
+            func ask() { lock.withLock { asked = true } }
+            var wasAsked: Bool { lock.withLock { asked } }
+        }
+        let lanes = DispatchSemaphore(value: max(1, tuning.uploadLanes)), running = DispatchGroup(), slowDown = SlowDown()
+        func upload(_ path: String, _ cutoff: Int64) {
+            do { try syncOne(path, modifiedNoLaterThan: cutoff) }
+            catch let error as DriveError where error.code == EAGAIN { slowDown.ask() }
+            catch {}
+        }
+        for candidate in eligible {
+            let small = candidate.length <= Self.smallUploadBytes
+            if small { lanes.wait() } else { running.wait() }
+            guard !isClosed, !slowDown.wasAsked, changeBudgetAllows(2) else {
+                if small { lanes.signal() }
+                break
+            }
+            guard small else { upload(candidate.path, candidate.cutoff); continue }
+            running.enter()
+            uploadLaneQueue.async {
+                defer { lanes.signal(); running.leave() }
+                upload(candidate.path, candidate.cutoff)
+            }
+        }
+        running.wait()
+    }
+    /// Counts `count` changes sent to storage now against `tuning.changesPerMinute`.
+    private func noteStorageChanges(_ count: Int) {
+        guard tuning.changesPerMinute != nil else { return }
+        let uptime = DispatchTime.now().uptimeNanoseconds
+        memory.withLock { recentChanges.append((uptime, count)) }
+    }
+    /// Whether `count` more changes fit in this minute's budget (`tuning.changesPerMinute`).
+    private func changeBudgetAllows(_ count: Int) -> Bool {
+        guard let limit = tuning.changesPerMinute else { return true }
+        let uptime = DispatchTime.now().uptimeNanoseconds
+        return memory.withLock {
+            recentChanges.removeAll { uptime &- $0.at >= 60_000_000_000 }
+            return recentChanges.reduce(0) { $0 + $1.count } + count <= limit
+        }
     }
     /// Makes room in a full journal by uploading one part of the largest change (waiting first for an upload of it in
     /// flight), so a writer waits for about one part's upload rather than everything pending.
@@ -1252,6 +1327,8 @@ public final class Engine {
                                 finalSize: pending.size, baseVisibleSize: pending.baseVisibleSize, mode: pending.mode,
                                 extents: pending.segments.map { WriteExtent(offset: $0.offset, length: $0.length, blobURL: journal.appendingPathComponent($0.blob)) })
         baselineTraffic(publisher)
+        // A reserve and a commit.
+        noteStorageChanges(2)
         do {
             let published: FileEntry
             do { published = try publisher.commit(commit); recordTraffic(on: publisher) }
@@ -1395,6 +1472,7 @@ public final class Engine {
             return try beginFence([from, to])
         } }
         defer { endFence(fence) }
+        noteStorageChanges(1)
         let moved = try backend.moveReturningEntry(from, to: to)
         try lock.withLock {
             noteIndexChange()
@@ -1438,6 +1516,7 @@ public final class Engine {
             return try beginFence([path])
         } }
         defer { endFence(fence) }
+        noteStorageChanges(1)
         do { try backend.remove(path, directory: directory) }
         catch let error as DriveError where directory && error.code == ENOTEMPTY {
             // Earlier versions stored housekeeping files. They are hidden now, but

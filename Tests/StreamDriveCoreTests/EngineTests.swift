@@ -1722,4 +1722,77 @@ final class EngineTests: XCTestCase {
         let left: [Fence] = try Database(state.appendingPathComponent("state.sqlite3")).all("nsbusy")
         XCTAssertTrue(left.isEmpty, "the stale fence was kept")
     }
+
+    // MARK: Background uploads side by side (2026-11-29)
+
+    private func sideBySideEngine(lanes: Int, changesPerMinute: Int? = nil) throws -> Engine {
+        try Engine(backend: backend, stateDirectory: state, cacheLimitBytes: 65536, minFreeBytes: 0, blockSize: 4096,
+                   maxJournalBytes: 64 << 20, tuning: EngineTuning(uploadLanes: lanes, changesPerMinute: changesPerMinute))
+    }
+    /// The background pass's choice of files, without waiting for them to go idle.
+    private let backgroundNow = UploadPolicy(closedIdleNanoseconds: 0, openIdleNanoseconds: 0, pressureFraction: 1,
+                                             respectsBackoff: true, uploadsSideBySide: true)
+    /// Commits in flight at once, as storage sees them, and the most seen.
+    private final class InFlight: @unchecked Sendable {
+        private let lock = NSLock()
+        private var now = 0, most = 0
+        private(set) var whenLarge = 0
+        func enter(_ path: String) { lock.withLock { now += 1; most = max(most, now); if path == "/large" { whenLarge = now } } }
+        func leave() { lock.withLock { now -= 1 } }
+        var highest: Int { lock.withLock { most } }
+    }
+
+    /// A background pass uploads small files several at a time; a large one goes alone. An explicit flush still goes
+    /// one file at a time.
+    func testABackgroundPassUploadsSmallFilesSideBySide() throws {
+        let drive = try sideBySideEngine(lanes: 4), inFlight = InFlight()
+        backend.onCommitOf = { path in inFlight.enter(path); usleep(100_000); inFlight.leave() }
+        for index in 0..<8 {
+            _ = try drive.create("/small\(index)", directory: false)
+            _ = try drive.write("/small\(index)", offset: 0, data: Data("s\(index)".utf8))
+        }
+        _ = try drive.create("/large", directory: false)
+        _ = try drive.write("/large", offset: 0, data: Data(repeating: 7, count: 5 << 20))
+        XCTAssertTrue(try drive.flushUploads(policy: backgroundNow).isEmpty)
+        XCTAssertEqual(inFlight.highest, 4)
+        XCTAssertEqual(inFlight.whenLarge, 1, "a large file uploaded beside others")
+        XCTAssertEqual(try remoteData("small7"), Data("s7".utf8))
+        XCTAssertEqual(try remoteData("large").count, 5 << 20)
+        let explicit = InFlight()
+        backend.onCommitOf = { path in explicit.enter(path); usleep(20_000); explicit.leave() }
+        for index in 0..<4 { _ = try drive.write("/small\(index)", offset: 0, data: Data("t".utf8)) }
+        XCTAssertTrue(try drive.flushUploads().isEmpty)
+        XCTAssertEqual(explicit.highest, 1, "an explicit flush uploaded side by side")
+    }
+
+    /// A pass stops starting uploads once the minute's change budget is spent (each upload counts two); the next pass
+    /// goes on from there, and an explicit flush isn't held back.
+    func testTheChangeBudgetStopsABackgroundPass() throws {
+        let drive = try sideBySideEngine(lanes: 1, changesPerMinute: 6)
+        for index in 0..<5 {
+            _ = try drive.create("/f\(index)", directory: false)
+            _ = try drive.write("/f\(index)", offset: 0, data: Data("f".utf8))
+        }
+        XCTAssertEqual(try drive.flushUploads(policy: backgroundNow).count, 2)
+        XCTAssertEqual(backend.commits, 3)
+        XCTAssertEqual(try drive.flushUploads(policy: backgroundNow).count, 2, "the next pass in the same minute sent more")
+        XCTAssertTrue(try drive.flushUploads(policy: .immediate).isEmpty)
+        XCTAssertEqual(backend.commits, 5)
+    }
+
+    /// Storage asking this Mac to slow down (EAGAIN: rate_limited) ends the pass; the file that was refused waits for its
+    /// retry and the others go in the next pass.
+    func testStorageAskingToSlowDownEndsABackgroundPass() throws {
+        let drive = try sideBySideEngine(lanes: 1, changesPerMinute: 480)
+        for index in 0..<4 {
+            _ = try drive.create("/f\(index)", directory: false)
+            _ = try drive.write("/f\(index)", offset: 0, data: Data("f".utf8))
+        }
+        backend.failNotDispatched = EAGAIN
+        XCTAssertEqual(try drive.flushUploads(policy: backgroundNow).count, 4)
+        XCTAssertEqual(backend.commits, 1, "the pass went on after storage asked it to slow down")
+        backend.failNotDispatched = nil
+        XCTAssertEqual(try drive.flushUploads(policy: backgroundNow).map(\.path), ["/f0"], "the refused file didn't wait for its retry")
+        XCTAssertEqual(backend.commits, 4)
+    }
 }
