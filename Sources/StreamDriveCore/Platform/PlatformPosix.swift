@@ -14,22 +14,11 @@ import ucrt
 #endif
 
 // MARK: - Portable POSIX errno constants
-// Darwin and Linux define all of these in libc; Windows UCRT omits several BSD/POSIX codes.
-// Defining canonical fallback values on Windows guarantees every DriveError code compiles
-// and maps cleanly through WindowsErrorMap to Win32 / NTSTATUS codes.
+// Windows UCRT <errno.h> already defines ELOOP, ENOTSUP, ETIMEDOUT, EWOULDBLOCK, EPROTO,
+// ECANCELED, ENETDOWN, ENETUNREACH, EHOSTUNREACH, ECONNREFUSED, ECONNRESET, and ENOTCONN,
+// but omits BSD/NFS codes ESTALE and EDQUOT. Define only the missing ones so modules that
+// import both StreamDriveCore and ucrt never hit ambiguous errno symbols.
 #if os(Windows)
-public let ELOOP: Int32 = 114
-public let ENOTSUP: Int32 = 129
-public let ETIMEDOUT: Int32 = 138
-public let EWOULDBLOCK: Int32 = 140
-public let EPROTO: Int32 = 134
-public let ECANCELED: Int32 = 105
-public let ENETDOWN: Int32 = 116
-public let ENETUNREACH: Int32 = 118
-public let EHOSTUNREACH: Int32 = 110
-public let ECONNREFUSED: Int32 = 107
-public let ECONNRESET: Int32 = 108
-public let ENOTCONN: Int32 = 126
 public let ESTALE: Int32 = 151
 public let EDQUOT: Int32 = 152
 #endif

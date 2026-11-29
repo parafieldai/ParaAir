@@ -266,7 +266,7 @@ public final class WinFspHost: @unchecked Sendable {
             case .success(let data):
                 if let buffer, !data.isEmpty {
                     data.withUnsafeBytes { raw in
-                        if let base = raw.baseAddress { memcpy(buffer, base, data.count) }
+                        if let base = raw.baseAddress { buffer.copyMemory(from: base, byteCount: data.count) }
                     }
                 }
                 outTransferred.pointee = UInt32(data.count)
