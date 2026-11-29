@@ -727,7 +727,10 @@ final class MenuModel: ObservableObject {
         if isMounted(profile) { reveal(profile); return }
         setOtherDriveIssue(nil, root: root)
         if !pendingLoginMounts.contains(where: { $0.path == root.path }) { pendingLoginMounts.append(root) }
-        if otherRenewals[root.path] == nil || otherRenewals[root.path]?.storageStep.offersCheckout == true {
+        if otherRenewals[root.path]?.storageStep.offersCheckout == true {
+            otherRenewals[root.path] = nil
+        }
+        if otherRenewals[root.path] == nil {
             renewNow(root)
         }
         resumeLoginMounts()

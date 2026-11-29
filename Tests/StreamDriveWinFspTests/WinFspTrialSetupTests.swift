@@ -370,6 +370,7 @@ final class WinFspTrialSetupTests: XCTestCase {
         let statusText = WinFspCLI.execute(["status", "--state-dir", stateDir.path], dependencies: deps)
         XCTAssertEqual(statusText.exitCode, 0)
         XCTAssertTrue(statusText.stdout.contains("start your 7-day free trial"), statusText.stdout)
+        XCTAssertTrue(statusText.stdout.contains("--state-dir \"\(stateDir.path)\""), statusText.stdout)
 
         let statusJSON = WinFspCLI.execute(["status", "--state-dir", stateDir.path, "--json"], dependencies: deps)
         XCTAssertEqual(statusJSON.exitCode, 0)

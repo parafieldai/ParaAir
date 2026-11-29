@@ -42,7 +42,7 @@ paraair-winfsp plan --agree --trial-days 7 --disclosure-version <version-shown-a
 paraair-winfsp attach --drive <drive-id>
 
 # 5. Mount your streaming drive (assign drive letter P: in disk mode; refuses an unpaid 0-byte workspace until the trial starts)
-paraair-winfsp mount --profile paraair-cloud --mount-point P:
+paraair-winfsp mount --profile ParaAir-Cloud --mount-point P:
 
 # Automatic free drive letter (Z: downward) in network-drive mode
 paraair-winfsp mount --profile my-drive --mount-point * --network --volume-prefix \paraair\my-drive

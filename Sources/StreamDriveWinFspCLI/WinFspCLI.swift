@@ -562,9 +562,9 @@ public enum WinFspCLI {
         ]
         for entry in storageSteps {
             if let days = entry.trialDays {
-                lines.append("Setup needed (\(entry.profile)): no storage yet — start your \(days)-day free trial with 'paraair-winfsp plan --profile \(entry.profile)'")
+                lines.append("Setup needed (\(entry.profile)): no storage yet — start your \(days)-day free trial with 'paraair-winfsp plan --profile \(entry.profile) --state-dir \"\(root.path)\"'")
             } else if entry.step == "choose_plan" {
-                lines.append("Setup needed (\(entry.profile)): no storage yet — choose a plan with 'paraair-winfsp plan --profile \(entry.profile)'")
+                lines.append("Setup needed (\(entry.profile)): no storage yet — choose a plan with 'paraair-winfsp plan --profile \(entry.profile) --state-dir \"\(root.path)\"'")
             } else if entry.step == "plan_unavailable" {
                 lines.append("Setup needed (\(entry.profile)): no storage yet — plans aren't available for this workspace right now")
             } else {
