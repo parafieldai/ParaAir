@@ -16,9 +16,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (without leading v, e.g. 0.1.0-win-alpha.1)"
+        description: "Release version (without leading v, e.g. 0.1.0-alpha.14)"
         required: true
-        default: "0.1.0-win-alpha.1"
+        default: "0.1.0-alpha.14"
       draft:
         description: "Publish as draft release (uncheck to publish immediately)"
         type: boolean
@@ -52,7 +52,7 @@ jobs:
             $draft = "true"
           } else {
             $version = "${{ inputs.version }}".Trim()
-            if ($version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$') {
+            if ($version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$') {
               throw "Invalid version '$version'. Expected MAJOR.MINOR.PATCH[-PRERELEASE]."
             }
             $tag = "v$version"
