@@ -59,16 +59,23 @@
       <Files Include="$(var.StageDir)\*.dll" />
     </ComponentGroup>
 
-    <!-- Gracefully stop any running tray instance and remove HKCU\...\Run\ParaAir on full uninstall (preserved across upgrades) -->
+    <!-- Best-effort graceful tray shutdown (never blocks uninstall if app files are missing/damaged), plus independent OS reg.exe Run-value cleanup -->
     <CustomAction
       Id="CleanupParaAirOnUninstall"
       FileRef="ParaAirExe"
       ExeCommand="--cleanup-uninstall"
       Execute="immediate"
-      Return="check" />
+      Return="ignore" />
+    <CustomAction
+      Id="RemoveParaAirAutostartValue"
+      Directory="INSTALLFOLDER"
+      ExeCommand="&quot;[System64Folder]reg.exe&quot; delete &quot;HKCU\Software\Microsoft\Windows\CurrentVersion\Run&quot; /v ParaAir /f"
+      Execute="immediate"
+      Return="ignore" />
 
     <InstallExecuteSequence>
       <Custom Action="CleanupParaAirOnUninstall" After="CostFinalize" Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="RemoveParaAirAutostartValue" After="CleanupParaAirOnUninstall" Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
     </InstallExecuteSequence>
 
     <Feature Id="MainFeature" Title="ParaAir Streaming Drive" Level="1">

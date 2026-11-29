@@ -378,6 +378,7 @@ public final class WinAppController: @unchecked Sendable {
     private let dependencies: Dependencies
     private var uiHandle: OpaquePointer?
     private var isQuitting = false
+    private let apiCancellation = ParaAirCloudCancellation()
     private var signInTask: Task<Void, Never>?
     private var signInGeneration = UUID()
     private var winFspInstalled: Bool
@@ -988,7 +989,10 @@ public final class WinAppController: @unchecked Sendable {
             // mounting a 0-byte volume; offline / transient errors proceed so cached files remain readable.
             var mountReadOnly = false
             if profile.backend == .paraairCloud, let accountID = profile.cloudAccountID {
+                lock.lock(); let quittingBeforeCheck = isQuitting; lock.unlock()
+                if quittingBeforeCheck { return }
                 let (account, api) = try CloudDriveSetup.api(accountID: accountID, stateRoot: stateDir, dependencies: dependencies.cloud)
+                api.cancellation = apiCancellation
                 let issuer = (try? ParaAirCloudIssuer.validate(account.issuer)) ?? Self.accountPortalURL
                 if let me = try? api.me() {
                     let wsID = profile.cloudWorkspaceID ?? profile.cloudDriveID.flatMap { try? api.drive($0).drive.workspaceId }
@@ -1076,10 +1080,13 @@ public final class WinAppController: @unchecked Sendable {
         signInTask = nil
         let timer = statusTimer
         statusTimer = nil
+        let engineToStop = activeEngine
         let ui = uiHandle
         uiHandle = nil
         lock.unlock()
 
+        apiCancellation.cancel()
+        engineToStop?.close()
         pendingSignIn?.cancel()
         timer?.cancel()
         workQueue.async { [weak self] in
@@ -1103,11 +1110,14 @@ public final class WinAppController: @unchecked Sendable {
         pushSnapshot()
 
         guard fetchRemoteDrives, let currentAccount else { return }
+        lock.lock(); let quittingBeforeFetch = isQuitting; lock.unlock()
+        guard !quittingBeforeFetch else { return }
         if let (account, api) = try? CloudDriveSetup.api(
             accountID: currentAccount.account.id,
             stateRoot: currentAccount.root,
             dependencies: dependencies.cloud
         ) {
+            api.cancellation = apiCancellation
             let issuer = (try? ParaAirCloudIssuer.validate(account.issuer)) ?? Self.accountPortalURL
             let me = try? api.me()
             let remote = try? api.drives()
