@@ -51,6 +51,7 @@ private final class TrialSetupMockServer: @unchecked Sendable {
     var trialDays: Int? = 7
     var role: String = "owner"
     var disclosureVersion: String = "A-2026-11-27"
+    var omitOfferSummary: Bool = false
     var offline: Bool = false
     var checkoutBodies: [[String: Any]] = []
 
@@ -62,6 +63,7 @@ private final class TrialSetupMockServer: @unchecked Sendable {
         trialDays = 7
         role = "owner"
         disclosureVersion = "A-2026-11-27"
+        omitOfferSummary = false
         offline = false
         checkoutBodies = []
     }
@@ -203,7 +205,7 @@ private final class TrialSetupMockServer: @unchecked Sendable {
                 "currency": "USD",
                 "trialDays": days > 0 ? days : NSNull(),
                 "firstChargeAt": "2026-12-06T01:00:00.000Z",
-                "summary": summary,
+                "summary": omitOfferSummary ? [] : summary,
                 "terms": terms,
                 "consent": consent
             ]
@@ -350,8 +352,19 @@ final class WinFspTrialSetupTests: XCTestCase {
         XCTAssertEqual(attached.exitCode, 0, attached.stderr)
         XCTAssertTrue(attached.stdout.contains("Start your 7-day free trial to add files"), attached.stdout)
         XCTAssertTrue(attached.stdout.contains("Free for 7 days, then $10.00 per month plus tax"), attached.stdout)
-        XCTAssertTrue(attached.stdout.contains("--agree --disclosure-version A-2026-11-27"), attached.stdout)
+        XCTAssertTrue(attached.stdout.contains("--workspace \(server.workspaceID)"), attached.stdout)
+        XCTAssertTrue(attached.stdout.contains("--agree --trial-days 7 --disclosure-version A-2026-11-27"), attached.stdout)
         XCTAssertTrue(attached.stdout.contains("Once your trial or plan starts, mount the drive with:"), attached.stdout)
+
+        // 1b. When an older service omits short summary lines, attach displays the full terms bullets.
+        server.omitOfferSummary = true
+        let attachedNoSummary = WinFspCLI.execute(
+            ["attach", "--drive", server.driveID, "--profile", "my-cloud", "--replace", "--state-dir", stateDir.path],
+            dependencies: deps
+        )
+        XCTAssertEqual(attachedNoSummary.exitCode, 0, attachedNoSummary.stderr)
+        XCTAssertTrue(attachedNoSummary.stdout.contains("- Full refund within 14 days of your first payment."), attachedNoSummary.stdout)
+        server.omitOfferSummary = false
 
         // 2. Status surfaces the pending trial step in both text and JSON.
         let statusText = WinFspCLI.execute(["status", "--state-dir", stateDir.path], dependencies: deps)
@@ -408,27 +421,37 @@ final class WinFspTrialSetupTests: XCTestCase {
         XCTAssertEqual(openedURLs, [])
         XCTAssertTrue(server.checkoutBodies.isEmpty)
 
-        // 2. Passing `--agree` without `--disclosure-version` refuses and prints the disclosure first (policy 7.1).
+        // 2. Passing `--agree` without `--trial-days` or `--disclosure-version` refuses and prints the disclosure first (policy 7.1).
         let missingVersion = WinFspCLI.execute(
             ["plan", "--profile", "my-cloud", "--agree", "--state-dir", stateDir.path],
             dependencies: deps
         )
         XCTAssertEqual(missingVersion.exitCode, 2)
-        XCTAssertTrue(missingVersion.stderr.contains("--disclosure-version A-2026-11-27"), missingVersion.stderr)
+        XCTAssertTrue(missingVersion.stderr.contains("--trial-days 7 --disclosure-version A-2026-11-27"), missingVersion.stderr)
         XCTAssertTrue(server.checkoutBodies.isEmpty)
 
-        // 3. Passing an outdated `--disclosure-version` refuses cleanly.
+        // 3. Passing an outdated `--disclosure-version` or mismatched `--trial-days` refuses cleanly.
         let staleVersion = WinFspCLI.execute(
-            ["plan", "--profile", "my-cloud", "--agree", "--disclosure-version", "A-2026-10-01", "--state-dir", stateDir.path],
+            ["plan", "--profile", "my-cloud", "--agree", "--trial-days", "7", "--disclosure-version", "A-2026-10-01", "--state-dir", stateDir.path],
             dependencies: deps
         )
         XCTAssertEqual(staleVersion.exitCode, 1)
         XCTAssertTrue(staleVersion.stderr.contains("The plan terms changed"), staleVersion.stderr)
         XCTAssertTrue(server.checkoutBodies.isEmpty)
 
-        // 4. Passing `--agree --disclosure-version A-2026-11-27` records consent, prints and opens Stripe Checkout.
+        server.trialDays = nil
+        let changedTrial = WinFspCLI.execute(
+            ["plan", "--profile", "my-cloud", "--agree", "--trial-days", "7", "--disclosure-version", "A-2026-11-27", "--state-dir", stateDir.path],
+            dependencies: deps
+        )
+        XCTAssertEqual(changedTrial.exitCode, 1)
+        XCTAssertTrue(changedTrial.stderr.contains("The offered free trial changed (was 7 days, now 0 days)"), changedTrial.stderr)
+        XCTAssertTrue(server.checkoutBodies.isEmpty)
+        server.trialDays = 7
+
+        // 4. Passing `--agree --trial-days 7 --disclosure-version A-2026-11-27` records consent, prints and opens Stripe Checkout.
         let started = WinFspCLI.execute(
-            ["plan", "--profile", "my-cloud", "--agree", "--disclosure-version", "A-2026-11-27", "--state-dir", stateDir.path],
+            ["plan", "--profile", "my-cloud", "--agree", "--trial-days", "7", "--disclosure-version", "A-2026-11-27", "--state-dir", stateDir.path],
             dependencies: deps
         )
         XCTAssertEqual(started.exitCode, 0, started.stderr)
@@ -453,5 +476,33 @@ final class WinFspTrialSetupTests: XCTestCase {
             dependencies: deps
         )
         XCTAssertTrue(readyMount.stderr.contains("WinFsp"), "once the trial starts, mount passes the storage gate: \(readyMount.stderr)")
+    }
+
+    func testLegacyProfileWithoutWorkspaceIDResolvesThroughDriveIDAndOwnerUnavailableStep() throws {
+        let deps = makeDependencies(winfspAvailable: false)
+        let server = TrialSetupMockServer.shared
+        let account = CloudAccountStore(root: stateDir).list().accounts[0]
+
+        // Legacy profile omitting cloudWorkspaceID resolves its workspace via /v1/drives/{id}.
+        let legacy = DriveProfile(
+            name: "legacy-cloud",
+            backend: .paraairCloud,
+            blockSize: 4_194_304,
+            displayName: "Legacy Cloud",
+            cloudIssuer: issuer,
+            cloudAccountID: account.id,
+            cloudDriveID: server.driveID,
+            cloudWorkspaceID: nil
+        )
+        try ProfileStore(root: stateDir).save(legacy, overwrite: true)
+
+        let status = WinFspCLI.execute(["status", "--state-dir", stateDir.path, "--json"], dependencies: deps)
+        XCTAssertEqual(status.exitCode, 0)
+        XCTAssertTrue(status.stdout.contains("\"workspaceId\" : \"\(server.workspaceID)\""), status.stdout)
+
+        // Owner whose workspace has checkoutAvailable == false reports plan_unavailable, not ask_owner.
+        server.checkoutAvailable = false
+        let ownerUnavailable = WinFspCLI.execute(["status", "--state-dir", stateDir.path, "--json"], dependencies: deps)
+        XCTAssertTrue(ownerUnavailable.stdout.contains("\"step\" : \"plan_unavailable\""), ownerUnavailable.stdout)
     }
 }

@@ -75,6 +75,7 @@ public struct PlanRequest: Equatable, Sendable {
     public var stateDir: String?
     public var agree: Bool
     public var disclosureVersion: String?
+    public var trialDays: Int?
     public var noBrowser: Bool
 
     public init(profile: String? = nil,
@@ -85,6 +86,7 @@ public struct PlanRequest: Equatable, Sendable {
                 stateDir: String? = nil,
                 agree: Bool = false,
                 disclosureVersion: String? = nil,
+                trialDays: Int? = nil,
                 noBrowser: Bool = false) {
         self.profile = profile
         self.workspaceID = workspaceID
@@ -94,6 +96,7 @@ public struct PlanRequest: Equatable, Sendable {
         self.stateDir = stateDir
         self.agree = agree
         self.disclosureVersion = disclosureVersion
+        self.trialDays = trialDays
         self.noBrowser = noBrowser
     }
 }
@@ -280,6 +283,12 @@ public enum WinFspCLIParser {
                 req.agree = true
             case "--disclosure-version":
                 req.disclosureVersion = try nextValue(arg)
+            case "--trial-days":
+                let raw = try nextValue(arg)
+                guard let parsed = Int(raw), (0...365).contains(parsed) else {
+                    throw WinFspCLIUsageError("--trial-days must be an integer between 0 and 365")
+                }
+                req.trialDays = parsed
             case "--no-browser":
                 req.noBrowser = true
             default:
@@ -418,9 +427,9 @@ public enum WinFspCLI {
                [--profile <name>] [--state-dir <path>] [--no-browser]
       attach   --drive <id> [--name <display-name>] [--profile <name>]
                [--account <id>] [--state-dir <path>] [--replace]
-      plan     [--profile <name>] [--workspace <id>] [--interval month|year]
-               [--seats <N>] [--state-dir <path>] [--agree --disclosure-version <ver>]
-               [--no-browser]
+      plan     [--profile <name>] [--workspace <id>] [--account <id>]
+               [--interval month|year] [--seats <N>] [--state-dir <path>]
+               [--agree --trial-days <N> --disclosure-version <ver>] [--no-browser]
       mount    --profile <name> [--mount-point <P:>] [--state-dir <path>]
                [--read-only] [--network] [--volume-prefix <\\paraair\\drive>]
                [--threads <N>]
@@ -478,27 +487,38 @@ public enum WinFspCLI {
         var storageSteps: [ProfileStorageStatus]?
     }
 
+    /// Resolves a cloud profile's workspace ID: uses `cloudWorkspaceID` when stored, or queries `/v1/drives/{id}` for
+    /// older profiles saved before workspace IDs were recorded. Never guesses another workspace.
+    private static func resolveProfileWorkspaceID(profile: DriveProfile, api: ParaAirCloudAPI) throws -> String? {
+        if let wsID = profile.cloudWorkspaceID { return wsID }
+        if let driveID = profile.cloudDriveID { return try api.drive(driveID).drive.workspaceId }
+        return nil
+    }
+
     private static func runStatus(stateDir: String?, asJSON: Bool, environment: [String: String], dependencies: Dependencies) -> WinFspCLIOutput {
         let root = ProfileStore.resolveRoot(explicit: stateDir, environment: environment)
         let storedProfiles = (try? ProfileStore(root: root).list()) ?? []
         let profiles = storedProfiles.map(\.name)
         var storageSteps: [ProfileStorageStatus] = []
-        var meCache: [String: (issuer: URL, me: ParaAirCloudMe)] = [:]
+        var meCache: [String: (issuer: URL, api: ParaAirCloudAPI, me: ParaAirCloudMe)] = [:]
         for profile in storedProfiles where profile.backend == .paraairCloud {
             guard let accountID = profile.cloudAccountID else { continue }
-            let cached: (issuer: URL, me: ParaAirCloudMe)?
+            let cached: (issuer: URL, api: ParaAirCloudAPI, me: ParaAirCloudMe)?
             if let existing = meCache[accountID] {
                 cached = existing
             } else if let (account, api) = try? CloudDriveSetup.api(accountID: accountID, stateRoot: root, dependencies: dependencies.cloud),
                       let issuer = try? ParaAirCloudIssuer.validate(account.issuer),
                       let me = try? api.me() {
-                meCache[accountID] = (issuer, me)
-                cached = (issuer, me)
+                let entry = (issuer, api, me)
+                meCache[accountID] = entry
+                cached = entry
             } else {
                 cached = nil
             }
-            guard let cached else { continue }
-            let step = ParaAirCloudStorageStep.of(cached.me, workspaceID: profile.cloudWorkspaceID)
+            guard let cached,
+                  let resolvedWS = try? resolveProfileWorkspaceID(profile: profile, api: cached.api),
+                  let workspace = cached.me.workspaces.first(where: { $0.id == resolvedWS }) else { continue }
+            let step = ParaAirCloudStorageStep.of(workspace)
             guard let wsID = step.workspaceID else { continue }
             let stepName: String
             let planURL: String?
@@ -512,6 +532,9 @@ public enum WinFspCLI {
                 planURL = ParaAirCloudStorageStep.planPage(issuer: cached.issuer, workspaceID: id).absoluteString
             case .askOwner:
                 stepName = "ask_owner"
+                planURL = nil
+            case .planUnavailable:
+                stepName = "plan_unavailable"
                 planURL = nil
             }
             storageSteps.append(ProfileStorageStatus(profile: profile.name, workspaceId: wsID, step: stepName,
@@ -542,6 +565,8 @@ public enum WinFspCLI {
                 lines.append("Setup needed (\(entry.profile)): no storage yet — start your \(days)-day free trial with 'paraair-winfsp plan --profile \(entry.profile)'")
             } else if entry.step == "choose_plan" {
                 lines.append("Setup needed (\(entry.profile)): no storage yet — choose a plan with 'paraair-winfsp plan --profile \(entry.profile)'")
+            } else if entry.step == "plan_unavailable" {
+                lines.append("Setup needed (\(entry.profile)): no storage yet — plans aren't available for this workspace right now")
             } else {
                 lines.append("Setup needed (\(entry.profile)): no storage yet — ask the workspace owner to choose a plan")
             }
@@ -711,36 +736,52 @@ public enum WinFspCLI {
                                              me: ParaAirCloudMe,
                                              accountID: String,
                                              dependencies: Dependencies) {
-        let step = ParaAirCloudStorageStep.of(me, workspaceID: profile.cloudWorkspaceID)
         let mountCmd = "  paraair-winfsp mount --profile \(profile.name) --mount-point P: --state-dir \"\(stateRoot.path)\""
+        let apiPair = try? CloudDriveSetup.api(accountID: accountID, stateRoot: stateRoot, dependencies: dependencies.cloud)
+        let resolvedWS = profile.cloudWorkspaceID ?? (apiPair.flatMap { try? resolveProfileWorkspaceID(profile: profile, api: $0.1) })
+        guard let resolvedWS, let workspace = me.workspaces.first(where: { $0.id == resolvedWS }) else {
+            lines.append("Mount it with:")
+            lines.append(mountCmd)
+            return
+        }
+        let step = ParaAirCloudStorageStep.of(workspace)
         switch step {
         case .ready:
             lines.append("Mount it with:")
             lines.append(mountCmd)
-        case .askOwner:
+        case .askOwner, .planUnavailable:
             if let text = step.instruction(issuer: issuer) { lines.append(text) }
-            lines.append("Mount it (read-only until the owner chooses a plan) with:")
+            lines.append("Mount it (read-only until the workspace has a plan) with:")
             lines.append(mountCmd)
         case .startTrial(let wsID, _), .choosePlan(let wsID):
             lines.append("")
             if let text = step.instruction(issuer: issuer) { lines.append(text) }
-            if let workspace = me.workspaces.first(where: { $0.id == wsID }),
-               let (_, api) = try? CloudDriveSetup.api(accountID: accountID, stateRoot: stateRoot, dependencies: dependencies.cloud) {
+            if let (_, api) = apiPair {
                 let planKind: ParaAirCloudBilling.Plan = workspace.kind == "team" ? .team : .personal
                 let seats = planKind == .team ? max(1, workspace.plan?.seats ?? 1) : 1
                 let selection = ParaAirCloudOfferRequest(plan: planKind, interval: .month, seats: seats, workspaceID: wsID)
                 if let offer = try? api.billingOffer(selection),
                    let quote = offer.quote,
                    let terms = ParaAirCloudCheckoutTerms(quote) {
+                    let offeredTrialDays = quote.trialDays ?? 0
+                    let seatsOpt = planKind == .team ? " --seats \(seats)" : ""
                     lines.append("")
-                    for line in (terms.summary.isEmpty ? [terms.priceLine] : terms.summary) {
-                        lines.append("  \(line)")
+                    if terms.summary.isEmpty {
+                        lines.append("  \(terms.heading)")
+                        lines.append("  \(terms.priceLine)")
+                        for bullet in terms.bullets {
+                            lines.append("    - \(bullet)")
+                        }
+                    } else {
+                        for line in terms.summary {
+                            lines.append("  \(line)")
+                        }
                     }
                     lines.append("")
                     lines.append("Consent: \(terms.consent)")
                     lines.append("")
                     lines.append("To agree to the terms above and open checkout directly (no second sign-in):")
-                    lines.append("  paraair-winfsp plan --profile \(profile.name) --state-dir \"\(stateRoot.path)\" --agree --disclosure-version \(offer.disclosureVersion)")
+                    lines.append("  paraair-winfsp plan --profile \(profile.name) --account \(accountID) --workspace \(wsID) --interval month\(seatsOpt) --state-dir \"\(stateRoot.path)\" --agree --trial-days \(offeredTrialDays) --disclosure-version \(offer.disclosureVersion)")
                 } else {
                     lines.append("Review plan terms and start your trial from the command line:")
                     lines.append("  paraair-winfsp plan --profile \(profile.name) --state-dir \"\(stateRoot.path)\"")
@@ -766,8 +807,10 @@ public enum WinFspCLI {
             } catch {
                 return WinFspCLIOutput(stderr: "paraair-winfsp: \(error.localizedDescription)\n", exitCode: 1)
             }
-        } else {
+        } else if request.workspaceID == nil && request.accountID == nil {
             chosenProfile = storedProfiles.first { $0.backend == .paraairCloud }
+        } else {
+            chosenProfile = nil
         }
 
         let accounts = CloudAccountStore(root: root).list().accounts.filter { $0.state == .signedIn }
@@ -780,7 +823,20 @@ public enum WinFspCLI {
             let (account, api) = try CloudDriveSetup.api(accountID: accountID, stateRoot: root, dependencies: dependencies.cloud)
             let issuer = try ParaAirCloudIssuer.validate(account.issuer)
             let me = try api.me()
-            let targetWorkspaceID = request.workspaceID ?? chosenProfile?.cloudWorkspaceID
+            let targetWorkspaceID: String?
+            if let explicitWS = request.workspaceID {
+                targetWorkspaceID = explicitWS
+            } else if let profile = chosenProfile {
+                guard let resolved = try resolveProfileWorkspaceID(profile: profile, api: api) else {
+                    return WinFspCLIOutput(
+                        stderr: "paraair-winfsp: Could not determine the workspace for profile '\(profile.name)'. Pass --workspace <id>.\n",
+                        exitCode: 1
+                    )
+                }
+                targetWorkspaceID = resolved
+            } else {
+                targetWorkspaceID = nil
+            }
             let workspace: ParaAirCloudMe.Workspace?
             if let targetWorkspaceID {
                 workspace = me.workspaces.first { $0.id == targetWorkspaceID }
@@ -819,10 +875,11 @@ public enum WinFspCLI {
                 return WinFspCLIOutput(stderr: "paraair-winfsp: ParaAir Cloud did not return plan terms for '\(workspace.name)'. Try again later.\n", exitCode: 1)
             }
 
+            let offeredTrialDays = quote.trialDays ?? 0
             let webPlanURL = ParaAirCloudStorageStep.planPage(issuer: issuer, workspaceID: workspace.id)
             let profileOpt = chosenProfile.map { " --profile \($0.name)" } ?? ""
             let seatsOpt = planKind == .team ? " --seats \(seats)" : ""
-            let agreeCmd = "  paraair-winfsp plan\(profileOpt) --interval \(request.interval.rawValue)\(seatsOpt) --state-dir \"\(root.path)\" --agree --disclosure-version \(offer.disclosureVersion)"
+            let agreeCmd = "  paraair-winfsp plan\(profileOpt) --account \(account.id) --workspace \(workspace.id) --interval \(request.interval.rawValue)\(seatsOpt) --state-dir \"\(root.path)\" --agree --trial-days \(offeredTrialDays) --disclosure-version \(offer.disclosureVersion)"
 
             func renderDisclosure() -> String {
                 var out: [String] = [
@@ -851,17 +908,21 @@ public enum WinFspCLI {
             guard request.agree else {
                 return WinFspCLIOutput(stdout: renderDisclosure())
             }
-            guard let agreedVersion = request.disclosureVersion, !agreedVersion.isEmpty else {
+            guard let agreedVersion = request.disclosureVersion, !agreedVersion.isEmpty,
+                  let agreedTrialDays = request.trialDays else {
                 return WinFspCLIOutput(
                     stdout: renderDisclosure(),
-                    stderr: "paraair-winfsp: Read the plan terms above and pass --disclosure-version \(offer.disclosureVersion) with --agree to confirm.\n",
+                    stderr: "paraair-winfsp: Read the plan terms above and pass --trial-days \(offeredTrialDays) --disclosure-version \(offer.disclosureVersion) with --agree to confirm.\n",
                     exitCode: 2
                 )
             }
-            guard agreedVersion == offer.disclosureVersion else {
+            guard agreedVersion == offer.disclosureVersion, agreedTrialDays == offeredTrialDays else {
+                let reason = agreedVersion != offer.disclosureVersion
+                    ? "The plan terms changed (now \(offer.disclosureVersion))."
+                    : "The offered free trial changed (was \(agreedTrialDays) days, now \(offeredTrialDays) days)."
                 return WinFspCLIOutput(
                     stdout: renderDisclosure(),
-                    stderr: "paraair-winfsp: The plan terms changed (now \(offer.disclosureVersion)). Review the updated terms above and pass --disclosure-version \(offer.disclosureVersion).\n",
+                    stderr: "paraair-winfsp: \(reason) Review the updated terms above and pass --trial-days \(offeredTrialDays) --disclosure-version \(offer.disclosureVersion).\n",
                     exitCode: 1
                 )
             }
@@ -872,14 +933,14 @@ public enum WinFspCLI {
                 interval: request.interval,
                 seats: seats,
                 consent: ParaAirCloudCheckoutConsent(disclosureVersion: agreedVersion, autoRenew: true, terms: true),
-                trialDays: quote.trialDays ?? 0
+                trialDays: offeredTrialDays
             ))
             if !request.noBrowser {
                 try? dependencies.openBrowser(checkoutURL)
             }
             var lines: [String] = []
-            if let days = quote.trialDays, days > 0 {
-                lines.append("Start your \(days)-day free trial in your browser (nothing is charged before it ends):")
+            if offeredTrialDays > 0 {
+                lines.append("Start your \(offeredTrialDays)-day free trial in your browser (nothing is charged before it ends):")
             } else {
                 lines.append("Complete your ParaAir Cloud plan in your browser:")
             }
@@ -896,13 +957,15 @@ public enum WinFspCLI {
 
     /// Before mounting a writable ParaAir Cloud drive, checks whether its workspace still has 0 storage and offers a
     /// trial or plan. If so, returns an explanation rather than mounting an empty 0-byte drive. Offline / transient
-    /// errors let the mount proceed so cached files remain readable.
+    /// errors or unresolved workspace IDs let the mount proceed so cached files remain readable.
     private static func unpaidMountRefusal(profile: DriveProfile, root: URL, dependencies: EngineOpenDependencies) throws -> String? {
         guard profile.backend == .paraairCloud, let accountID = profile.cloudAccountID else { return nil }
         let (account, api) = try CloudDriveSetup.api(accountID: accountID, stateRoot: root, dependencies: dependencies)
         let me: ParaAirCloudMe
+        let resolvedWS: String?
         do {
             me = try api.me()
+            resolvedWS = try resolveProfileWorkspaceID(profile: profile, api: api)
         } catch let error as DriveError {
             if error.code == EACCES || error.code == EXDEV || error.code == ENOTSUP {
                 throw error
@@ -911,7 +974,8 @@ public enum WinFspCLI {
         } catch {
             return nil
         }
-        let step = ParaAirCloudStorageStep.of(me, workspaceID: profile.cloudWorkspaceID)
+        guard let resolvedWS, let workspace = me.workspaces.first(where: { $0.id == resolvedWS }) else { return nil }
+        let step = ParaAirCloudStorageStep.of(workspace)
         guard step.offersCheckout else { return nil }
         let issuer = (try? ParaAirCloudIssuer.validate(account.issuer)) ?? ParaAirCloudConfiguration.defaultServiceURL
         let lead = step.instruction(issuer: issuer) ?? "This ParaAir Cloud workspace has no storage yet."

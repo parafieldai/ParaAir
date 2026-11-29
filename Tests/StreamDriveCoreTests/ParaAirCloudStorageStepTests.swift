@@ -25,6 +25,9 @@ final class ParaAirCloudStorageStepTests: XCTestCase {
         let member = ParaAirCloudStorageStep.of(try Self.workspace(role: "member", storage: 0, checkout: false, trialDays: nil))
         XCTAssertEqual(member, .askOwner(workspaceID: fresh.id))
         XCTAssertFalse(member.offersCheckout)
+        let ownerUnavailable = ParaAirCloudStorageStep.of(try Self.workspace(kind: "team", role: "owner", storage: 0, checkout: false, trialDays: nil))
+        XCTAssertEqual(ownerUnavailable, .planUnavailable(workspaceID: fresh.id, kind: "team"))
+        XCTAssertFalse(ownerUnavailable.offersCheckout)
     }
 
     func testAWorkspaceWithStorageOrUnknownStateNeedsNothing() throws {
@@ -46,5 +49,7 @@ final class ParaAirCloudStorageStepTests: XCTestCase {
         XCTAssertNil(ParaAirCloudStorageStep.ready.instruction(issuer: issuer))
         XCTAssertEqual(ParaAirCloudStorageStep.askOwner(workspaceID: "ws_x").instruction(issuer: issuer),
                        "This ParaAir Cloud workspace has no storage yet. Ask the workspace owner to choose a plan.")
+        XCTAssertEqual(ParaAirCloudStorageStep.planUnavailable(workspaceID: "ws_x", kind: "team").instruction(issuer: issuer),
+                       "This Team workspace has no storage yet, and Team plans aren’t available yet.")
     }
 }

@@ -36,7 +36,7 @@ paraair-winfsp sign-in
 paraair-winfsp plan
 #    Then confirm explicit agreement to open Stripe Checkout directly (no second sign-in),
 #    or open the web link printed by `plan` if you have a promo code:
-paraair-winfsp plan --agree --disclosure-version <version-shown-above>
+paraair-winfsp plan --agree --trial-days 7 --disclosure-version <version-shown-above>
 
 # 4. If you have multiple drives, attach one by ID:
 paraair-winfsp attach --drive <drive-id>

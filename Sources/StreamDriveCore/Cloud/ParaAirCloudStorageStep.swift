@@ -14,12 +14,19 @@ public enum ParaAirCloudStorageStep: Equatable, Sendable {
     case choosePlan(workspaceID: String)
     /// No storage yet, and only the workspace's owner can start a plan.
     case askOwner(workspaceID: String)
+    /// No storage yet, and even for the owner the service offers no checkout for this workspace (for instance, Team
+    /// plans under Stripe Managed Payments, or billing unavailable).
+    case planUnavailable(workspaceID: String, kind: String)
 
     /// The step for one workspace, as `GET /v1/me` reports it.
     public static func of(_ workspace: ParaAirCloudMe.Workspace?) -> ParaAirCloudStorageStep {
         guard let workspace, let billing = workspace.billing, let plan = workspace.plan,
               billing.status == .none, plan.storageLimitBytes == 0 else { return .ready }
-        guard billing.checkoutAvailable else { return .askOwner(workspaceID: workspace.id) }
+        guard billing.checkoutAvailable else {
+            return workspace.role == "owner"
+                ? .planUnavailable(workspaceID: workspace.id, kind: workspace.kind)
+                : .askOwner(workspaceID: workspace.id)
+        }
         if let days = billing.trialDays, days > 0 { return .startTrial(workspaceID: workspace.id, days: days) }
         return .choosePlan(workspaceID: workspace.id)
     }
@@ -35,7 +42,7 @@ public enum ParaAirCloudStorageStep: Equatable, Sendable {
     public var offersCheckout: Bool {
         switch self {
         case .startTrial, .choosePlan: return true
-        case .ready, .askOwner: return false
+        case .ready, .askOwner, .planUnavailable: return false
         }
     }
 
@@ -43,7 +50,7 @@ public enum ParaAirCloudStorageStep: Equatable, Sendable {
     public var workspaceID: String? {
         switch self {
         case .ready: return nil
-        case .startTrial(let id, _), .choosePlan(let id), .askOwner(let id): return id
+        case .startTrial(let id, _), .choosePlan(let id), .askOwner(let id), .planUnavailable(let id, _): return id
         }
     }
 
@@ -73,6 +80,10 @@ public enum ParaAirCloudStorageStep: Equatable, Sendable {
                 + Self.planPage(issuer: issuer, workspaceID: id).absoluteString
         case .askOwner:
             return "This ParaAir Cloud workspace has no storage yet. Ask the workspace owner to choose a plan."
+        case .planUnavailable(_, let kind):
+            return kind == "team"
+                ? "This Team workspace has no storage yet, and Team plans aren’t available yet."
+                : "This ParaAir Cloud workspace has no storage yet, and plans aren’t available for it right now."
         }
     }
 }
