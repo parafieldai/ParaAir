@@ -352,7 +352,7 @@ final class StreamDriveVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWrite
                 let removed = nodes.filter { $0.key == path || $0.key.hasPrefix(path + "/") }
                 for (key, stale) in removed { stale.deleted = true; nodes.removeValue(forKey: key) }
                 moveOpenModes(from: path, to: nil)
-                changed()
+                changed(at: [path])
                 namespaceGeneration &+= 1
             }
             Self.cacheLog.notice("forgot folder gone from storage id=\(((item as? DriveItem)?.identifier.rawValue) ?? 0, privacy: .public)")
@@ -411,7 +411,18 @@ final class StreamDriveVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWrite
             }
         }
     }
-    private func changed() { locked { generation &+= 1; listings.removeAll() } }
+    /// After a change at `paths`: drops the directory snapshots of folders related to them (the folder a path is in, the
+    /// folders above it, and anything inside a renamed or removed folder), so an enumeration in progress there starts
+    /// over. Snapshots of other folders stay: operations on other paths run alongside (PathOrderedQueue).
+    private func changed(at paths: [String]) {
+        locked {
+            generation &+= 1
+            listings = listings.filter { key, _ in
+                let folder = key.lastIndex(of: "#").map { String(key[..<$0]) } ?? key
+                return !paths.contains { related(folder, $0) }
+            }
+        }
+    }
     private func attributes(_ entry: FileEntry, wanted: FSItem.GetAttributesRequest? = nil, engine: Engine? = nil) throws -> FSItem.Attributes {
         let result = FSItem.Attributes()
         result.type = entry.kind == .directory ? .directory : .file
@@ -642,7 +653,7 @@ final class StreamDriveVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWrite
                     try self.storage().truncate(path, size: Int64(attributes.size))
                     attributes.consumedAttributes.insert(.size)
                 }
-                self.changed()
+                self.changed(at: [path])
                 replyHandler(self.node(path), FSFileName(string: entry.name), nil)
                 if type == .file, name.string == Housekeeping.refreshName {
                     self.recheck((path as NSString).deletingLastPathComponent)
@@ -690,7 +701,7 @@ final class StreamDriveVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWrite
                     }
                     self.moveOpenModes(from: destination, to: nil)
                     self.moveOpenModes(from: source, to: destination)
-                    self.changed()
+                    self.changed(at: [source, destination])
                     self.namespaceGeneration &+= 1; self.inFlightChanges[change] = nil
                 }
                 replyHandler(destinationName, nil)
@@ -711,7 +722,7 @@ final class StreamDriveVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWrite
                     let removed = self.nodes.filter { $0.key == path || $0.key.hasPrefix(path + "/") }
                     for (key, stale) in removed { stale.deleted = true; self.nodes.removeValue(forKey: key) }
                     self.moveOpenModes(from: path, to: nil)
-                    self.changed()
+                    self.changed(at: [path])
                     self.namespaceGeneration &+= 1; self.inFlightChanges[change] = nil
                 }
                 replyHandler(nil)
@@ -740,7 +751,7 @@ final class StreamDriveVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWrite
                     guard newAttributes.size <= UInt64(Int64.max) else { throw POSIXError(.EFBIG) }
                     try self.storage().truncate(path, size: Int64(newAttributes.size))
                     newAttributes.consumedAttributes.insert(.size)
-                    self.changed()
+                    self.changed(at: [path])
                 }
                 // Unsupported metadata remains unconsumed, as required by FSKit.
                 replyHandler(try self.attributes(self.storage().stat(path)), nil)
@@ -756,6 +767,8 @@ final class StreamDriveVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWrite
                 let path = try self.path(directory)
                 let snapshotKey = path + (requested == nil ? "#names" : "#attributes")
                 var changed: [DriveItem] = []
+                // A new enumeration answers from the snapshot it just made, even if a change on another path ran meanwhile.
+                var fresh: Listing?
                 if cookie.rawValue == 0 {
                     let listed = try self.storage().list(path)
                     changed = self.changedElsewhere(listed, in: path)
@@ -770,14 +783,16 @@ final class StreamDriveVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWrite
                         entries.insert(("..", folder(parent)), at: 0)
                         entries.insert((".", folder(path)), at: 0)
                     }
-                    self.locked {
+                    fresh = self.locked {
                         self.generation &+= 1
                         // Bound abandoned enumeration snapshots without loading file bytes.
                         if self.listings.count >= 128 { self.listings.removeAll() }
-                        self.listings[snapshotKey] = Listing(generation: self.generation, entries: entries)
+                        let made = Listing(generation: self.generation, entries: entries)
+                        self.listings[snapshotKey] = made
+                        return made
                     }
                 }
-                guard let listing = self.locked({ self.listings[snapshotKey] }),
+                guard let listing = fresh ?? self.locked({ self.listings[snapshotKey] }),
                       cookie.rawValue <= UInt64(listing.entries.count),
                       cookie.rawValue == 0 || verifier.rawValue == listing.generation else {
                     throw NSError(domain: NSPOSIXErrorDomain, code: Int(FSError.Code.invalidDirectoryCookie.rawValue))
@@ -868,11 +883,13 @@ final class StreamDriveVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWrite
                replyHandler: @escaping (Int, Error?) -> Void) {
         ordered(.change, { self.claim(item) }) {
             var completed = 0
-            defer { if completed > 0 { self.changed() } }
+            var written: String?
+            defer { if completed > 0, let written { self.changed(at: [written]) } }
             do {
                 try self.writable()
                 guard offset >= 0, offset <= Int64.max - Int64(contents.count) else { throw POSIXError(.EINVAL) }
                 let path = try self.path(item)
+                written = path
                 while completed < contents.count {
                     let length = min(contents.count - completed, 8 * 1024 * 1024)
                     let data = contents.subdata(in: completed..<(completed + length))

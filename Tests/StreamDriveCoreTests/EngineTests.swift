@@ -17,6 +17,7 @@ private final class ObservedBackend: StorageBackend, @unchecked Sendable {
         var failNotDispatched: Int32?
         var failAbsent: Int32?
         var statusUnknown = false
+        var loseMoveReply = false
         var commits = 0
         var committedPaths: [String] = []
         var statusCalls = 0
@@ -48,6 +49,8 @@ private final class ObservedBackend: StorageBackend, @unchecked Sendable {
     /// Rejects commits with a fenced error, like quota_exceeded or parent_not_found.
     var failAbsent: Int32? { get { with { $0.failAbsent } } set { with { $0.failAbsent = newValue } } }
     var statusUnknown: Bool { get { with { $0.statusUnknown } } set { with { $0.statusUnknown = newValue } } }
+    /// The next rename happens in storage, but its answer is lost.
+    var loseMoveReply: Bool { get { with { $0.loseMoveReply } } set { with { $0.loseMoveReply = newValue } } }
     var capacityValue: VolumeCapacity? { get { with { $0.capacity } } set { with { $0.capacity = newValue } } }
     var onCommit: (() -> Void)? { get { with { $0.onCommit } } set { with { $0.onCommit = newValue } } }
     var onCommitOf: ((String) -> Void)? { get { with { $0.onCommitOf } } set { with { $0.onCommitOf = newValue } } }
@@ -90,7 +93,12 @@ private final class ObservedBackend: StorageBackend, @unchecked Sendable {
     }
     func capacity() throws -> VolumeCapacity? { try available(); return try capacityValue ?? base.capacity() }
     func createDirectory(_ p: String) throws -> FileEntry { try available(); return try base.createDirectory(p) }
-    func move(_ p: String, to d: String) throws { try available(); try base.move(p, to: d) }
+    func move(_ p: String, to d: String) throws {
+        try available(); try base.move(p, to: d)
+        if with({ values -> Bool in defer { values.loseMoveReply = false }; return values.loseMoveReply }) {
+            throw DriveError(ECONNRESET, "Injected lost reply")
+        }
+    }
     func remove(_ p: String, directory: Bool) throws { try available(); try base.remove(p, directory: directory) }
 }
 
@@ -1794,5 +1802,47 @@ final class EngineTests: XCTestCase {
         backend.failNotDispatched = nil
         XCTAssertEqual(try drive.flushUploads(policy: backgroundNow).map(\.path), ["/f0"], "the refused file didn't wait for its retry")
         XCTAssertEqual(backend.commits, 4)
+    }
+
+    // MARK: Review fixes (2026-11-29)
+
+    /// A rename whose answer is lost may have happened: nothing this Mac remembered there (the destination's absence,
+    /// the source's details) answers afterwards.
+    func testARenameWhoseAnswerIsLostForgetsBothNames() throws {
+        try seed("a", Data("a".utf8))
+        let drive = try cloudLikeEngine(listings: true)
+        _ = try drive.list("/"); _ = try drive.stat("/a")
+        expectError(ENOENT, try drive.stat("/b"))
+        backend.loseMoveReply = true
+        expectError(ECONNRESET, try drive.move("/a", to: "/b"))
+        XCTAssertEqual(try drive.stat("/b").size, 1)
+        expectError(ENOENT, try drive.stat("/a"))
+        XCTAssertEqual(try drive.list("/").map(\.name), ["b"])
+    }
+
+    /// mkdir's EEXIST also ends an absence a saved listing of the folder answered.
+    func testMkdirsEEXISTDropsTheFoldersListing() throws {
+        let drive = try cloudLikeEngine(listings: true)
+        _ = try drive.list("/")
+        try FileManager.default.createDirectory(at: remote.appendingPathComponent("x"), withIntermediateDirectories: false)
+        expectError(ENOENT, try drive.stat("/x"))
+        expectError(EEXIST, try drive.create("/x", directory: true))
+        XCTAssertEqual(try drive.stat("/x").kind, .directory)
+        XCTAssertEqual(try drive.list("/").map(\.name), ["x"])
+    }
+
+    /// Another process renames a folder from start to end while this one looks a file in it up before writing: the
+    /// write asks storage again instead of starting a journal at the old path.
+    func testAWriteWhoseLookupPredatesAnotherProcesssRenameAsksAgain() throws {
+        try FileManager.default.createDirectory(at: remote.appendingPathComponent("d"), withIntermediateDirectories: false)
+        try seed("d/x", Data("x".utf8))
+        let gated = GatedBackend(backend), writer = try gatedEngine(gated, lifetime: 0), mover = try cloudLikeEngine()
+        let gate = gated.hold(.stat, "/d/x", timing: .after)
+        let write = Background { try writer.write("/d/x", offset: 0, data: Data("late".utf8)) }
+        XCTAssertEqual(gate.entered.wait(timeout: .now() + 5), .success)
+        try mover.move("/d", to: "/e")
+        gate.release.signal()
+        XCTAssertThrowsError(try write.result()) { XCTAssertEqual(($0 as? DriveError)?.code, ENOENT) }
+        XCTAssertTrue(try writer.uploads().isEmpty, "the write started a journal at the old path")
     }
 }

@@ -89,9 +89,10 @@ public struct ReadaheadPolicy: Sendable, Equatable {
 public struct EngineTuning: Sendable, Equatable {
     public var readahead: ReadaheadPolicy
     public var metadataLifetimeNanoseconds: Int64
-    /// How long a folder listing from storage answers `list` again without asking storage. Zero: always ask. Every
-    /// change this Mac makes, and every change the change feed names (applyRemoteChanges), drops saved listings at once,
-    /// so this is only a safety net for changes no feed reported.
+    /// How long a folder listing from storage answers `list` again without asking storage, and answers that a name it
+    /// lacks is absent. Zero: always ask. Every change this Mac makes updates or drops the listings it touches, and every
+    /// change the change feed names (applyRemoteChanges) drops saved listings at once, so this is only a safety net for
+    /// changes no feed reported.
     public var listingLifetimeNanoseconds: Int64
     /// How many small changes a pass that uploads side by side (UploadPolicy.uploadsSideBySide) sends at once.
     public var uploadLanes: Int
@@ -934,6 +935,7 @@ public final class Engine {
         enum Prepared { case file(FileEntry), directory(fence: String, started: Int64) }
         // A rename or removal in storage covering the path is waited for (Fenced), then the checks run again.
         let prepared: Prepared = try unfenced {
+        let started = now()
         // Existence checks may refresh metadata, so they run before the state lock. Storage refusing this version
         // on the way makes the drive read-only (refuseIfUpdateRequired), not a failed lookup.
         try readOnlyIfRefused(path) {
@@ -948,7 +950,9 @@ public final class Engine {
             if let made: Metadata = try db.get("metadata", path), now() - made.verified < metadataLifetime {
                 throw DriveError(EEXIST, "Path already exists")
             }
-            if try fenced(path, beneath: directory) { throw Fenced() }
+            // A rename or removal here or above is in storage now, or ended since the checks (in another process, before
+            // its fence showed): wait, then check again.
+            if try fenced(path, beneath: directory) || changedLocallySince(started, at: path) { throw Fenced() }
             if directory { return .directory(fence: try beginFence([path]), started: now()) }
             return .file(try createJournal(path))
         }
@@ -962,9 +966,10 @@ public final class Engine {
             noteStorageChanges(1)
             let entry: FileEntry
             do { entry = try backend.createDirectory(path) }
-            catch let error as DriveError where error.code == EEXIST {
-                // Another device has it: whatever this Mac remembered as absent there is wrong.
-                try lock.withLock { try db.delete("absent", path) }; throw error
+            catch {
+                // EEXIST: another device has it, so what this Mac remembered as absent there (a record, or its folder's
+                // listing) is wrong. Another failure may have made it all the same (a reply lost on the way).
+                forgetAfterFailedChange([path]); throw error
             }
             try lock.withLock {
                 noteIndexChange()
@@ -1012,6 +1017,7 @@ public final class Engine {
             // A new journal's base comes from metadata refreshed outside the state lock. That refresh, or an upload
             // or commit check below, may be what learns that storage refuses this version: checked again under the
             // lock on every pass, before the journal changes.
+            let started = now()
             let fetched = try readOnlyIfRefused(path) { try refreshMetadataIfNeeded(path, force: missing > 0) }
             let access: JournalAccess<T>
             do {
@@ -1038,6 +1044,9 @@ public final class Engine {
                         return .done(result)
                     }
                     let stored: Metadata? = try db.get("metadata", path)
+                    // What was fetched predates a rename or removal this Mac made here or above since (in another
+                    // process, before its fence showed): ask storage again rather than start a journal on it.
+                    if stored == nil, try changedLocallySince(started, at: path) { return .metadataMissing }
                     guard let base = stored?.entry ?? fetched else { return .metadataMissing }
                     guard base.kind == .file else { throw DriveError(EISDIR, "Cannot modify a directory") }
                     let timestamp = now()
@@ -1473,7 +1482,9 @@ public final class Engine {
         } }
         defer { endFence(fence) }
         noteStorageChanges(1)
-        let moved = try backend.moveReturningEntry(from, to: to)
+        let moved: FileEntry?
+        do { moved = try backend.moveReturningEntry(from, to: to) }
+        catch { forgetAfterFailedChange([from, to]); throw error }
         try lock.withLock {
             noteIndexChange()
             // Housekeeping files written meanwhile follow too.
@@ -1517,15 +1528,17 @@ public final class Engine {
         } }
         defer { endFence(fence) }
         noteStorageChanges(1)
-        do { try backend.remove(path, directory: directory) }
-        catch let error as DriveError where directory && error.code == ENOTEMPTY {
-            // Earlier versions stored housekeeping files. They are hidden now, but
-            // storage still counts them, so a folder holding only those is emptied.
-            let leftovers = try backend.list(path)
-            guard !leftovers.isEmpty, leftovers.allSatisfy(Housekeeping.hides) else { throw error }
-            for entry in leftovers { try backend.remove(entry.path, directory: entry.kind == .directory) }
-            try backend.remove(path, directory: true)
-        }
+        do {
+            do { try backend.remove(path, directory: directory) }
+            catch let error as DriveError where directory && error.code == ENOTEMPTY {
+                // Earlier versions stored housekeeping files. They are hidden now, but
+                // storage still counts them, so a folder holding only those is emptied.
+                let leftovers = try backend.list(path)
+                guard !leftovers.isEmpty, leftovers.allSatisfy(Housekeeping.hides) else { throw error }
+                for entry in leftovers { try backend.remove(entry.path, directory: entry.kind == .directory) }
+                try backend.remove(path, directory: true)
+            }
+        } catch { forgetAfterFailedChange([path]); throw error }
         try lock.withLock {
             let pending: [Journal] = try db.all("journal")
             noteIndexChange()
@@ -1702,6 +1715,20 @@ public final class Engine {
     /// Under the state lock: forgets the metadata and saved listings of `path` and everything beneath it.
     private func forgetSubtree(_ path: String) throws {
         try db.deleteSubtree("metadata", path); try db.deleteSubtree("listing", path); try db.deleteSubtree("listingat", path)
+    }
+    /// After a mkdir, rename or removal at `paths` failed in storage, or its answer was lost (it may have happened all
+    /// the same): forgets what this Mac remembers there and beneath (metadata, absences, listings) and the folders'
+    /// listings, and notes the change, so the next lookups ask storage. Takes the state lock; never throws, so the
+    /// storage error is what the caller reports.
+    private func forgetAfterFailedChange(_ paths: [String]) {
+        try? lock.withLock {
+            try db.transaction {
+                for path in paths {
+                    try noteNamespaceChange(path); try forgetSubtree(path); try db.deleteSubtree("absent", path)
+                    if path != "/" { try dropSavedListing(parent(path)) }
+                }
+            }
+        }
     }
 
     /// Fences this process holds (shared by its engines, which may share a drive's state). Guarded by `fenceLock`.
