@@ -122,9 +122,10 @@ final class SocketLoopbackOAuthListener: @unchecked Sendable {
         let sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP.rawValue)
         guard sock != INVALID_SOCKET else { return (INVALID_SOCKET, 0) }
         var exclusive: Int32 = 1
+        let soExclusiveAddrUse: Int32 = ~Int32(SO_REUSEADDR)
         _ = withUnsafePointer(to: &exclusive) { ptr in
             ptr.withMemoryRebound(to: CChar.self, capacity: MemoryLayout<Int32>.size) {
-                setsockopt(sock, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, $0, Int32(MemoryLayout<Int32>.size))
+                setsockopt(sock, SOL_SOCKET, soExclusiveAddrUse, $0, Int32(MemoryLayout<Int32>.size))
             }
         }
         var addr = sockaddr_in()

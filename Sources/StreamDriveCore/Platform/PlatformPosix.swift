@@ -310,7 +310,7 @@ enum PlatformFS {
         let src = windowsWidePath(temp.path), dst = windowsWidePath(url.path)
         let moved = src.withUnsafeBufferPointer { s in
             dst.withUnsafeBufferPointer { d in
-                MoveFileExW(s.baseAddress, d.baseAddress, DWORD(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+                MoveFileExW(s.baseAddress, d.baseAddress, DWORD(MOVEFILE_REPLACE_EXISTING) | DWORD(MOVEFILE_WRITE_THROUGH))
             }
         }
         guard moved else { throw DriveError(windowsLastErrorToErrno(), "Cannot publish local data") }
@@ -335,8 +335,8 @@ enum PlatformFS {
 
     static func durableAppend(_ data: Data, to url: URL, expectedSize: Int64) throws -> Bool {
         #if os(Windows)
-        guard let handle = try? openWindowsFileNoFollow(url.path, access: DWORD(GENERIC_WRITE | FILE_READ_ATTRIBUTES),
-                                                        share: DWORD(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE),
+        guard let handle = try? openWindowsFileNoFollow(url.path, access: DWORD(GENERIC_WRITE) | DWORD(FILE_READ_ATTRIBUTES),
+                                                        share: DWORD(FILE_SHARE_READ) | DWORD(FILE_SHARE_WRITE) | DWORD(FILE_SHARE_DELETE),
                                                         creation: DWORD(OPEN_EXISTING),
                                                         errorMessage: "Cannot open local payload") else { return false }
         defer { CloseHandle(handle) }
@@ -409,10 +409,10 @@ enum PlatformFS {
     static func exclusiveCreateAndWrite(_ data: Data, to url: URL, mode: UInt32 = 0o600) throws -> Bool {
         #if os(Windows)
         let wide = windowsWidePath(url.path)
-        let handle = wide.withUnsafeBufferPointer {
+        let rawHandle = wide.withUnsafeBufferPointer {
             CreateFileW($0.baseAddress, DWORD(GENERIC_WRITE), 0, nil, DWORD(CREATE_NEW), DWORD(FILE_ATTRIBUTE_NORMAL), nil)
         }
-        if handle == INVALID_HANDLE_VALUE {
+        guard let handle = rawHandle, handle != INVALID_HANDLE_VALUE else {
             let err = GetLastError()
             if err == DWORD(ERROR_FILE_EXISTS) || err == DWORD(ERROR_ALREADY_EXISTS) { return false }
             throw DriveError(windowsErrorToErrno(err), "Cannot create local file")
@@ -456,11 +456,11 @@ enum PlatformFS {
         let probe = folder.appendingPathComponent(".paraair-write-probe-\(UUID().uuidString)")
         #if os(Windows)
         let wide = windowsWidePath(probe.path)
-        let handle = wide.withUnsafeBufferPointer {
+        let rawHandle = wide.withUnsafeBufferPointer {
             CreateFileW($0.baseAddress, DWORD(GENERIC_WRITE), 0, nil, DWORD(CREATE_NEW),
-                        DWORD(FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE), nil)
+                        DWORD(FILE_ATTRIBUTE_NORMAL) | DWORD(FILE_FLAG_DELETE_ON_CLOSE), nil)
         }
-        guard handle != INVALID_HANDLE_VALUE else { return false }
+        guard let handle = rawHandle, handle != INVALID_HANDLE_VALUE else { return false }
         CloseHandle(handle)
         return true
         #else
@@ -475,11 +475,11 @@ enum PlatformFS {
     static func touchRefreshMarker(at markerPath: String) -> Bool {
         #if os(Windows)
         let wide = windowsWidePath(markerPath)
-        let handle = wide.withUnsafeBufferPointer {
+        let rawHandle = wide.withUnsafeBufferPointer {
             CreateFileW($0.baseAddress, DWORD(GENERIC_WRITE), DWORD(FILE_SHARE_DELETE), nil,
                         DWORD(CREATE_ALWAYS), DWORD(FILE_ATTRIBUTE_HIDDEN), nil)
         }
-        guard handle != INVALID_HANDLE_VALUE else { return false }
+        guard let handle = rawHandle, handle != INVALID_HANDLE_VALUE else { return false }
         CloseHandle(handle)
         return wide.withUnsafeBufferPointer { DeleteFileW($0.baseAddress) }
         #else
@@ -578,7 +578,7 @@ enum PlatformFS {
         closed = true
         let modified = TimeInterval(modifiedNanoseconds) / 1_000_000_000
         try? FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: modified)], ofItemAtPath: staged.path)
-        let flags: DWORD = replacing ? DWORD(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) : DWORD(MOVEFILE_WRITE_THROUGH)
+        let flags: DWORD = replacing ? (DWORD(MOVEFILE_REPLACE_EXISTING) | DWORD(MOVEFILE_WRITE_THROUGH)) : DWORD(MOVEFILE_WRITE_THROUGH)
         let src = windowsWidePath(staged.path), dst = windowsWidePath(destination.path)
         let moved = src.withUnsafeBufferPointer { s in
             dst.withUnsafeBufferPointer { d in MoveFileExW(s.baseAddress, d.baseAddress, flags) }
@@ -687,11 +687,11 @@ enum PlatformFS {
         if attrs != INVALID_FILE_ATTRIBUTES && (attrs & DWORD(FILE_ATTRIBUTE_REPARSE_POINT)) != 0 {
             throw DriveError(ELOOP, "Symbolic links and reparse points are not allowed", disposition: disposition)
         }
-        let handle = wide.withUnsafeBufferPointer {
+        let rawHandle = wide.withUnsafeBufferPointer {
             CreateFileW($0.baseAddress, access, share, nil, creation,
-                        DWORD(FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT), nil)
+                        DWORD(FILE_ATTRIBUTE_NORMAL) | DWORD(FILE_FLAG_OPEN_REPARSE_POINT), nil)
         }
-        guard handle != INVALID_HANDLE_VALUE else {
+        guard let handle = rawHandle, handle != INVALID_HANDLE_VALUE else {
             throw DriveError(windowsLastErrorToErrno(), errorMessage, disposition: disposition)
         }
         var info = BY_HANDLE_FILE_INFORMATION()
@@ -744,24 +744,24 @@ enum PlatformFS {
         }
         let isReparse = (attrs & DWORD(FILE_ATTRIBUTE_REPARSE_POINT)) != 0
         let isDir = (attrs & DWORD(FILE_ATTRIBUTE_DIRECTORY)) != 0
-        let flags = DWORD(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-        let handle = wide.withUnsafeBufferPointer {
+        let flags = DWORD(FILE_FLAG_BACKUP_SEMANTICS) | DWORD(FILE_FLAG_OPEN_REPARSE_POINT)
+        let rawHandle = wide.withUnsafeBufferPointer {
             CreateFileW($0.baseAddress, DWORD(FILE_READ_ATTRIBUTES),
-                        DWORD(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE),
+                        DWORD(FILE_SHARE_READ) | DWORD(FILE_SHARE_WRITE) | DWORD(FILE_SHARE_DELETE),
                         nil, DWORD(OPEN_EXISTING), flags, nil)
         }
         var info = BY_HANDLE_FILE_INFORMATION()
         var haveHandleInfo = false
-        if handle != INVALID_HANDLE_VALUE {
+        if let handle = rawHandle, handle != INVALID_HANDLE_VALUE {
             haveHandleInfo = GetFileInformationByHandle(handle, &info)
             CloseHandle(handle)
         }
         let size: Int64 = haveHandleInfo ? Int64((UInt64(info.nFileSizeHigh) << 32) | UInt64(info.nFileSizeLow)) : 0
         let device: UInt64 = haveHandleInfo ? UInt64(info.dwVolumeSerialNumber) : 0
         let inode: UInt64 = haveHandleInfo ? ((UInt64(info.nFileIndexHigh) << 32) | UInt64(info.nFileIndexLow)) : 0
-        let m = haveHandleInfo ? fileTimeToUnixParts(info.ftLastWriteTime) : (0, 0)
-        let c = haveHandleInfo ? fileTimeToUnixParts(info.ftCreationTime) : (0, 0)
-        let a = haveHandleInfo ? fileTimeToUnixParts(info.ftLastAccessTime) : (0, 0)
+        let m: (seconds: Int64, nanoseconds: Int64) = haveHandleInfo ? fileTimeToUnixParts(info.ftLastWriteTime) : (0, 0)
+        let c: (seconds: Int64, nanoseconds: Int64) = haveHandleInfo ? fileTimeToUnixParts(info.ftCreationTime) : (0, 0)
+        let a: (seconds: Int64, nanoseconds: Int64) = haveHandleInfo ? fileTimeToUnixParts(info.ftLastAccessTime) : (0, 0)
         let allocated = isDir ? 0 : ((size + 4095) / 4096) * 4096
         let mode: UInt32 = isDir ? 0o755 : 0o644
         return FileMetadata(

@@ -132,11 +132,11 @@ final class StateLock {
     private static func openWindows(_ url: URL) throws -> HANDLE {
         let wide = PlatformFS.windowsWidePath(url.path)
         let h = wide.withUnsafeBufferPointer {
-            CreateFileW($0.baseAddress, DWORD(GENERIC_READ | GENERIC_WRITE),
-                        DWORD(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE),
-                        nil, DWORD(OPEN_ALWAYS), DWORD(FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT), nil)
+            CreateFileW($0.baseAddress, DWORD(GENERIC_READ) | DWORD(GENERIC_WRITE),
+                        DWORD(FILE_SHARE_READ) | DWORD(FILE_SHARE_WRITE) | DWORD(FILE_SHARE_DELETE),
+                        nil, DWORD(OPEN_ALWAYS), DWORD(FILE_ATTRIBUTE_NORMAL) | DWORD(FILE_FLAG_OPEN_REPARSE_POINT), nil)
         }
-        guard h != INVALID_HANDLE_VALUE else { throw DriveError(PlatformFS.windowsLastErrorToErrno(), "Cannot lock drive state") }
+        guard let h, h != INVALID_HANDLE_VALUE else { throw DriveError(PlatformFS.windowsLastErrorToErrno(), "Cannot lock drive state") }
         return h
     }
     #else
@@ -186,7 +186,7 @@ final class StateLock {
             if let deadline {
                 while true {
                     var overlapped = OVERLAPPED()
-                    if LockFileEx(handle, DWORD(LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY),
+                    if LockFileEx(handle, DWORD(LOCKFILE_EXCLUSIVE_LOCK) | DWORD(LOCKFILE_FAIL_IMMEDIATELY),
                                   0, DWORD.max, DWORD.max, &overlapped) {
                         break
                     }
@@ -278,11 +278,11 @@ final class SharedStateLock {
         #if os(Windows)
         let wide = PlatformFS.windowsWidePath(url.path)
         let h = wide.withUnsafeBufferPointer {
-            CreateFileW($0.baseAddress, DWORD(GENERIC_READ | GENERIC_WRITE),
-                        DWORD(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE),
-                        nil, DWORD(OPEN_ALWAYS), DWORD(FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT), nil)
+            CreateFileW($0.baseAddress, DWORD(GENERIC_READ) | DWORD(GENERIC_WRITE),
+                        DWORD(FILE_SHARE_READ) | DWORD(FILE_SHARE_WRITE) | DWORD(FILE_SHARE_DELETE),
+                        nil, DWORD(OPEN_ALWAYS), DWORD(FILE_ATTRIBUTE_NORMAL) | DWORD(FILE_FLAG_OPEN_REPARSE_POINT), nil)
         }
-        guard h != INVALID_HANDLE_VALUE else { throw DriveError(PlatformFS.windowsLastErrorToErrno(), "Cannot lock drive state") }
+        guard let h, h != INVALID_HANDLE_VALUE else { throw DriveError(PlatformFS.windowsLastErrorToErrno(), "Cannot lock drive state") }
         handle = h
         #else
         fd = StreamDriveCore_open(url.path, O_RDWR | O_CREAT | O_NOFOLLOW, 0o600)

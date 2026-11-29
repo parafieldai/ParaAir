@@ -133,7 +133,7 @@ public final class LocalDirectoryBackend: StorageBackend {
                 let src = PlatformFS.windowsWidePath(stage.path), dst = PlatformFS.windowsWidePath(destination.path)
                 let moved = src.withUnsafeBufferPointer { s in
                     dst.withUnsafeBufferPointer { d in
-                        MoveFileExW(s.baseAddress, d.baseAddress, DWORD(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+                        MoveFileExW(s.baseAddress, d.baseAddress, DWORD(MOVEFILE_REPLACE_EXISTING) | DWORD(MOVEFILE_WRITE_THROUGH))
                     }
                 }
                 guard moved else { throw DriveError(PlatformFS.windowsLastErrorToErrno(), "Cannot publish fixture commit") }
@@ -168,7 +168,7 @@ public final class LocalDirectoryBackend: StorageBackend {
         if let current, current.kind != .file { throw DriveError(EISDIR, "Cannot replace a directory") }
         if current != nil { try FileManager.default.copyItem(at: destination, to: stage) }
         #if os(Windows)
-        let handle = try PlatformFS.openWindowsFileNoFollow(stage.path, access: DWORD(GENERIC_READ | GENERIC_WRITE),
+        let handle = try PlatformFS.openWindowsFileNoFollow(stage.path, access: DWORD(GENERIC_READ) | DWORD(GENERIC_WRITE),
                                                             share: 0, creation: DWORD(OPEN_ALWAYS),
                                                             errorMessage: "Cannot stage fixture commit")
         defer { CloseHandle(handle) }
@@ -275,7 +275,7 @@ public final class LocalDirectoryBackend: StorageBackend {
             let src = PlatformFS.windowsWidePath(from.path), dst = PlatformFS.windowsWidePath(to.path)
             let moved = src.withUnsafeBufferPointer { s in
                 dst.withUnsafeBufferPointer { d in
-                    MoveFileExW(s.baseAddress, d.baseAddress, DWORD(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+                    MoveFileExW(s.baseAddress, d.baseAddress, DWORD(MOVEFILE_REPLACE_EXISTING) | DWORD(MOVEFILE_WRITE_THROUGH))
                 }
             }
             guard moved else { throw DriveError(PlatformFS.windowsLastErrorToErrno(), "Cannot rename fixture path") }
