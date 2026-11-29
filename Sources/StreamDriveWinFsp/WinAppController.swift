@@ -367,7 +367,8 @@ public final class WinAppController: @unchecked Sendable {
     public static let winFspDownloadURL = URL(string: "https://github.com/winfsp/winfsp/releases/tag/v2.2")!
     public static let accountPortalURL = URL(string: "https://cloud.parafield.ai/account")!
 
-    public static func cleanupForUninstall() {
+    @discardableResult
+    public static func cleanupForUninstall() -> Int32 {
         paraair_win_cleanup_uninstall()
     }
 

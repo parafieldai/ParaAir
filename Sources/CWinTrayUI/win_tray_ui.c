@@ -869,16 +869,31 @@ int32_t paraair_win_set_autostart(uint8_t enabled) {
     return status == ERROR_SUCCESS ? 1 : 0;
 }
 
-void paraair_win_cleanup_uninstall(void) {
-    paraair_win_set_autostart(0);
+int32_t paraair_win_cleanup_uninstall(void) {
+    int32_t reg_ok = paraair_win_set_autostart(0);
     UINT quitMsg = RegisterWindowMessageW(kQuitWindowMessage);
     HWND existing = FindWindowW(kWindowClass, NULL);
-    if (existing && quitMsg != 0) {
-        PostMessageW(existing, quitMsg, 0, 0);
-        for (int i = 0; i < 30 && IsWindow(existing); i++) {
-            Sleep(50);
+    if (existing) {
+        if (quitMsg == 0) return 1;
+        DWORD pid = 0;
+        GetWindowThreadProcessId(existing, &pid);
+        HANDLE proc = pid != 0 ? OpenProcess(SYNCHRONIZE, FALSE, pid) : NULL;
+        if (!PostMessageW(existing, quitMsg, 0, 0) && IsWindow(existing)) {
+            if (proc) CloseHandle(proc);
+            return 1;
+        }
+        if (proc) {
+            DWORD waited = WaitForSingleObject(proc, 30000);
+            CloseHandle(proc);
+            if (waited != WAIT_OBJECT_0) return 1;
+        } else {
+            for (int i = 0; i < 300 && IsWindow(existing); i++) {
+                Sleep(100);
+            }
+            if (IsWindow(existing)) return 1;
         }
     }
+    return reg_ok ? 0 : 1;
 }
 
 #else /* Non-Windows host stub so SwiftPM builds and unit-tests cleanly on macOS/Linux */
@@ -917,7 +932,8 @@ int32_t paraair_win_set_autostart(uint8_t enabled) {
     return 0;
 }
 
-void paraair_win_cleanup_uninstall(void) {
+int32_t paraair_win_cleanup_uninstall(void) {
+    return 0;
 }
 
 #endif

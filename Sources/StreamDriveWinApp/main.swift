@@ -2,8 +2,7 @@ import Foundation
 import StreamDriveWinFsp
 
 if CommandLine.arguments.contains("--cleanup-uninstall") {
-    WinAppController.cleanupForUninstall()
-    exit(0)
+    exit(WinAppController.cleanupForUninstall())
 }
 
 let controller = WinAppController()

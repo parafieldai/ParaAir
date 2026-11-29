@@ -65,7 +65,7 @@
       FileRef="ParaAirExe"
       ExeCommand="--cleanup-uninstall"
       Execute="immediate"
-      Return="ignore" />
+      Return="check" />
 
     <InstallExecuteSequence>
       <Custom Action="CleanupParaAirOnUninstall" After="CostFinalize" Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
