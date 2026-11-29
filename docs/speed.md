@@ -97,7 +97,7 @@ Requests the service gets per operation, as FSKit makes them (a lookup first), 2
 | rmdir | 2 | 1 |
 | listing the folder after those | 1 | 0 |
 
-With 0.1 s added to every request of the in-memory service: 40 small files uploaded in 13.3 s one at a time and 2.4 s four at a time; 8 mkdirs in 8 folders took 0.87 s one after another and 0.12 s from 8 threads at once (before, the state lock serialized them). Not yet measured through a mounted drive on the live service; that needs the app swapped for this branch's build.
+With 0.1 s added to every request of the in-memory service: 40 small files uploaded in 13.3 s one at a time and 2.4 s four at a time; 8 mkdirs in 8 folders took 0.87 s one after another and 0.12 s from 8 threads at once (before, the state lock serialized them). **Still to do:** the same `meta_bench` and small-file runs through a mounted ParaAir Cloud drive, before and after, on the live service. That needs this branch's build installed in place of the app; on 2026-11-29 the owner chose to keep the counts above as the result for now.
 
 ## Bottlenecks
 
