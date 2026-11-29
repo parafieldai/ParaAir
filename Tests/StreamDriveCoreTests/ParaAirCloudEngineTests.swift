@@ -362,6 +362,41 @@ final class ParaAirCloudEngineTests: XCTestCase {
         XCTAssertEqual(try engine.read("/b.txt", offset: 0, length: 5), Data("moved".utf8))
     }
 
+    /// Requests ParaAir Cloud gets per namespace operation as FSKit makes it (a lookup of the name, then the operation;
+    /// a rename and a removal look their item up again), 20 of each in a folder made here, like
+    /// research/flashdrive-vs-paraair's meta_bench.py through a mount. Printed as NSBENCH for before/after comparisons.
+    func testNamespaceOperationsAskTheServiceOnce() throws {
+        let engine = try open()
+        let routes = ["GET /v1/drives/{d}/stat", "GET /v1/drives/{d}/list", "POST /v1/drives/{d}/mkdir", "POST /v1/drives/{d}/move",
+                      "POST /v1/drives/{d}/remove", "POST /v1/drives/{d}/uploads", "POST /v1/drives/{d}/uploads/{u}/commit",
+                      "PUT /v1/drives/{d}/chunks/{sha}", "POST /v1/drives/{d}/transactions/{tx}/fence"]
+        func requests() -> Int { routes.reduce(0) { $0 + fake.requests($1).count } }
+        func lookup(_ path: String) { _ = try? engine.stat(path) }
+        var perOperation: [(String, Double)] = []
+        func phase(_ name: String, count: Int = 20, _ body: () throws -> Void) rethrows {
+            let before = requests(); try body(); perOperation.append((name, Double(requests() - before) / Double(count)))
+        }
+        lookup("/meta"); _ = try engine.create("/meta", directory: true)
+        try phase("mkdir") { for i in 0..<20 { lookup("/meta/d\(i)"); _ = try engine.create("/meta/d\(i)", directory: true) } }
+        try phase("create") { for i in 0..<20 { lookup("/meta/f\(i)"); _ = try engine.create("/meta/f\(i)", directory: false) } }
+        try phase("upload") { XCTAssertTrue(try engine.flushUploads().isEmpty) }
+        try phase("stat") { for i in 0..<20 { lookup("/meta/f\(i)") } }
+        try phase("rename") {
+            for i in 0..<20 { lookup("/meta/f\(i)"); lookup("/meta/g\(i)"); try engine.move("/meta/f\(i)", to: "/meta/g\(i)") }
+        }
+        try phase("readdir", count: 1) { XCTAssertEqual(try engine.list("/meta").count, 40) }
+        try phase("unlink") { for i in 0..<20 { lookup("/meta/g\(i)"); lookup("/meta/g\(i)"); try engine.remove("/meta/g\(i)", directory: false) } }
+        try phase("rmdir") { for i in 0..<20 { lookup("/meta/d\(i)"); lookup("/meta/d\(i)"); try engine.remove("/meta/d\(i)", directory: true) } }
+        print("NSBENCH " + perOperation.map { "\($0.0)=\($0.1)" }.joined(separator: " "))
+        let cost = Dictionary(uniqueKeysWithValues: perOperation)
+        XCTAssertEqual(cost["mkdir"], 1, "a mkdir asks only to make the folder")
+        XCTAssertEqual(cost["create"], 0, "a new file in a folder made here asks nothing until it uploads")
+        XCTAssertEqual(cost["stat"], 0)
+        XCTAssertEqual(cost["rename"], 1, "a rename asks only to rename")
+        XCTAssertEqual(cost["readdir"], 0, "the folder's listing was kept up to date here")
+        XCTAssertEqual(cost["unlink"], 1); XCTAssertEqual(cost["rmdir"], 1)
+    }
+
     func testExpiredAccessTokenRefreshedThroughEngineOpen() throws {
         let engine = try open()
         XCTAssertEqual(try engine.list("/").count, 0)
