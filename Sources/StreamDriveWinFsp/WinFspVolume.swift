@@ -514,16 +514,20 @@ public final class WinFspVolume: @unchecked Sendable {
                           allocationSize: UInt64) -> WinFspResult<WinFspFileInfo> {
         _ = fileAttributes; _ = replaceAttributes; _ = allocationSize
         guard !configuration.readOnly else { return .failure(NTStatus.mediaWriteProtected) }
-        guard let open = locked({ handles[handle] }) else { return .failure(NTStatus.invalidHandle) }
-        guard !open.isDirectory else { return .failure(NTStatus.fileIsADirectory) }
-        do {
-            try engine.truncate(open.canonicalPath, size: 0)
-            let entry = try engine.stat(open.canonicalPath)
-            locked { open.dirty = true }
-            return .success(fileInfo(for: entry, handle: handle))
-        } catch {
-            return .failure(WindowsErrorMap.ntStatus(for: error))
+        guard let result = withHandlePath(handle, { open, path -> WinFspResult<WinFspFileInfo> in
+            guard !open.isDirectory else { return .failure(NTStatus.fileIsADirectory) }
+            do {
+                try engine.truncate(path, size: 0)
+                let entry = try engine.stat(path)
+                locked { open.dirty = true }
+                return .success(fileInfo(for: entry, handle: handle))
+            } catch {
+                return .failure(WindowsErrorMap.ntStatus(for: error))
+            }
+        }) else {
+            return .failure(NTStatus.invalidHandle)
         }
+        return result
     }
 
     public func read(handle: UInt64, offset: UInt64, length: UInt32) -> WinFspResult<Data> {
@@ -675,11 +679,7 @@ public final class WinFspVolume: @unchecked Sendable {
         return result
     }
 
-    public func canDelete(handle: UInt64, windowsPath: String) -> UInt32 {
-        _ = windowsPath
-        guard !configuration.readOnly else { return NTStatus.mediaWriteProtected }
-        guard let open = locked({ handles[handle] }) else { return NTStatus.invalidHandle }
-        let path = locked { open.canonicalPath }
+    private func checkCanDelete(open: OpenHandle, path: String) -> UInt32 {
         guard path != "/" else { return NTStatus.accessDenied }
         if open.isDirectory {
             do {
@@ -692,28 +692,49 @@ public final class WinFspVolume: @unchecked Sendable {
         return NTStatus.success
     }
 
+    public func canDelete(handle: UInt64, windowsPath: String) -> UInt32 {
+        _ = windowsPath
+        guard !configuration.readOnly else { return NTStatus.mediaWriteProtected }
+        guard let status = withHandlePath(handle, { open, path in
+            checkCanDelete(open: open, path: path)
+        }) else {
+            return NTStatus.invalidHandle
+        }
+        return status
+    }
+
     public func setDelete(handle: UInt64, windowsPath: String, deleteFile: Bool) -> UInt32 {
+        _ = windowsPath
         if !deleteFile {
-            locked { handles[handle]?.pendingDelete = false }
+            guard withHandlePath(handle, { open, _ in locked { open.pendingDelete = false } }) != nil else {
+                return NTStatus.invalidHandle
+            }
             return NTStatus.success
         }
-        let status = canDelete(handle: handle, windowsPath: windowsPath)
-        if status == NTStatus.success {
-            locked { handles[handle]?.pendingDelete = true }
+        guard !configuration.readOnly else { return NTStatus.mediaWriteProtected }
+        guard let status = withHandlePath(handle, { open, path -> UInt32 in
+            let st = checkCanDelete(open: open, path: path)
+            if st == NTStatus.success {
+                locked { open.pendingDelete = true }
+            }
+            return st
+        }) else {
+            return NTStatus.invalidHandle
         }
         return status
     }
 
     public func cleanup(handle: UInt64, windowsPath: String?, flags: WinFspCleanupFlags) {
         _ = windowsPath
-        let action = locked { () -> (path: String, isDir: Bool, shouldDelete: Bool)? in
-            guard let open = handles[handle] else { return nil }
-            let shouldDelete = flags.contains(.delete) || open.pendingDelete || open.deleteOnClose
-            open.pendingDelete = false
-            return (open.canonicalPath, open.isDirectory, shouldDelete)
+        _ = withHandlePath(handle) { open, path in
+            let (isDir, shouldDelete) = locked { () -> (Bool, Bool) in
+                let del = flags.contains(.delete) || open.pendingDelete || open.deleteOnClose
+                open.pendingDelete = false
+                return (open.isDirectory, del)
+            }
+            guard shouldDelete, !configuration.readOnly, path != "/" else { return }
+            _ = try? engine.remove(path, directory: isDir)
         }
-        guard let action, action.shouldDelete, !configuration.readOnly, action.path != "/" else { return }
-        _ = try? engine.remove(action.path, directory: action.isDir)
     }
 
     public func close(handle: UInt64) {
@@ -783,55 +804,58 @@ public final class WinFspVolume: @unchecked Sendable {
     public func readDirectory(handle: UInt64,
                               pattern: String?,
                               marker: String?) -> WinFspResult<[WinFspDirEntry]> {
-        guard let open = locked({ handles[handle] }) else { return .failure(NTStatus.invalidHandle) }
-        guard open.isDirectory else { return .failure(NTStatus.notADirectory) }
-        let path = locked { open.canonicalPath }
+        guard let result = withHandlePath(handle, { open, path -> WinFspResult<[WinFspDirEntry]> in
+            guard open.isDirectory else { return .failure(NTStatus.notADirectory) }
 
-        let allEntries: [WinFspDirEntry]
-        if marker != nil, let cached = locked({ open.cachedEntries }) {
-            allEntries = cached
-        } else {
-            do {
-                let dirEntry = try engine.stat(path)
-                let parentPath = path == "/" ? "/" : {
-                    let p = (path as NSString).deletingLastPathComponent
-                    return p.isEmpty ? "/" : p
-                }()
-                let parentEntry = (try? engine.stat(parentPath)) ?? dirEntry
-                let children = try engine.list(path)
-                let dirMap = WindowsDirectoryMap(entries: children)
-
-                var snapshot: [WinFspDirEntry] = []
-                snapshot.reserveCapacity(dirMap.items.count + 2)
-                if path != "/" {
-                    snapshot.append(WinFspDirEntry(name: ".", fileInfo: fileInfo(for: dirEntry)))
-                    snapshot.append(WinFspDirEntry(name: "..", fileInfo: fileInfo(for: parentEntry)))
-                }
-                for item in dirMap.items {
-                    snapshot.append(WinFspDirEntry(name: item.windowsName, fileInfo: fileInfo(for: item.remoteEntry)))
-                }
-                locked { open.cachedEntries = snapshot }
-                allEntries = snapshot
-            } catch {
-                return .failure(WindowsErrorMap.ntStatus(for: error))
-            }
-        }
-
-        // Advance strictly past `marker` when paginating.
-        var startIndex = 0
-        if let marker, !marker.isEmpty {
-            if let idx = allEntries.firstIndex(where: { $0.name == marker }) {
-                startIndex = idx + 1
+            let allEntries: [WinFspDirEntry]
+            if marker != nil, let cached = locked({ open.cachedEntries }) {
+                allEntries = cached
             } else {
-                // Marker no longer in snapshot -> finished.
-                return .success([])
+                do {
+                    let dirEntry = try engine.stat(path)
+                    let parentPath = path == "/" ? "/" : {
+                        let p = (path as NSString).deletingLastPathComponent
+                        return p.isEmpty ? "/" : p
+                    }()
+                    let parentEntry = (try? engine.stat(parentPath)) ?? dirEntry
+                    let children = try engine.list(path)
+                    let dirMap = WindowsDirectoryMap(entries: children)
+
+                    var snapshot: [WinFspDirEntry] = []
+                    snapshot.reserveCapacity(dirMap.items.count + 2)
+                    if path != "/" {
+                        snapshot.append(WinFspDirEntry(name: ".", fileInfo: fileInfo(for: dirEntry)))
+                        snapshot.append(WinFspDirEntry(name: "..", fileInfo: fileInfo(for: parentEntry)))
+                    }
+                    for item in dirMap.items {
+                        snapshot.append(WinFspDirEntry(name: item.windowsName, fileInfo: fileInfo(for: item.remoteEntry)))
+                    }
+                    locked { open.cachedEntries = snapshot }
+                    allEntries = snapshot
+                } catch {
+                    return .failure(WindowsErrorMap.ntStatus(for: error))
+                }
             }
+
+            // Advance strictly past `marker` when paginating.
+            var startIndex = 0
+            if let marker, !marker.isEmpty {
+                if let idx = allEntries.firstIndex(where: { $0.name == marker }) {
+                    startIndex = idx + 1
+                } else {
+                    // Marker no longer in snapshot -> finished.
+                    return .success([])
+                }
+            }
+            let slice = allEntries[startIndex...]
+            guard let pattern, !pattern.isEmpty, pattern != "*", pattern != "*.*" else {
+                return .success(Array(slice))
+            }
+            return .success(slice.filter { Self.matchesWindowsPattern($0.name, pattern: pattern) })
+        }) else {
+            return .failure(NTStatus.invalidHandle)
         }
-        let slice = allEntries[startIndex...]
-        guard let pattern, !pattern.isEmpty, pattern != "*", pattern != "*.*" else {
-            return .success(Array(slice))
-        }
-        return .success(slice.filter { Self.matchesWindowsPattern($0.name, pattern: pattern) })
+        return result
     }
 
     // MARK: - Handle & wildcard helpers

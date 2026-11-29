@@ -40,8 +40,7 @@ final class Database {
                 WHERE f.kind = 'nsbusy'
                   AND ((strftime('%s','now') * 1000000000) - json_extract(CAST(f.value AS TEXT), '$.at')) < 600000000000
                   AND (p.value = '/' OR NEW.key = p.value
-                       OR substr(NEW.key, 1, length(p.value) + 1) = p.value || '/'
-                       OR substr(p.value, 1, length(NEW.key) + 1) = NEW.key || '/')
+                       OR substr(NEW.key, 1, length(p.value) + 1) = p.value || '/')
             )
             BEGIN
                 SELECT RAISE(ABORT, 'Drive namespace is busy');

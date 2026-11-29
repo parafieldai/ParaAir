@@ -643,6 +643,10 @@ public final class Engine {
         if try fenced(entry.path) { return }
         if let _: Journal = try db.get("journal", entry.path) { return }
         if try invalidatedSince(startSeq, started: started) { return }
+        if let absence: Absence = try db.get("absent", entry.path),
+           absence.seq > startSeq || (absence.seq == 0 && absence.verified > started) {
+            return
+        }
         if let previous: Metadata = try db.get("metadata", entry.path) {
             if previous.seq > startSeq || (previous.seq == 0 && previous.verified > started) { return }
             if previous.entry.version != entry.version { try invalidatePins(under: entry.path, except: exceptPin) }
@@ -798,15 +802,19 @@ public final class Engine {
                     return
                 }
                 try db.transaction {
-                    if let previous: [FileEntry] = try db.get("listing", path), Set(previous.map(\.path)) != Set(entries.map(\.path)) {
-                        try invalidatePins(under: path, except: exceptPin)
-                    }
                     let batchSeq = try advanceSeq()
                     for entry in entries {
                         try recordFetched(entry, started: started, startSeq: startSeq, assignedSeq: batchSeq, exceptPin: exceptPin)
                     }
+                    if let existingStamp: ListingStamp = try db.get("listingat", path),
+                       existingStamp.seq > startSeq || (existingStamp.seq == 0 && existingStamp.verified > started) {
+                        return
+                    }
+                    if let previous: [FileEntry] = try db.get("listing", path), Set(previous.map(\.path)) != Set(entries.map(\.path)) {
+                        try invalidatePins(under: path, except: exceptPin)
+                    }
                     try db.put("listing", path, entries)
-                    try db.put("listingat", path, ListingStamp(verified: started, seq: startSeq))
+                    try db.put("listingat", path, ListingStamp(verified: started, seq: batchSeq))
                 }
             }
         } catch {
@@ -1307,7 +1315,9 @@ public final class Engine {
         if pressure { eligible.sort { $0.item.pendingLength > $1.item.pendingLength } }
         else { eligible.sort { $0.item.modified < $1.item.modified } }
         if policy.uploadsSideBySide, !pressure, tuning.uploadLanes > 1 || tuning.changesPerMinute != nil {
-            uploadSideBySide(eligible.map { ($0.item.path, $0.cutoff, $0.item.pendingLength) })
+            uploadSideBySide(eligible.map {
+                ($0.item.path, $0.cutoff, max($0.item.size, $0.item.tail?.size ?? 0, $0.item.pendingLength))
+            })
         } else {
             for candidate in eligible {
                 if isClosed { break }
