@@ -470,13 +470,10 @@ public final class WinAppController: @unchecked Sendable {
     }
 
     private func pushSnapshot() {
-        let snapshot = currentSnapshot()
+        var cState = currentSnapshot().toCState()
         lock.lock()
-        let ui = uiHandle
-        let quitting = isQuitting
-        lock.unlock()
-        guard !quitting, let ui else { return }
-        var cState = snapshot.toCState()
+        defer { lock.unlock() }
+        guard !isQuitting, let ui = uiHandle else { return }
         paraair_tray_update(ui, &cState)
     }
 
@@ -644,16 +641,21 @@ public final class WinAppController: @unchecked Sendable {
     }
 
     /// Starts asynchronous browser PKCE sign-in without blocking `workQueue`, so Quit and status polling remain responsive.
+    /// Waits for any cancelled prior sign-in task before starting a new flow, and serializes completion on `workQueue`
+    /// so abandoned attempts clean up via `cancelUnfinished` without racing `signOut()` or newer sign-ins.
     private func startSignIn() {
         let gen = UUID()
+        let previousTask: Task<Void, Never>?
         lock.lock()
         guard !isQuitting else { lock.unlock(); return }
-        signInTask?.cancel()
+        previousTask = signInTask
+        signInTask = nil
         signInGeneration = gen
         busyMessage = "Signing in in browser..."
         errorMessage = nil
         let root = defaultStateRoot
         lock.unlock()
+        previousTask?.cancel()
         pushSnapshot()
 
         let policy = dependencies.cloud.cloudPolicy
@@ -667,6 +669,11 @@ public final class WinAppController: @unchecked Sendable {
             self?.isSignInCancelled(generation: gen) ?? true
         }
         let task = Task.detached { [weak self] in
+            _ = await previousTask?.value
+            if checkCancelled() || Task.isCancelled {
+                self?.handleSignInCancelled(generation: gen)
+                return
+            }
             do {
                 let res = try await ParaAirCloudSignIn.run(
                     issuer: issuer,
@@ -678,8 +685,14 @@ public final class WinAppController: @unchecked Sendable {
                     if checkCancelled() || Task.isCancelled { throw CancellationError() }
                     try openBrowser(url)
                 }
-                guard let self else { return }
-                self.finishSignIn(res, issuer: issuer, generation: gen)
+                guard let self else {
+                    await ParaAirCloudSignIn.cancelUnfinished(res, vault: vault)
+                    return
+                }
+                let accepted = self.completeLiveSignInOnWorkQueue(res, issuer: issuer, generation: gen)
+                if !accepted {
+                    await ParaAirCloudSignIn.cancelUnfinished(res, vault: vault)
+                }
             } catch is CancellationError {
                 self?.handleSignInCancelled(generation: gen)
             } catch {
@@ -693,6 +706,22 @@ public final class WinAppController: @unchecked Sendable {
             task.cancel()
         }
         lock.unlock()
+    }
+
+    private func completeLiveSignInOnWorkQueue(_ res: ParaAirCloudSignIn.Result, issuer: URL, generation: UUID) -> Bool {
+        workQueue.sync {
+            lock.lock()
+            let valid = !isQuitting && signInGeneration == generation
+            let sharedWithCurrent = signedInAccount?.account.id == res.account.id
+            lock.unlock()
+            guard valid else {
+                let hasExistingDrive = ((try? ProfileStore(root: res.stateRoot).list().isEmpty) == false)
+                // Return true when cleanup must be skipped because an existing drive or active account owns the credentials.
+                return hasExistingDrive || sharedWithCurrent
+            }
+            finishSignIn(res, issuer: issuer, generation: generation)
+            return true
+        }
     }
 
     private func isSignInCancelled(generation: UUID) -> Bool {
@@ -750,6 +779,11 @@ public final class WinAppController: @unchecked Sendable {
                               drives: [ParaAirCloudDrive],
                               issuer: URL,
                               generation: UUID) {
+        lock.lock()
+        let activeAtStart = !isQuitting && signInGeneration == generation
+        lock.unlock()
+        guard activeAtStart else { return }
+
         let otherRoots = candidateStateRoots().filter { $0.standardizedFileURL != stateRoot.standardizedFileURL }
         let restored = CloudAccountCopies.restore(
             account,

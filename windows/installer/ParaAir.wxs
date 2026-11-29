@@ -20,15 +20,18 @@
 
     <ComponentGroup Id="ParaAirBinaries" Directory="INSTALLFOLDER">
       <Component Id="ParaAirApp" Guid="9C231400-6A55-4E6B-8A12-104B3A902100">
-        <File Id="ParaAirExe" Source="$(var.StageDir)\ParaAir.exe" KeyPath="yes">
-          <Shortcut
-            Id="ParaAirStartMenuShortcut"
-            Directory="ProgramMenuFolder"
-            Name="ParaAir"
-            Description="ParaAir streaming cloud drive"
-            WorkingDirectory="INSTALLFOLDER"
-            Icon="ParaAirIcon" />
-        </File>
+        <File Id="ParaAirExe" Source="$(var.StageDir)\ParaAir.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="ParaAirStartMenuShortcutComponent" Guid="9C231406-6A55-4E6B-8A12-104B3A902106">
+        <RegistryValue Root="HKCU" Key="Software\Parafield\ParaAir" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
+        <Shortcut
+          Id="ParaAirStartMenuShortcut"
+          Directory="ProgramMenuFolder"
+          Name="ParaAir"
+          Description="ParaAir streaming cloud drive"
+          Target="[#ParaAirExe]"
+          WorkingDirectory="INSTALLFOLDER"
+          Icon="ParaAirIcon" />
       </Component>
       <Component Id="ParaAirCLI" Guid="9C231401-6A55-4E6B-8A12-104B3A902101">
         <File Source="$(var.StageDir)\paraair-cli.exe" KeyPath="yes" />

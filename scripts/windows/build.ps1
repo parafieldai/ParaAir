@@ -91,21 +91,32 @@ Write-Host "Using SQLite3: $SqliteDir"
 $ResDir = Join-Path $BuildWork "resources"
 New-Item -ItemType Directory -Force -Path $ResDir | Out-Null
 $ResFile = Join-Path $ResDir "paraair.res"
-$RcSource = Join-Path $RepoRoot "windows\resources\paraair.rc"
+$RcDir = Join-Path $RepoRoot "windows\resources"
+$RcSource = Join-Path $RcDir "paraair.rc"
 $CleanVer = $Version -replace '^v', ''
-$VerNums = [regex]::Matches($CleanVer, '\d+') | ForEach-Object { [int]$_.Value }
+# Strip CI commit-hash suffixes (e.g. 0.1.0-ci.85b74b7) before extracting numeric PE version components (0..65535).
+$VerForNums = $CleanVer -replace '-ci\..*$', ''
+$VerNums = @([regex]::Matches($VerForNums, '\d+') | Select-Object -First 4 | ForEach-Object { [Math]::Min(65535, [int]$_.Value) })
 while ($VerNums.Count -lt 4) { $VerNums += 0 }
 $VerComma = "$($VerNums[0]),$($VerNums[1]),$($VerNums[2]),$($VerNums[3])"
-$VerStr = "$($VerNums[0]).$($VerNums[1]).$($VerNums[2]).$($VerNums[3])"
+$VerStr = $CleanVer -replace '[^0-9A-Za-z._+-]', ''
+if ([string]::IsNullOrWhiteSpace($VerStr)) { $VerStr = "0.1.0.0" }
 if (Test-Path $RcSource) {
+    $GeneratedRc = Join-Path $ResDir "paraair-versioned.rc"
+    $RcHeader = @(
+        "#define PARAAIR_VERSION_NUM $VerComma",
+        "#define PARAAIR_VERSION_STR `"$VerStr`"",
+        "#include `"paraair.rc`""
+    ) -join "`r`n"
+    Set-Content -Path $GeneratedRc -Value $RcHeader -Encoding ascii
     $llvmRc = Get-Command llvm-rc -ErrorAction SilentlyContinue
     $winRc = Get-Command rc -ErrorAction SilentlyContinue
-    Push-Location (Join-Path $RepoRoot "windows\resources")
+    Push-Location $RcDir
     try {
         if ($llvmRc) {
-            & llvm-rc "/DPARAAIR_VERSION_NUM=$VerComma" "/DPARAAIR_VERSION_STR=\"$VerStr\"" /fo "$ResFile" "paraair.rc"
+            & llvm-rc -I "$RcDir" /fo "$ResFile" "$GeneratedRc"
         } elseif ($winRc) {
-            & rc /nologo "/DPARAAIR_VERSION_NUM=$VerComma" "/DPARAAIR_VERSION_STR=\"$VerStr\"" /fo "$ResFile" "paraair.rc"
+            & rc /nologo /I "$RcDir" /fo "$ResFile" "$GeneratedRc"
         } else {
             Write-Warning "Neither llvm-rc nor rc.exe found; building without embedded Windows icon/VERSIONINFO resource."
             $ResFile = ""

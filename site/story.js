@@ -126,7 +126,11 @@
     const words = st.pillState === 'uploaded' ? 'Uploaded to your bucket' : (isWindows ? 'Saved on your PC' : 'Saved on your Mac');
     if (pillText.textContent !== words) pillText.textContent = words;
     const pillRect = pill && pill.querySelector('rect');
-    if (pillRect) pillRect.setAttribute('width', st.pillState === 'uploaded' ? '152' : (isWindows ? '118' : '124'));
+    if (pillRect) {
+      const measured = pillText && typeof pillText.getComputedTextLength === 'function' ? pillText.getComputedTextLength() : 0;
+      const w = measured > 20 ? Math.round(28 + measured + 11) : (st.pillState === 'uploaded' ? 152 : (isWindows ? 126 : 130));
+      pillRect.setAttribute('width', String(w));
+    }
     const here = st.full ? `${st.on.size} pieces: the cache is full` : `${st.on.size} piece${st.on.size === 1 ? '' : 's'} in a small cache`;
     if (count.textContent !== here) count.textContent = here;
     if (shownStep !== step) {
