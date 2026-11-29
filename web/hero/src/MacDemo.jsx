@@ -12,7 +12,8 @@ const FILES = FINDER_FILES.map((n) => byName[n]);
 const OPEN = 1; // dance-take4.mov
 const spring = { type: "spring", stiffness: 260, damping: 28 };
 const EXT = { pdf: "PDF", sheet: "XLSX", wav: "WAV", md: "MD", blend: "BLEND" };
-const FAVORITES = [["AirDrop", "#i-airdrop"], ["Recents", "#i-clock"], ["Applications", "#i-apps"], ["Desktop", "#i-desktop"], ["Documents", "#i-docs"], ["Downloads", "#i-down"]];
+const FAVORITES_MAC = [["AirDrop", "#i-airdrop"], ["Recents", "#i-clock"], ["Applications", "#i-apps"], ["Desktop", "#i-desktop"], ["Documents", "#i-docs"], ["Downloads", "#i-down"]];
+const FAVORITES_WIN = [["Home", "#i-clock"], ["Desktop", "#i-desktop"], ["Downloads", "#i-down"], ["Documents", "#i-docs"], ["Pictures", "#i-apps"]];
 
 const Icon = ({ id, className, box = "0 0 20 20" }) => <svg className={className} viewBox={box} aria-hidden="true"><use href={id} /></svg>;
 
@@ -27,12 +28,23 @@ export function MacDemo() {
   const still = useHero((s) => s.still);
   const run = useHero((s) => s.run);
   const inView = useHero((s) => s.inView);
+  const [os, setOS] = useState(() => (typeof document !== "undefined" && document.documentElement.dataset.os === "windows" ? "windows" : "mac"));
+  useEffect(() => {
+    const sync = (ev) => {
+      const next = (ev && ev.detail && ev.detail.os) || (document.documentElement.dataset.os === "windows" ? "windows" : "mac");
+      setOS(next);
+    };
+    sync();
+    window.addEventListener("paraair-os-change", sync);
+    return () => window.removeEventListener("paraair-os-change", sync);
+  }, []);
+  const isWin = os === "windows";
   const [step, setStep] = useState("browse");
   const shown = Math.min(FILES.length, Math.round(arrived * FILES.length));
   const ready = phase === "demo";
   const full = shown >= FILES.length;
 
-  // The loop, once every file is in: point at the clip, open it, it plays, the menu bar panel, close.
+  // The loop, once every file is in: point at the clip, open it, it plays, the menu bar / tray panel, close.
   useEffect(() => {
     setStep("browse");
     if (!ready || !full || still || !inView) return undefined;
@@ -50,7 +62,7 @@ export function MacDemo() {
     return () => timers.forEach(clearTimeout);
   }, [ready, full, still, run, inView]);
 
-  // The pointer goes to what it acts on, measured, so it lands on the clip whatever the Mac's size.
+  // The pointer goes to what it acts on, measured, so it lands on the clip whatever the laptop's size.
   const root = useRef(null), clip = useRef(null), hud = useRef(null);
   const [cursor, setCursor] = useState({ left: "88%", top: "90%" });
   useLayoutEffect(() => {
@@ -61,12 +73,15 @@ export function MacDemo() {
       const r = el.getBoundingClientRect();
       return { left: `${(((r.left + r.width * fx - box.left) / box.width) * 100).toFixed(2)}%`, top: `${(((r.top + r.height * fy - box.top) / box.height) * 100).toFixed(2)}%` };
     };
-    const spot = step === "point" || step === "open" ? at(clip.current, 0.56, 0.58) : step === "play" ? at(hud.current, 0.66, 0.5) : step === "panel" ? { left: "79.6%", top: "2.4%" } : null;
+    const panelSpot = isWin ? { left: "88.4%", top: "97.8%" } : { left: "79.6%", top: "2.4%" };
+    const spot = step === "point" || step === "open" ? at(clip.current, 0.56, 0.58) : step === "play" ? at(hud.current, 0.66, 0.5) : step === "panel" ? panelSpot : null;
     setCursor(spot || { left: "88%", top: "90%" });
-  }, [step]);
+  }, [step, isWin]);
 
   const playing = step === "play" || step === "panel";
   const picked = step !== "browse";
+  const favorites = isWin ? FAVORITES_WIN : FAVORITES_MAC;
+  const driveTitle = isWin ? "Client Footage (P:)" : "Client Footage";
 
   return (
     <LazyMotion features={domAnimation}>
@@ -75,15 +90,15 @@ export function MacDemo() {
         {ready && (
           <m.div key={`f${run}`} className="hxd-finder" initial={still ? false : { opacity: 0, y: "2%", scale: 0.98 }} animate={{ opacity: 1, y: 0, scale: 1 }} exit={{ opacity: 0 }} transition={still ? { duration: 0 } : spring}>
             <aside className="hxd-side">
-              <p>Favorites</p>
-              {FAVORITES.map(([label, id]) => <span key={label}><Icon id={id} />{label}</span>)}
-              <p>Locations</p>
-              <span className="is-here"><Icon id="#i-drive" />Client Footage<Icon id="#i-eject" className="hxd-eject" /></span>
+              <p>{isWin ? "Quick access" : "Favorites"}</p>
+              {favorites.map(([label, id]) => <span key={label}><Icon id={id} />{label}</span>)}
+              <p>{isWin ? "This PC" : "Locations"}</p>
+              <span className="is-here"><Icon id="#i-drive" />{driveTitle}{!isWin && <Icon id="#i-eject" className="hxd-eject" />}</span>
             </aside>
             <div className="hxd-main">
               <div className="hxd-tools">
                 <span className="hxd-nav"><Icon id="#t-back" /><Icon id="#t-fwd" /></span>
-                <b>Client Footage</b>
+                <b>{driveTitle}</b>
                 <span className="hxd-acts"><Icon id="#t-grid" /><Icon id="#t-group" /><Icon id="#t-share" /><Icon id="#t-tag" /><Icon id="#t-more" /><Icon id="#t-search" /></span>
               </div>
               <div className="hxd-grid">
@@ -96,7 +111,7 @@ export function MacDemo() {
                   </m.div>
                 ))}
               </div>
-              <div className="hxd-status">{shown} {shown === 1 ? "item" : "items"} on Client Footage</div>
+              <div className="hxd-status">{shown} {shown === 1 ? "item" : "items"} on {driveTitle}</div>
             </div>
           </m.div>
         )}
@@ -123,7 +138,7 @@ export function MacDemo() {
 
       <AnimatePresence>
         {step === "panel" && (
-          <m.img key="panel" className="hxd-panel" src="app-panel-light.png" alt="" initial={{ opacity: 0, y: "-4%", scale: 0.97 }} animate={{ opacity: 1, y: 0, scale: 1 }} exit={{ opacity: 0, y: "-3%" }} transition={spring} />
+          <m.img key={`panel-${os}`} className="hxd-panel" src={isWin ? "app-panel-windows.png" : "app-panel-light.png"} alt="" initial={{ opacity: 0, y: isWin ? "4%" : "-4%", scale: 0.97 }} animate={{ opacity: 1, y: 0, scale: 1 }} exit={{ opacity: 0, y: isWin ? "3%" : "-3%" }} transition={spring} />
         )}
       </AnimatePresence>
 

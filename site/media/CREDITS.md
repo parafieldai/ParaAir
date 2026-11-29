@@ -76,3 +76,7 @@ Product Bezels (developer.apple.com/design/resources, `Bezel-MacBook-Pro-PROLED-
 for Apple Design Resources" was accepted for Parafield on 28 November 2026 (owner decision) to open the file. Apple,
 MacBook Pro and Mac are trademarks of Apple Inc.
 
+## The Windows laptop and tray panel: ParaAir
+
+`windows-laptop.webp` and `../app-panel-windows.png` are original artwork drawn for the ParaAir site (Apache-2.0).
+

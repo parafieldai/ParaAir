@@ -53,7 +53,7 @@
       <div class="route-head">
         <h1>From download to drive.</h1>
         <p class="lede" data-signup="invite">ParaAir Cloud is invite-only for now. With an invite, it takes five&nbsp;stops.</p>
-        <p class="lede" data-signup="open" hidden>Five stops, and the last one is a drive in&nbsp;Finder.</p>
+        <p class="lede" data-signup="open" hidden>Five stops, and the last one is a drive in&nbsp;<span data-os="mac">Finder.</span><span data-os="windows" hidden>File Explorer.</span></p>
       </div>
 
       <section class="stop" id="download" aria-labelledby="stop-download">
@@ -108,7 +108,8 @@
       <section class="stop stop-last" aria-labelledby="stop-drive">
         <h2 class="stop-name" id="stop-drive"><span class="stop-pieces" aria-hidden="true" data-land><svg class="stop-glider" viewBox="0 0 454 460"><polygon class="mark-a" points="0,150 454,0 316,298 244,208"/><polygon class="mark-b" points="244,208 316,298 156,460 168,256"/></svg><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i><i class="on now"></i></span>Open your drive</h2>
         <div class="stop-desc">
-          <p>In ParaAir, choose <strong>Sign In to ParaAir Cloud</strong> and use the same address. Then choose your drive with <strong>Use This Drive</strong>, or make one with <strong>Create Drive</strong>. It appears in Finder, and big files open without downloading them&nbsp;first.</p>
+          <p data-os="mac">In ParaAir, choose <strong>Sign In to ParaAir Cloud</strong> and use the same address. Then choose your drive with <strong>Use This Drive</strong>, or make one with <strong>Create Drive</strong>. It appears in Finder, and big files open without downloading them&nbsp;first.</p>
+          <p data-os="windows" hidden>In ParaAir, click <strong>Sign in to ParaAir Cloud</strong> and use the same address. Pick your drive and drive letter, then click <strong>Connect Drive</strong>. It opens in File Explorer, and big files open without downloading them&nbsp;first.</p>
         </div>
       </section>
     </div>

@@ -55,8 +55,10 @@
         <h2 class="path-name" id="own-title">Your own storage</h2>
         <p class="path-price"><span class="price">Free</span></p>
         <div class="path-desc">
-          <p>The open-source app, on a bucket you already pay&nbsp;for. A drive for one Mac at a&nbsp;time.</p>
-          <p>Cloudflare&nbsp;R2 works today. Your files stay in your bucket, in JuiceFS’s open&nbsp;format.</p>
+          <p data-os="mac">The open-source app, on a bucket you already pay&nbsp;for. A drive for one Mac at a&nbsp;time.</p>
+          <p data-os="mac">Cloudflare&nbsp;R2 works today. Your files stay in your bucket, in JuiceFS’s open&nbsp;format.</p>
+          <p data-os="windows" hidden>The open-source Windows app and WinFsp streaming drive, free under Apache&nbsp;2.0.</p>
+          <p data-os="windows" hidden>Connect directly to ParaAir Cloud drives on Windows today; bring-your-own buckets are on Mac&nbsp;today.</p>
         </div>
         <div class="path-action">
           <a class="cta pill pill-ink" data-release-download data-win-download="https://github.com/parafieldai/ParaAir/releases/download/v0.1.0-alpha.14/ParaAir-0.1.0-alpha.14-windows-x64.msi" href="https://github.com/parafieldai/ParaAir/releases/download/v0.1.0-alpha.15/ParaAir-0.1.0-alpha.15.dmg"><span data-release-button-label>Download for Mac</span></a>
@@ -193,15 +195,15 @@
       <div class="faq-list">
         <details>
           <summary>Which storage can I bring?</summary>
-          <p>Cloudflare R2 works today, and it’s the one we’ve tested. The app also connects to Backblaze&nbsp;B2, Amazon&nbsp;S3 and a NAS that serves an S3 API over HTTPS. With your own storage, the drive is for one Mac at a&nbsp;time.</p>
+          <p>Cloudflare R2 works today, and it’s the one we’ve tested. The app also connects to Backblaze&nbsp;B2, Amazon&nbsp;S3 and a NAS that serves an S3 API over HTTPS. <span data-os="mac">With your own storage, the drive is for one Mac at a&nbsp;time.</span><span data-os="windows" hidden>Bring-your-own buckets are supported on Mac today; on Windows, connect to ParaAir&nbsp;Cloud.</span></p>
         </details>
         <details>
           <summary>Do the agent features work on my own bucket?</summary>
-          <p>No. The change feed, file versions, conflict copies, folder permissions and service credentials need ParaAir Cloud. On your own bucket, ParaAir is a drive for one&nbsp;Mac.</p>
+          <p>No. The change feed, file versions, conflict copies, folder permissions and service credentials need ParaAir Cloud. On your own bucket, ParaAir is a drive for one&nbsp;<span data-os="mac">Mac.</span><span data-os="windows" hidden>computer.</span></p>
         </details>
         <details id="not-for">
           <summary>What isn’t ParaAir for?</summary>
-          <p>Folders that need a full Mac disk. ParaAir doesn’t keep symlinks, hard links or extended attributes, so don’t use it for Photos libraries, Git working copies, databases or Time Machine. Finder tags don’t&nbsp;sync.</p>
+          <p><span data-os="mac">Folders that need a full Mac disk. ParaAir doesn’t keep symlinks, hard links or extended attributes, so don’t use it for Photos libraries, Git working copies, databases or Time Machine. Finder tags don’t&nbsp;sync.</span><span data-os="windows" hidden>Folders that need a full local NTFS disk. ParaAir doesn’t keep symlinks, hard links or alternate data streams, so don’t use it for Git working copies, databases or system&nbsp;backups.</span></p>
         </details>
         <details>
           <summary>What if I stop using ParaAir?</summary>

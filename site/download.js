@@ -1,11 +1,14 @@
-// Detects the visitor's operating system and points every download button at the matching
-// package (macOS .dmg or Windows .msi), while keeping a one-click switch to the other OS.
+// Detects the visitor's operating system and adapts download buttons, platform copy,
+// and laptop/panel visuals between macOS and Windows, while keeping a one-click OS switch.
 // Pages stay static and work without JavaScript (defaulting to Mac).
 (() => {
   const buttons = document.querySelectorAll('[data-release-download]');
   const osBlocks = document.querySelectorAll('[data-os]');
+  const osImages = document.querySelectorAll('[data-os-src]');
+  const osSvgImages = document.querySelectorAll('[data-os-href]');
+  const osArias = document.querySelectorAll('[data-os-aria]');
   const switches = document.querySelectorAll('[data-os-switch]');
-  if (!buttons.length && !osBlocks.length) return;
+  if (!buttons.length && !osBlocks.length && !osImages.length && !osSvgImages.length) return;
 
   function queryOverride() {
     try {
@@ -35,9 +38,26 @@
       button.dataset.macDownload = button.getAttribute('href') || '';
     }
   }
+  for (const img of osImages) {
+    if (!img.dataset.macSrc) img.dataset.macSrc = img.getAttribute('src') || '';
+    if (!img.dataset.macAlt) img.dataset.macAlt = img.getAttribute('alt') || '';
+  }
+  for (const svgImg of osSvgImages) {
+    if (!svgImg.dataset.macHref) svgImg.dataset.macHref = svgImg.getAttribute('href') || '';
+  }
+  for (const el of osArias) {
+    if (!el.dataset.macAria) el.dataset.macAria = el.getAttribute('aria-label') || '';
+  }
 
   function apply(os) {
     const target = os === 'windows' ? 'windows' : 'mac';
+    const root = document.documentElement;
+    if (root && root.dataset) {
+      root.dataset.os = target;
+      const nextTitle = target === 'windows' ? root.dataset.winTitle : root.dataset.macTitle;
+      if (nextTitle) document.title = nextTitle;
+    }
+
     for (const button of buttons) {
       const href = target === 'windows'
         ? (button.dataset.winDownload || button.dataset.macDownload)
@@ -53,8 +73,30 @@
         button.textContent = text;
       }
     }
+
     for (const block of osBlocks) {
       block.hidden = block.dataset.os !== target;
+    }
+
+    for (const img of osImages) {
+      const src = target === 'windows' ? (img.dataset.winSrc || img.dataset.macSrc) : img.dataset.macSrc;
+      const alt = target === 'windows' ? (img.dataset.winAlt || img.dataset.macAlt) : img.dataset.macAlt;
+      if (src) img.setAttribute('src', src);
+      if (alt !== undefined) img.setAttribute('alt', alt);
+    }
+
+    for (const svgImg of osSvgImages) {
+      const href = target === 'windows' ? (svgImg.dataset.winHref || svgImg.dataset.macHref) : svgImg.dataset.macHref;
+      if (href) svgImg.setAttribute('href', href);
+    }
+
+    for (const el of osArias) {
+      const label = target === 'windows' ? (el.dataset.winAria || el.dataset.macAria) : el.dataset.macAria;
+      if (label) el.setAttribute('aria-label', label);
+    }
+
+    if (typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+      window.dispatchEvent(new CustomEvent('paraair-os-change', { detail: { os: target } }));
     }
   }
 
