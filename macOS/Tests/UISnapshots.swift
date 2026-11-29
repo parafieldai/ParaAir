@@ -711,10 +711,14 @@ struct UISnapshots {
                                       summaryLoader: { _ in (fixtureMe(stored: 0), fixtureWorkspaceID) }, uploader: { _, _ in UploadActivity() },
                                       driveLister: { _, _ in (fixtureDrives, fixtureMe(stored: 0)) },
                                       membersService: MembersBox(fixtureMembers()).service, deletionService: DeletionBox(nil).service)
+        // A third copy in a Cloud Drives folder the app hasn't learned (connect --new-state-folder).
+        let unlearned = base.appendingPathComponent("unlearned", isDirectory: true)
+        try CloudAccountStore(root: unlearned).share(account, vault: vault)
         model.knownStateRoots = { [first, second] }
+        model.extraStateRoots = { [unlearned] }
         var ejected: [String] = [], told: [String] = []
         model.ejectAccountDrives = { id in ejected.append(id); return ["ParaOS"] }
-        model.accountSignedOut = { id in told.append(id) }
+        model.signOutFinished = { id, signedOut in told.append("\(id):\(signedOut)") }
         settle { model.signedInAccount != nil }
         model.signOut(uploadFirst: false)
         settle { !model.isBusy && model.message != nil }
@@ -723,7 +727,7 @@ struct UISnapshots {
         expect(model.message == "“ParaOS” is in use, so you’re still signed in. Close the files open on it, then sign out again.",
                "a drive in use is named: \(model.message ?? "nil")")
         expect((try? CloudAccountStore(root: first).load(account.id).state) == .signedIn, "nothing is signed out while a drive is in use")
-        expect(told.isEmpty, "the app isn't told of a sign-out that didn't happen")
+        expect(told == ["\(account.id):false"], "the app hears the account is still signed in, so mounts may start again")
         expect(CloudAccountModel.busyMessage(["ParaOS", "ParaOS-B"])
                == "“ParaOS” and “ParaOS-B” are in use, so you’re still signed in. Close the files open on them, then sign out again.", "two busy drives")
 
@@ -733,21 +737,29 @@ struct UISnapshots {
         expect(model.phase == .signedOut, "with its drives ejected the account signs out")
         expect((try? CloudAccountStore(root: first).load(account.id).state) == .signedOut, "the selected folder says signed out")
         expect((try? CloudAccountStore(root: second).load(account.id).state) == .signedOut, "the other folder sharing the sign-in says signed out too")
-        expect(told == [account.id], "the app is told, to tidy the Drives list")
+        expect((try? CloudAccountStore(root: unlearned).load(account.id).state) == .signedOut, "so does a Cloud Drives folder the app hasn't learned")
+        expect(told == ["\(account.id):false", "\(account.id):true"], "the app is told, to tidy the Drives list")
+        expect(model.message == nil, "a clean sign-out says nothing more")
+        expect(CloudAccountModel.copiesMessage([second]).hasPrefix("You’re signed out, but 1 other folder of this account still says signed in."),
+               "a copy that couldn't be updated is reported")
 
         // Which folders may leave the list: signed out, unmounted, nothing to upload, only ParaAir Cloud drives.
         let none: (String, [URL]) -> Int? = { _, _ in 0 }
-        expect(SignedOutFolders.idle(second, accountID: account.id, mounted: [], pending: none), "an idle signed-out folder leaves the list")
-        expect(SignedOutFolders.idle(second, accountID: nil, mounted: [], pending: none), "any signed-out account's idle folder, after switching")
-        expect(!SignedOutFolders.idle(second, accountID: "another-account", mounted: [], pending: none), "another account's sign-out leaves it")
-        expect(!SignedOutFolders.idle(second, accountID: account.id, mounted: [], pending: { _, _ in 2 }), "files waiting to upload keep it listed")
-        expect(!SignedOutFolders.idle(second, accountID: account.id, mounted: [], pending: { _, _ in nil }), "an unreadable count keeps it listed")
-        var mountedDrive = try ProfileStore(root: second).list()[0]
-        mountedDrive.mountPoint = "/Volumes/ParaOS-B"
-        try ProfileStore(root: second).save(mountedDrive, overwrite: true)
-        expect(!SignedOutFolders.idle(second, accountID: account.id, mounted: ["/Volumes/ParaOS-B"], pending: none), "a mounted drive keeps it listed")
+        expect(SignedOutFolders.idle(second, accountID: account.id, mountedRoots: [], pending: none), "an idle signed-out folder leaves the list")
+        expect(SignedOutFolders.idle(second, accountID: nil, mountedRoots: [], pending: none), "any signed-out account's idle folder, after switching")
+        expect(!SignedOutFolders.idle(second, accountID: "another-account", mountedRoots: [], pending: none), "another account's sign-out leaves it")
+        expect(!SignedOutFolders.idle(second, accountID: account.id, mountedRoots: [], pending: { _, _ in 2 }), "files waiting to upload keep it listed")
+        expect(!SignedOutFolders.idle(second, accountID: account.id, mountedRoots: [], pending: { _, _ in nil }), "an unreadable count keeps it listed")
+        let secondPath = second.standardizedFileURL.resolvingSymlinksInPath().path
+        expect(!SignedOutFolders.idle(second, accountID: account.id, mountedRoots: [secondPath], pending: none), "a drive mounted from it keeps it listed")
+        // A saved mount point that another account's drive now uses says nothing about this folder.
+        var stale = try ProfileStore(root: second).list()[0]
+        stale.mountPoint = "/Volumes/ParaOS-B"
+        try ProfileStore(root: second).save(stale, overwrite: true)
+        expect(SignedOutFolders.idle(second, accountID: account.id, mountedRoots: ["/somewhere/else"], pending: none),
+               "a drive mounted from another folder at its old mount point doesn't keep it listed")
         let signedIn = try seedSignedIn(base.appendingPathComponent("still-signed-in", isDirectory: true), vault: vault, drive: true)
-        expect(!SignedOutFolders.idle(signedIn, accountID: nil, mounted: [], pending: none), "a signed-in folder stays listed")
+        expect(!SignedOutFolders.idle(signedIn, accountID: nil, mountedRoots: [], pending: none), "a signed-in folder stays listed")
         return failures
     }
 

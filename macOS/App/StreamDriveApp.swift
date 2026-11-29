@@ -136,6 +136,8 @@ final class MenuModel: ObservableObject {
     @Published var mounting = false { didSet { if !mounting { mountingFolder = nil } } }
     /// The state folder whose drive is mounting.
     @Published private(set) var mountingFolder: String?
+    /// Accounts being signed out: their drives don't mount until the sign-out ends (MenuModel.ejectDrives(ofAccount:)).
+    private var signingOutAccounts: Set<String> = []
     /// The first drive of each known folder besides the selected one, read in `reload()`.
     private(set) var otherFolderDrives: [(root: URL, profile: DriveProfile)] = []
     @Published var mountMessage: String? { didSet { if mountMessage == nil { mountMessageFolder = nil } } }
@@ -347,19 +349,30 @@ final class MenuModel: ObservableObject {
 
     // MARK: Signing out
 
-    /// Sign-out: ejects every mounted drive of the account in every folder ParaAir knows, off the main thread, and
-    /// returns the names of the drives that stayed mounted because files are open on them (nothing is forced closed).
-    /// Those folders stop waiting for a login mount or Connect, so nothing reconnects them while sign-out runs. Ejecting
-    /// keeps files waiting to upload on this Mac.
+    /// Sign-out: stops the account's drives from mounting until the sign-out ends, cancels the selected drive's Finder
+    /// setup if it is the account's, waits up to 30 seconds for a mount of one of its drives already under way, then
+    /// ejects every drive of the account mounted from a folder ParaAir knows, off the main thread. Returns the names of
+    /// drives that stayed mounted because files are open on them, or that were still connecting (nothing is forced
+    /// closed). Ejecting keeps files waiting to upload on this Mac.
     func ejectDrives(ofAccount accountID: String) async -> [String] {
-        let live = Set(ParaAirVolumes.mountedPaths())
-        var paths: [String] = []
+        signingOutAccounts.insert(accountID)
+        var roots: [URL] = []
         for root in knownStateRoots() {
             let drives = ((try? ProfileStore(root: root).list()) ?? []).filter { $0.backend == .paraairCloud && $0.cloudAccountID == accountID }
             guard !drives.isEmpty else { continue }
+            roots.append(root)
             pendingLoginMounts.removeAll { $0.path == root.path }
-            paths += drives.compactMap(\.mountPoint).filter(live.contains)
+            if root == stateRoot { finderSetup.cancelContinuation() }
         }
+        let deadline = Date().addingTimeInterval(30)
+        while mounting, let folder = mountingFolder, roots.contains(where: { $0.path == folder }), Date() < deadline {
+            try? await Task.sleep(nanoseconds: 200_000_000)
+        }
+        if mounting, let folder = mountingFolder, let root = roots.first(where: { $0.path == folder }) {
+            AppLog.mount.notice("sign-out waits: a drive is still connecting")
+            return [((try? ProfileStore(root: root).list())?.first?.finderName) ?? root.lastPathComponent]
+        }
+        let paths = roots.flatMap { ParaAirVolumes.mountedPaths(fromStateRoot: $0) }
         guard !paths.isEmpty else { return [] }
         AppLog.mount.notice("eject for sign-out drives=\(paths.count)")
         let results = await withCheckedContinuation { continuation in
@@ -367,6 +380,13 @@ final class MenuModel: ObservableObject {
         }
         reload()
         return results.filter { !$0.ejected }.map(\.name)
+    }
+
+    /// The end of a sign-out that ejected drives: the account's drives may mount again (after signing in again), and
+    /// after a sign-out its other folders leave the Drives list once idle.
+    func finishSignOut(accountID: String, signedOut: Bool) {
+        signingOutAccounts.remove(accountID)
+        if signedOut { forgetSignedOutFolders(accountID: accountID) }
     }
 
     /// Takes other folders off the Drives list once their account is signed out there, their drives are unmounted and
@@ -378,10 +398,10 @@ final class MenuModel: ObservableObject {
         let selected = stateRoot.standardizedFileURL
         let candidates = knownStateRoots().filter { $0 != selected && mountingFolder != $0.path }
         guard !candidates.isEmpty else { return }
-        let live = Set(ParaAirVolumes.mountedPaths())
+        let mountedRoots = Set(ParaAirVolumes.mountedByStateRoot().map(\.stateRoot))
         Task {
             let idle = (try? await ParaAirCloudBlocking.run {
-                candidates.filter { SignedOutFolders.idle($0, accountID: accountID, mounted: live) }
+                candidates.filter { SignedOutFolders.idle($0, accountID: accountID, mountedRoots: mountedRoots) }
             }) ?? []
             for root in idle where root != stateRoot.standardizedFileURL && isKnown(root) {
                 AppLog.lifecycle.notice("forgetting a signed-out folder")
@@ -434,7 +454,7 @@ final class MenuModel: ObservableObject {
         cloudAccount.knownStateRoots = { [weak self] in self?.knownStateRoots() ?? [] }
         cloudAccount.signedInFolder = { [weak self] root in self?.rememberStateRoot(root) }
         cloudAccount.ejectAccountDrives = { [weak self] accountID in await self?.ejectDrives(ofAccount: accountID) ?? [] }
-        cloudAccount.accountSignedOut = { [weak self] accountID in self?.forgetSignedOutFolders(accountID: accountID) }
+        cloudAccount.signOutFinished = { [weak self] accountID, signedOut in self?.finishSignOut(accountID: accountID, signedOut: signedOut) }
     }
 
     private func logLifecycle(_ event: String) {
@@ -969,6 +989,10 @@ final class MenuModel: ObservableObject {
     /// with a kept folder's drive go to `otherDriveIssues`, not to the selected drive's message.
     private func mount(_ profile: DriveProfile, root: URL, readiness: AutoMountReadiness) {
         refreshMountTable()
+        if let account = profile.cloudAccountID, signingOutAccounts.contains(account) {
+            AppLog.mount.notice("mount skipped gate=signing-out")
+            return
+        }
         guard !mounting, !isMounted(profile) else {
             AppLog.mount.notice("mount skipped gate=\(self.mounting ? "mounting" : "mounted", privacy: .public)")
             return
