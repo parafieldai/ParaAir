@@ -130,7 +130,7 @@ private func read(_ item: FSItem, volume: StreamDriveVolume, offset: Int64 = 0, 
 }
 private func seconds(since start: DispatchTime) -> Double { Double(DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1e9 }
 /// Upload scheduling: open-mode tracking, and a synchronize that uploads off the
-/// serial queue without reordering writes queued before it.
+/// operations queue without reordering writes queued before it.
 private func runUploadChecks(_ base: URL) throws {
     let fixture = base.appendingPathComponent("upload-" + UUID().uuidString, isDirectory: true)
     try FileManager.default.createDirectory(at: fixture, withIntermediateDirectories: true)
@@ -186,7 +186,7 @@ private func runUploadChecks(_ base: URL) throws {
     try check(try engine.uploads().isEmpty, "synchronize left pending uploads")
 }
 /// Concurrent reads: a cold fetch blocks nothing else, a rename during a read keeps
-/// its bytes, and a read under an in-flight rename waits for it on the serial queue.
+/// its bytes, a read under an in-flight rename waits for it, and other paths don't wait for a rename in storage.
 private func runConcurrencyChecks(_ base: URL) throws {
     let fixture = base.appendingPathComponent("reads-" + UUID().uuidString, isDirectory: true)
     try FileManager.default.createDirectory(at: fixture, withIntermediateDirectories: true)
@@ -247,11 +247,39 @@ private func runConcurrencyChecks(_ base: URL) throws {
     try check(upload.entered.wait(timeout: .now() + 10) == .success, "The rename did not start its upload")
     let childRead = startRead(child, volume: volume, length: 5)
     Thread.sleep(forTimeInterval: 0.3)
-    try check(!childRead.finished, "A read under an in-flight rename did not wait for it on the serial queue")
+    try check(!childRead.finished, "A read under an in-flight rename did not wait for it")
     upload.release.signal()
     try renamed.result()
     try check(try childRead.result() == Data("child".utf8), "The read after the rename returned wrong bytes")
     try check((child as? DriveItem)?.path == "/renamed-folder/child", "The rename left a stale child path")
+
+    // A rename waiting for storage holds up only what touches its two paths: a lookup, a create and a write elsewhere
+    // go on meanwhile, and a lookup of the destination waits for it.
+    try Data("held".utf8).write(to: remote.appendingPathComponent("held"))
+    let heldItem = try lookup("held", directory: root, volume: volume)
+    let move = backend.gate("move /held")
+    let heldRename = PendingCall<Void>()
+    volume.renameItem(heldItem, inDirectory: root, named: FSFileName(string: "held"), to: FSFileName(string: "held2"),
+                      inDirectory: root, overItem: nil) { _, error in heldRename.finish(error.map { .failure($0) } ?? .success(())) }
+    try check(move.entered.wait(timeout: .now() + 10) == .success, "The rename did not reach storage")
+    let destination = PendingCall<FSItem>()
+    volume.lookupItem(named: FSFileName(string: "held2"), inDirectory: root) { item, _, error in
+        destination.finish(item.map { .success($0) } ?? .failure(error ?? DriveError(EIO, "Lookup returned no item")))
+    }
+    let elsewhere = DispatchTime.now()
+    _ = try lookup("warm", directory: root, volume: volume)
+    let made: FSItem = try response { done in
+        volume.createItem(named: FSFileName(string: "made"), type: .file, inDirectory: root, attributes: FSItem.SetAttributesRequest()) { item, _, error in
+            if let error { done(.failure(error)) } else if let item { done(.success(item)) }
+            else { done(.failure(DriveError(EIO, "Create returned no item"))) }
+        }
+    }
+    try call { done in volume.write(contents: Data("made".utf8), to: made, at: 0) { _, error in done(error) } }
+    try check(seconds(since: elsewhere) < 2, "Operations on other paths waited for a rename in storage")
+    try check(!heldRename.finished && !destination.finished, "The rename, or a lookup of its destination, finished while storage held it")
+    move.release.signal()
+    try heldRename.result()
+    try check((try destination.result() as? DriveItem)?.path == "/held2", "The destination's lookup didn't wait for the rename")
 }
 /// A quota-style backend reports volume sizes and the profile's block size as ioSize.
 private func runCapacityChecks(_ base: URL) throws {

@@ -99,7 +99,7 @@ private final class ObservedBackend: StorageBackend, @unchecked Sendable {
 /// matching call only. `.before` holds the call before it runs; `.after` runs it
 /// first, so it returns what storage said before the release.
 private final class GatedBackend: StorageBackend, @unchecked Sendable {
-    enum Operation: String { case stat, list, read, readSnapshot, move }
+    enum Operation: String { case stat, list, read, readSnapshot, move, mkdir, remove }
     enum Timing { case before, after }
     final class Gate: @unchecked Sendable {
         let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
@@ -152,8 +152,8 @@ private final class GatedBackend: StorageBackend, @unchecked Sendable {
         try base.commitStatus(transactionID: transactionID, path: path, expectedVersion: expectedVersion)
     }
     func capacity() throws -> VolumeCapacity? { try base.capacity() }
-    func createDirectory(_ path: String) throws -> FileEntry { try base.createDirectory(path) }
-    func remove(_ path: String, directory: Bool) throws { try base.remove(path, directory: directory) }
+    func createDirectory(_ path: String) throws -> FileEntry { try pass(.mkdir, path) { try base.createDirectory(path) } }
+    func remove(_ path: String, directory: Bool) throws { try pass(.remove, path) { try base.remove(path, directory: directory) } }
 }
 
 /// Runs one engine call on another thread.
@@ -1650,5 +1650,76 @@ final class EngineTests: XCTestCase {
         XCTAssertEqual(try lookup.result().size, 1)
         expectError(ENOENT, try drive.stat("/a"))
         XCTAssertEqual(try drive.list("/").map(\.name), ["c"])
+    }
+
+    // MARK: Renames, removals and mkdirs in storage don't hold the state lock (2026-11-29)
+
+    /// While a rename, a removal or a mkdir waits for storage, the rest of the drive goes on: cached reads, lookups,
+    /// new files and other renames elsewhere.
+    func testNamespaceChangesInStorageDoNotHoldTheStateLock() throws {
+        try seed("a", Data("a".utf8)); try seed("b", Data("bbbb".utf8)); try seed("gone", Data("g".utf8))
+        let gated = GatedBackend(backend), drive = try gatedEngine(gated)
+        XCTAssertEqual(try drive.read("/b", offset: 0, length: 4), Data("bbbb".utf8))
+        _ = try drive.stat("/"); _ = try drive.stat("/gone")
+        for (operation, path, change) in [(GatedBackend.Operation.move, "/a", { try drive.move("/a", to: "/a2") }),
+                                          (.remove, "/gone", { try drive.remove("/gone", directory: false) }),
+                                          (.mkdir, "/folder", { _ = try drive.create("/folder", directory: true) })] {
+            let gate = gated.hold(operation, path)
+            let held = Background { try change() }
+            XCTAssertEqual(gate.entered.wait(timeout: .now() + 5), .success)
+            let elapsed = try seconds {
+                XCTAssertEqual(try drive.read("/b", offset: 1, length: 2), Data("bb".utf8))
+                XCTAssertEqual(try drive.stat("/b").size, 4)
+                let name = "/new-" + operation.rawValue
+                _ = try drive.create(name, directory: false)
+                _ = try drive.write(name, offset: 0, data: Data("n".utf8))
+            }
+            XCTAssertLessThan(elapsed, 2, "\(operation) in storage held up the drive")
+            XCTAssertFalse(held.finished)
+            gate.release.signal()
+            try held.result()
+        }
+        XCTAssertEqual(try drive.stat("/a2").size, 1)
+        expectError(ENOENT, try drive.stat("/gone"))
+        XCTAssertEqual(try drive.stat("/folder").kind, .directory)
+    }
+
+    /// A write to a file inside a folder whose rename is in storage waits for it (here from another engine on the
+    /// drive's state, as the CLI would), then finds the file gone instead of starting a journal at the old path.
+    func testAWriteUnderAFolderBeingRenamedWaitsAndLeavesNoJournalBehind() throws {
+        try FileManager.default.createDirectory(at: remote.appendingPathComponent("d"), withIntermediateDirectories: false)
+        try seed("d/x", Data("x".utf8))
+        let gated = GatedBackend(backend), mover = try gatedEngine(gated), writer = try cloudLikeEngine()
+        XCTAssertEqual(try writer.stat("/d/x").size, 1)
+        let gate = gated.hold(.move, "/d")
+        let rename = Background { try mover.move("/d", to: "/e") }
+        XCTAssertEqual(gate.entered.wait(timeout: .now() + 5), .success)
+        let write = Background { try writer.write("/d/x", offset: 0, data: Data("late".utf8)) }
+        usleep(300_000)
+        XCTAssertFalse(write.finished, "a write under a folder being renamed didn't wait for it")
+        gate.release.signal()
+        try rename.result()
+        XCTAssertThrowsError(try write.result()) { XCTAssertEqual(($0 as? DriveError)?.code, ENOENT) }
+        XCTAssertTrue(try writer.uploads().isEmpty, "the write left a journal at the old path")
+        XCTAssertEqual(try writer.read("/e/x", offset: 0, length: 1), Data("x".utf8))
+    }
+
+    /// Fences of a process that is gone (a crash during a rename) don't hold anything up.
+    func testAFenceOfAProcessThatIsGoneIsIgnored() throws {
+        struct Fence: Codable { var id: String; var paths: [String]; var pid: Int32; var at: Int64 }
+        let finished = Process()
+        finished.executableURL = URL(fileURLWithPath: "/usr/bin/true")
+        try finished.run(); finished.waitUntilExit()
+        let drive = try cloudLikeEngine()
+        try Database(state.appendingPathComponent("state.sqlite3"))
+            .put("nsbusy", "stale", Fence(id: "stale", paths: ["/"], pid: finished.processIdentifier, at: nanoseconds()))
+        let elapsed = try seconds {
+            _ = try drive.create("/f", directory: false)
+            _ = try drive.write("/f", offset: 0, data: Data("f".utf8))
+            _ = try drive.create("/dir", directory: true)
+        }
+        XCTAssertLessThan(elapsed, 2)
+        let left: [Fence] = try Database(state.appendingPathComponent("state.sqlite3")).all("nsbusy")
+        XCTAssertTrue(left.isEmpty, "the stale fence was kept")
     }
 }

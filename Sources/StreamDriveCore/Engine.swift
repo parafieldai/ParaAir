@@ -298,6 +298,13 @@ private struct Absence: Codable { var verified: Int64 }
 /// nanoseconds. Shared by every process on the drive's state: what a request begun earlier found at the path or beneath
 /// it, or in the folder's listing, may predate the change, so it isn't recorded (changedLocallySince). Kept 10 minutes.
 private struct NamespaceChange: Codable { var path: String; var at: Int64 }
+/// A rename, removal or mkdir in flight in storage, stored as ("nsbusy", id) while its request runs outside the state
+/// lock: the paths it changes (with everything beneath them) and the process running it. Until it ends, a write, create
+/// or namespace change there waits, in every process on the drive's state, as each of them waited for the state lock
+/// before; everything else goes on. A fence whose process is gone, or older than 10 minutes, no longer counts.
+private struct NamespaceFence: Codable { var id: String; var paths: [String]; var pid: Int32; var at: Int64 }
+/// Thrown under the state lock when a fence covers the path; the caller waits outside the lock and tries again (unfenced).
+private struct Fenced: Error {}
 /// When a saved folder listing ("listing") was fetched: the start of the request that returned it.
 private struct ListingStamp: Codable { var verified: Int64 }
 /// A file or folder the change feed (or a change made outside the mount) named, kept until the mounted drive's
@@ -388,7 +395,8 @@ private struct ReadPlan {
 /// acknowledges writes only after the immutable payload and journal are durable.
 ///
 /// Lock order: legacyUploadLock (shared) -> per-path upload lock -> state lock -> memory.
-/// Network calls never run under `memory`; uploads never run under the state lock.
+/// Network calls never run under `memory`; uploads never run under the state lock, and neither do renames, removals
+/// and mkdirs, which hold a fence (NamespaceFence) on their paths instead.
 public final class Engine {
     /// Called after each upload publishes, outside the state lock, with the entry storage now has: the version this
     /// Mac's own change produced. The mounted drive's extension records it, so its own upload never reads as a
@@ -901,6 +909,9 @@ public final class Engine {
         if Housekeeping.isRefused(path) || (directory && Housekeeping.isLocalOnly(path)) {
             throw DriveError(EACCES, "macOS system folders are not stored on this drive")
         }
+        enum Prepared { case file(FileEntry), directory(fence: String, started: Int64) }
+        // A rename or removal in storage covering the path is waited for (Fenced), then the checks run again.
+        let prepared: Prepared = try unfenced {
         // Existence checks may refresh metadata, so they run before the state lock. Storage refusing this version
         // on the way makes the drive read-only (refuseIfUpdateRequired), not a failed lookup.
         try readOnlyIfRefused(path) {
@@ -908,25 +919,43 @@ public final class Engine {
             catch let error as DriveError where error.code == ENOENT {} // Only a confirmed missing path permits creation.
             if !directory { guard try stat(parent(path)).kind == .directory else { throw DriveError(ENOTDIR, "Parent is not a directory") } }
         }
-        return try lock.withLock {
+        return try lock.withLock { () -> Prepared in
             try refuseIfUpdateRequired(path)
             if let _: Journal = try db.get("journal", path) { throw DriveError(EEXIST, "Path already exists") }
-            if directory {
-                let started = now()
-                let entry: FileEntry
-                do { entry = try backend.createDirectory(path) }
-                catch let error as DriveError where error.code == EEXIST {
-                    // Another device has it: whatever this Mac remembered as absent there is wrong.
-                    try db.delete("absent", path); throw error
-                }
+            // Made since the check above, by another create here or in another process.
+            if let made: Metadata = try db.get("metadata", path), now() - made.verified < metadataLifetime {
+                throw DriveError(EEXIST, "Path already exists")
+            }
+            if try fenced(path, beneath: directory) { throw Fenced() }
+            if directory { return .directory(fence: try beginFence([path]), started: now()) }
+            return .file(try createJournal(path))
+        }
+        }
+        switch prepared {
+        case .file(let entry):
+            touched(path)
+            return entry
+        case .directory(let fence, let started):
+            defer { endFence(fence) }
+            let entry: FileEntry
+            do { entry = try backend.createDirectory(path) }
+            catch let error as DriveError where error.code == EEXIST {
+                // Another device has it: whatever this Mac remembered as absent there is wrong.
+                try lock.withLock { try db.delete("absent", path) }; throw error
+            }
+            try lock.withLock {
                 noteIndexChange()
                 try db.transaction {
                     try noteNamespaceChange(path); try record(entry); try updateSavedListing(with: entry)
                     // A folder storage just made is empty: names looked up in it are absent without asking (knownAbsent).
                     try db.put("listing", path, [FileEntry]()); try db.put("listingat", path, ListingStamp(verified: started))
                 }
-                return entry
             }
+            return entry
+        }
+    }
+    /// Under the state lock: the journal of a new file at `path`.
+    private func createJournal(_ path: String) throws -> FileEntry {
             try ensureJournalSpace(0)
             let timestamp = now()
             let pending = Journal(transactionID: UUID().uuidString, path: path, base: nil, size: 0,
@@ -936,9 +965,7 @@ public final class Engine {
                 try db.put("journal", path, pending); try db.delete("absent", path); try noteNamespaceChange(path, listing: false)
                 try invalidatePins(under: path)
             }
-            touched(path)
             return pending.entry
-        }
     }
     public func truncate(_ value: String, size: Int64) throws {
         let path = try canonicalPath(value)
@@ -957,6 +984,7 @@ public final class Engine {
     /// payloads the change left unused.
     private func withWritableJournal<T>(_ path: String, cleansUp: Bool = false, _ body: (inout Journal) throws -> T) throws -> T {
         var drains = 0, missing = 0, copies = 0
+        var fencedSince: DispatchTime?
         while true {
             // A new journal's base comes from metadata refreshed outside the state lock. That refresh, or an upload
             // or commit check below, may be what learns that storage refuses this version: checked again under the
@@ -966,6 +994,8 @@ public final class Engine {
             do {
                 access = try lock.withLock {
                     try refuseIfUpdateRequired(path)
+                    // A rename or removal of the file or a folder above it is in storage now: wait for it (unfenced).
+                    if try fenced(path) { throw Fenced() }
                     let save = { (journal: Journal) in
                         try self.db.transaction { try self.db.put("journal", path, journal); try self.invalidatePins(under: path) }
                         if cleansUp { try self.recoverOrphans() }
@@ -994,6 +1024,11 @@ public final class Engine {
                     try save(fresh)
                     return .done(result)
                 }
+            } catch is Fenced {
+                fencedSince = fencedSince ?? DispatchTime.now()
+                guard DispatchTime.now() < fencedSince! + 120 else { throw DriveError(EBUSY, "A rename or deletion is in progress here; retry") }
+                usleep(5_000)
+                continue
             } catch is JournalFull {
                 // Publishing other files can make room. No state lock is held here.
                 // Offline, nothing can drain, so fail at once.
@@ -1348,15 +1383,23 @@ public final class Engine {
         if from == to, from != "/" { _ = try stat(from); return }
         guard from != "/", to != "/", !contains(from, to) else { throw DriveError(EINVAL, "Invalid rename") }
         try settleChanges(under: [from, to])
-        try lock.withLock {
+        let fence = try unfenced { try lock.withLock { () -> String in
             // Namespace changes require connectivity. Flush affected files first
             // so rename cannot orphan a journal or erase an acknowledged save.
             let pending: [Journal] = try db.all("journal")
             guard !pending.contains(where: { !Housekeeping.staysLocal($0.path) && (contains(from, $0.path) || contains(to, $0.path)) }) else {
                 throw DriveError(EBUSY, "File changed during rename preparation; retry after saving")
             }
-            let moved = try backend.moveReturningEntry(from, to: to)
+            // Until the rename ends, no journal starts at either name or beneath (writers wait for the fence).
+            if try fenced(from, beneath: true) || fenced(to, beneath: true) { throw Fenced() }
+            return try beginFence([from, to])
+        } }
+        defer { endFence(fence) }
+        let moved = try backend.moveReturningEntry(from, to: to)
+        try lock.withLock {
             noteIndexChange()
+            // Housekeeping files written meanwhile follow too.
+            let pending: [Journal] = try db.all("journal")
             try rekeyLocalFiles(pending, from: from, to: to)
             try rekeyConflictRecords(from: from, to: to)
             try db.transaction {
@@ -1386,20 +1429,26 @@ public final class Engine {
         // A file that never reached storage is gone once its change is: nothing to upload first, nothing to remove there.
         if !directory, try discardNewFile(path) { return }
         try settleChanges(under: [path])
-        try lock.withLock {
+        let fence = try unfenced { try lock.withLock { () -> String in
             let pending: [Journal] = try db.all("journal")
             guard !pending.contains(where: { !Housekeeping.staysLocal($0.path) && contains(path, $0.path) }) else {
                 throw DriveError(EBUSY, "File changed during removal preparation; retry after saving")
             }
-            do { try backend.remove(path, directory: directory) }
-            catch let error as DriveError where directory && error.code == ENOTEMPTY {
-                // Earlier versions stored housekeeping files. They are hidden now, but
-                // storage still counts them, so a folder holding only those is emptied.
-                let leftovers = try backend.list(path)
-                guard !leftovers.isEmpty, leftovers.allSatisfy(Housekeeping.hides) else { throw error }
-                for entry in leftovers { try backend.remove(entry.path, directory: entry.kind == .directory) }
-                try backend.remove(path, directory: true)
-            }
+            if try fenced(path, beneath: true) { throw Fenced() }
+            return try beginFence([path])
+        } }
+        defer { endFence(fence) }
+        do { try backend.remove(path, directory: directory) }
+        catch let error as DriveError where directory && error.code == ENOTEMPTY {
+            // Earlier versions stored housekeeping files. They are hidden now, but
+            // storage still counts them, so a folder holding only those is emptied.
+            let leftovers = try backend.list(path)
+            guard !leftovers.isEmpty, leftovers.allSatisfy(Housekeeping.hides) else { throw error }
+            for entry in leftovers { try backend.remove(entry.path, directory: entry.kind == .directory) }
+            try backend.remove(path, directory: true)
+        }
+        try lock.withLock {
+            let pending: [Journal] = try db.all("journal")
             noteIndexChange()
             try db.transaction {
                 for item in pending where Housekeeping.staysLocal(item.path) && contains(path, item.path) { try db.delete("journal", item.path) }
@@ -1419,14 +1468,15 @@ public final class Engine {
     /// local-only destination is replaced, as rename(2) does.
     private func moveLocal(_ from: String, to: String) throws {
         _ = try stat(parent(to))
-        try lock.withLock {
+        try unfenced { try lock.withLock {
+            if try fenced(from) || fenced(to) { throw Fenced() }
             guard var item: Journal = try db.get("journal", from) else { throw DriveError(ENOENT, "No such file") }
             guard from != to else { return }
             try noteNamespaceChange(from, listing: false); try noteNamespaceChange(to, listing: false)
             item.path = to
             try db.transaction { try db.delete("journal", from); try db.put("journal", to, item) }
             try recoverOrphans()
-        }
+        } }
         touched(to)
     }
     /// After a rename in storage, local-only files inside `from` follow it, and those
@@ -1573,6 +1623,49 @@ public final class Engine {
     /// Under the state lock: forgets the metadata and saved listings of `path` and everything beneath it.
     private func forgetSubtree(_ path: String) throws {
         try db.deleteSubtree("metadata", path); try db.deleteSubtree("listing", path); try db.deleteSubtree("listingat", path)
+    }
+
+    /// Fences this process holds (shared by its engines, which may share a drive's state). Guarded by `fenceLock`.
+    private static var heldFences = Set<String>()
+    private static let fenceLock = NSLock()
+    /// Under the state lock: whether a namespace change in flight (NamespaceFence) covers `path`, at it or a folder above
+    /// it, or with `beneath` anything under it too. Fences of processes that are gone are dropped.
+    private func fenced(_ path: String, beneath: Bool = false) throws -> Bool {
+        let fences: [NamespaceFence] = try db.all("nsbusy")
+        guard !fences.isEmpty else { return false }
+        let clock = now(), me = getpid()
+        var covered = false
+        for fence in fences {
+            let live = clock - fence.at < 600_000_000_000
+                && (fence.pid == me ? Self.fenceLock.withLock { Self.heldFences.contains(fence.id) } : (kill(fence.pid, 0) == 0 || errno == EPERM))
+            guard live else { try db.delete("nsbusy", fence.id); continue }
+            if fence.paths.contains(where: { contains($0, path) || (beneath && contains(path, $0)) }) { covered = true }
+        }
+        return covered
+    }
+    /// Under the state lock: fences `paths` for a namespace change about to go to storage; returns its id.
+    private func beginFence(_ paths: [String]) throws -> String {
+        let id = UUID().uuidString
+        try db.put("nsbusy", id, NamespaceFence(id: id, paths: paths, pid: getpid(), at: now()))
+        _ = Self.fenceLock.withLock { Self.heldFences.insert(id) }
+        return id
+    }
+    /// Ends a fence, whatever happened to its request. Takes the state lock.
+    private func endFence(_ id: String) {
+        try? lock.withLock { try db.delete("nsbusy", id) }
+        _ = Self.fenceLock.withLock { Self.heldFences.remove(id) }
+    }
+    /// Runs `body`, which takes the state lock and throws Fenced while a namespace change in flight covers its path,
+    /// until it doesn't, waiting outside the lock: in-process and cross-process changes alike end within one storage
+    /// request. EBUSY after two minutes.
+    private func unfenced<T>(_ body: () throws -> T) throws -> T {
+        let deadline = DispatchTime.now() + 120
+        while true {
+            do { return try body() } catch is Fenced {
+                guard DispatchTime.now() < deadline else { throw DriveError(EBUSY, "A rename or deletion is in progress here; retry") }
+                usleep(5_000)
+            }
+        }
     }
     /// Marks pins covering `path` incomplete. A pin in progress learns of it at completion.
     private func invalidatePins(under path: String, except pinning: String? = nil) throws {
@@ -1826,6 +1919,7 @@ public final class Engine {
             let theirs = (try? backend.stat(path)).flatMap { $0.kind == .file ? $0.version : nil }
             return try lock.withLock {
                 try refuseIfUpdateRequired(target)
+                if try fenced(path) || fenced(target) { throw DriveError(EBUSY, "A rename or deletion is in progress here. Try again.") }
                 guard let current: Journal = try db.get("journal", path), unchanged(current, since: item) else {
                     throw DriveError(EBUSY, "The file changed meanwhile, and its newer change is kept. Try again.")
                 }
