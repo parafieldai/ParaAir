@@ -162,12 +162,38 @@ public struct DriveProfile: Codable, Equatable, Sendable {
 public final class ProfileStore {
     public let root: URL
     public init(root: URL) { self.root = root.standardizedFileURL }
+    /// Default state root when `--state-dir` and `STREAMDRIVE_HOME` are unset. On macOS 15, new installs use the app
+    /// group container so the sandboxed FSKit extension can access state; after upgrading from macOS 15 to macOS 26+, an
+    /// existing app-group state root is preserved when the Application Support default has not been initialized yet.
+    public static func defaultRoot(home: URL = FileManager.default.homeDirectoryForCurrentUser,
+                                   environment: [String: String] = ProcessInfo.processInfo.environment,
+                                   prefersAppGroup: Bool = StandInDiskConfig.usesAppGroupDefaultRoot) -> URL {
+        #if os(macOS)
+        let appGroupRoot = StandInDiskConfig.groupContainerURL(home: home).appendingPathComponent("StreamDrive", isDirectory: true).standardizedFileURL
+        let appSupportRoot = PlatformFS.defaultStateRoot(home: home, environment: environment).standardizedFileURL
+        if prefersAppGroup {
+            return appGroupRoot
+        }
+        let hasExistingState = { (dir: URL) -> Bool in
+            FileManager.default.fileExists(atPath: dir.appendingPathComponent("profiles").path)
+                || FileManager.default.fileExists(atPath: dir.appendingPathComponent("cloud-accounts").path)
+                || FileManager.default.fileExists(atPath: dir.appendingPathComponent("connections").path)
+        }
+        if !hasExistingState(appSupportRoot), hasExistingState(appGroupRoot) {
+            return appGroupRoot
+        }
+        return appSupportRoot
+        #else
+        _ = prefersAppGroup
+        return PlatformFS.defaultStateRoot(home: home, environment: environment)
+        #endif
+    }
     public static func resolveRoot(explicit: String?, environment: [String: String] = ProcessInfo.processInfo.environment) -> URL {
         if let explicit, !explicit.isEmpty { return URL(fileURLWithPath: (explicit as NSString).expandingTildeInPath).standardizedFileURL }
         if let configured = environment["STREAMDRIVE_HOME"], !configured.isEmpty {
             return URL(fileURLWithPath: (configured as NSString).expandingTildeInPath).standardizedFileURL
         }
-        return PlatformFS.defaultStateRoot(environment: environment)
+        return defaultRoot(environment: environment)
     }
     public func save(_ profile: DriveProfile, overwrite: Bool = false) throws {
         try profile.validate()

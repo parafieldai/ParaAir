@@ -135,7 +135,7 @@ def preflight(arguments):
     templates = {
         "app": plistlib.loads((ROOT / "macOS/App/StreamDrive.entitlements").read_bytes()),
         "extension": plistlib.loads((ROOT / "macOS/Extension/StreamDriveFS.entitlements").read_bytes()),
-        "cli": {},
+        "cli": {"com.apple.security.application-groups": ["3LHSL95J9H.dev.streamdrive.app"]},
     }
     for role, bundle_id in BUNDLES.items():
         encoded, profile = decode_profile(getattr(arguments, role + "_profile"))

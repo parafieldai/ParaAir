@@ -140,7 +140,7 @@ launcher_binaries=()
 volumes_binaries=()
 for architecture in $native_archs; do
   binary="$products/ParaAir-app-$architecture"
-  xcrun swiftc -parse-as-library -O -target "$architecture-apple-macos26.0" -sdk "$sdk" \
+  xcrun swiftc -parse-as-library -O -target "$architecture-apple-macos15.6" -sdk "$sdk" \
     -module-cache-path "$root/.build/xcode/ModuleCache.noindex" \
     -I "$products" -I "$root/Sources/CSQLite" -I "$root/macOS/CFinderSidebar" \
     -F "$sparkle_dir" -Xlinker -rpath -Xlinker @executable_path/../Frameworks \
@@ -148,19 +148,19 @@ for architecture in $native_archs; do
     -lsqlite3 -o "$binary"
   app_binaries+=("$binary")
   cli_binary="$products/ParaAir-cli-$architecture"
-  xcrun swiftc -parse-as-library -O -target "$architecture-apple-macos26.0" -sdk "$sdk" \
+  xcrun swiftc -parse-as-library -O -target "$architecture-apple-macos15.6" -sdk "$sdk" \
     -module-cache-path "$root/.build/xcode/ModuleCache.noindex" \
     -I "$products" -I "$root/Sources/CSQLite" \
     "$root/Sources/StreamDriveCLI/"*.swift "$products/StreamDriveCore.o" \
     -lsqlite3 -o "$cli_binary"
   cli_binaries+=("$cli_binary")
   launcher_binary="$products/ParaAir-cli-launcher-$architecture"
-  xcrun clang -O2 -Wall -Wextra -Werror -target "$architecture-apple-macos26.0" -isysroot "$sdk" \
+  xcrun clang -O2 -Wall -Wextra -Werror -target "$architecture-apple-macos15.6" -isysroot "$sdk" \
     "$root/scripts/cli-launcher.c" -o "$launcher_binary"
   launcher_binaries+=("$launcher_binary")
   # macOS 26's /Volumes helper: its own small binary from two files, so nothing else runs as root.
   volumes_binary="$products/ParaAir-volumes-$architecture"
-  xcrun swiftc -O -target "$architecture-apple-macos26.0" -sdk "$sdk" \
+  xcrun swiftc -O -target "$architecture-apple-macos15.6" -sdk "$sdk" \
     -module-cache-path "$root/.build/xcode/ModuleCache.noindex" \
     "$root/Sources/StreamDriveCore/VolumesFolder.swift" "$root/macOS/VolumesHelper/main.swift" -o "$volumes_binary"
   volumes_binaries+=("$volumes_binary")
@@ -184,7 +184,7 @@ if [[ -n "${STREAMDRIVE_SIGN_IDENTITY:-}" ]]; then app_id=dev.streamdrive.app; f
 /usr/bin/plutil -replace CFBundleShortVersionString -string "$app_version" "$app/Contents/Info.plist"
 /usr/bin/plutil -replace CFBundleVersion -string "$app_build" "$app/Contents/Info.plist"
 [[ -z "${PARAAIR_RELEASE_TAG:-}" ]] || /usr/bin/plutil -replace ParaAirReleaseTag -string "$PARAAIR_RELEASE_TAG" "$app/Contents/Info.plist"
-/usr/bin/plutil -replace LSMinimumSystemVersion -string 26.0 "$app/Contents/Info.plist"
+/usr/bin/plutil -replace LSMinimumSystemVersion -string 15.6 "$app/Contents/Info.plist"
 # The /Volumes helper's launchd job, named and labelled after this build's app identifier (SMAppService.daemon).
 # The output folder is reused between builds: drop a job left by a build with the other app identifier.
 rm -rf "$app/Contents/Library/LaunchDaemons"
@@ -200,7 +200,7 @@ mkdir -p "$app/Contents/Resources"
 # App icon: the Icon Composer file (macOS 26 rounded square with Liquid Glass), compiled to Assets.car
 # (CFBundleIconName) plus a flat ParaAir.icns (CFBundleIconFile). ParaAirIcon.* stay for the drive and disk image.
 icon_out="$(mktemp -d)"
-xcrun actool "$root/macOS/Resources/ParaAir.icon" --compile "$icon_out" --platform macosx --minimum-deployment-target 26.0 \
+xcrun actool "$root/macOS/Resources/ParaAir.icon" --compile "$icon_out" --platform macosx --minimum-deployment-target 15.6 \
   --app-icon ParaAir --output-partial-info-plist "$icon_out/partial.plist" >/dev/null
 [[ -f "$icon_out/Assets.car" && -f "$icon_out/ParaAir.icns" ]] || { echo "actool did not produce the app icon" >&2; exit 1; }
 /usr/bin/install -m 644 "$icon_out/Assets.car" "$app/Contents/Resources/Assets.car"
@@ -210,6 +210,7 @@ rm -rf "$icon_out"
 /usr/bin/install -m 644 "$root/macOS/Resources/ParaAirDriveIcon.png" "$app/Contents/Resources/ParaAirDriveIcon.png"
 /usr/bin/install -m 644 "$root/macOS/Resources/ExtensionSwitch.png" "$app/Contents/Resources/ExtensionSwitch.png"
 /usr/bin/plutil -convert xml1 -o "$cli/Contents/Info.plist" "$root/macOS/CLI/Info.plist"
+/usr/bin/plutil -replace LSMinimumSystemVersion -string 15.6 "$cli/Contents/Info.plist"
 if [[ -n "${STREAMDRIVE_CLOUDFLARE_CLIENT_ID:-}" ]]; then
   /usr/bin/plutil -replace StreamDriveCloudflareClientID -string "$STREAMDRIVE_CLOUDFLARE_CLIENT_ID" "$app/Contents/Info.plist"
   /usr/bin/plutil -replace StreamDriveCloudflareClientID -string "$STREAMDRIVE_CLOUDFLARE_CLIENT_ID" "$cli/Contents/Info.plist"

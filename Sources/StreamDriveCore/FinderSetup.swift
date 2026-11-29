@@ -1,4 +1,13 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#elseif os(Windows)
+import ucrt
+#endif
 
 public struct FinderExtensionModule: Equatable, Sendable {
     public let bundleIdentifier: String
@@ -6,6 +15,93 @@ public struct FinderExtensionModule: Equatable, Sendable {
     public let isEnabled: Bool
     public init(bundleIdentifier: String, path: String, isEnabled: Bool) {
         self.bundleIdentifier = bundleIdentifier; self.path = path; self.isEnabled = isEnabled
+    }
+}
+
+/// On macOS 15.x, `FSClient.shared.installedExtensions` lists only Apple's built-in modules (`exfat`, `msdos`) and
+/// omits third-party FSKit extensions. Unsandboxed host processes (ParaAir.app and the CLI) recover the exact same
+/// discovery + enabled state via `pluginkit -m -v -i <bundleID>` and FSKit's per-user `enabledModules.plist`.
+public enum MacOS15ExtensionDiscovery {
+    public static func enabledModulesURL(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> URL {
+        home.appendingPathComponent("Library/Group Containers/group.com.apple.fskit.settings/enabledModules.plist")
+    }
+
+    public static func parsePluginKitPaths(_ output: String, bundleIdentifier: String) -> [String] {
+        var paths: [String] = []
+        for rawLine in output.split(whereSeparator: \.isNewline) {
+            let line = String(rawLine)
+            guard line.contains(bundleIdentifier + "(") || line.contains(bundleIdentifier + "\t") else { continue }
+            let fields = line.split(separator: "\t", omittingEmptySubsequences: false).map { $0.trimmingCharacters(in: .whitespaces) }
+            if let path = fields.last, path.hasPrefix("/") {
+                paths.append(URL(fileURLWithPath: path).resolvingSymlinksInPath().path)
+            }
+        }
+        return paths
+    }
+
+    public static func isEnabledInSettings(bundleIdentifier: String,
+                                           home: URL = FileManager.default.homeDirectoryForCurrentUser) -> Bool {
+        let url = enabledModulesURL(home: home)
+        guard let data = try? Data(contentsOf: url),
+              let list = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String] else {
+            return false
+        }
+        return list.contains(bundleIdentifier)
+    }
+
+    public static func modules(bundleIdentifier: String,
+                               home: URL = FileManager.default.homeDirectoryForCurrentUser,
+                               timeout: TimeInterval = 5) throws -> [FinderExtensionModule] {
+        #if os(macOS)
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/pluginkit")
+        process.arguments = ["-m", "-v", "-i", bundleIdentifier]
+        process.standardInput = FileHandle.nullDevice
+        let stdout = Pipe()
+        process.standardOutput = stdout
+        process.standardError = FileHandle.nullDevice
+        let exited = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in exited.signal() }
+        try process.run()
+        final class OutputBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var bytes = Data()
+            var data: Data { lock.lock(); defer { lock.unlock() }; return bytes }
+            func set(_ value: Data) { lock.lock(); bytes = value; lock.unlock() }
+        }
+        let box = OutputBox()
+        let reader = DispatchGroup()
+        reader.enter()
+        DispatchQueue.global().async {
+            let captured = stdout.fileHandleForReading.readDataToEndOfFile()
+            box.set(captured)
+            reader.leave()
+        }
+        if exited.wait(timeout: .now() + max(0.5, timeout)) == .timedOut {
+            if process.isRunning { process.terminate() }
+            if exited.wait(timeout: .now() + 0.5) == .timedOut, process.isRunning {
+                _ = kill(process.processIdentifier, SIGKILL)
+                _ = exited.wait(timeout: .now() + 0.5)
+            }
+            try? stdout.fileHandleForReading.close()
+            _ = reader.wait(timeout: .now() + 0.5)
+            throw DriveError(ETIMEDOUT, "pluginkit extension discovery timed out")
+        }
+        process.waitUntilExit()
+        _ = reader.wait(timeout: .now() + 1)
+        try? stdout.fileHandleForReading.close()
+        guard process.terminationStatus == 0 else {
+            throw DriveError(EIO, "pluginkit extension discovery failed (exit \(process.terminationStatus))")
+        }
+        let text = String(decoding: box.data, as: UTF8.self)
+        let enabled = isEnabledInSettings(bundleIdentifier: bundleIdentifier, home: home)
+        return parsePluginKitPaths(text, bundleIdentifier: bundleIdentifier).map {
+            FinderExtensionModule(bundleIdentifier: bundleIdentifier, path: $0, isEnabled: enabled)
+        }
+        #else
+        _ = bundleIdentifier; _ = home; _ = timeout
+        return []
+        #endif
     }
 }
 

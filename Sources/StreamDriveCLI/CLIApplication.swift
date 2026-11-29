@@ -491,8 +491,20 @@ final class CLIApplication {
         case .mount(let name, let override, let wait):
             var profile = try store.load(name)
             guard !mounted(profile) else { throw DriveError(EBUSY, "This profile is already mounted; unmount it before choosing another mount point") }
-            guard ProcessInfo.processInfo.isOperatingSystemAtLeast(OperatingSystemVersion(majorVersion: 26, minorVersion: 0, patchVersion: 0)) else {
-                throw DriveError(ENOTSUP, "This Finder filesystem extension requires macOS 26 or later")
+            guard ProcessInfo.processInfo.isOperatingSystemAtLeast(StandInDiskConfig.minimumMacOS15) else {
+                throw DriveError(ENOTSUP, "This Finder filesystem extension requires macOS 15.6 or later")
+            }
+            if StandInDiskConfig.isMacOS15StandInPlatform {
+                let point = try StandInMount.mount(
+                    stateRoot: stateRoot,
+                    profile: profile,
+                    timeout: wait.map(TimeInterval.init) ?? StandInMount.defaultTimeout,
+                    fromAppHelper: environment["PARAAIR_MOUNT_ROUTE"] == "direct"
+                )
+                profile.mountPoint = point
+                try store.save(profile, overwrite: true)
+                return try render(ProfileReference(profile: name, backend: profile.backend.rawValue, mountPoint: point, mounted: true),
+                                  invocation: invocation, text: "Mounted '\(name)' at \(point).\n")
             }
             // Without a mount point, or under /Volumes (which only macOS can create folders in), the app mounts the drive
             // through FSKit at /Volumes/<profile>, as its own Connect button does. The app's own mount helper (this CLI,
@@ -554,8 +566,11 @@ final class CLIApplication {
         var roots = [base]
         let appPath = absolutePath(Self.applicationPath(environment: environment))
         let bundleID = system.appInfo(appPath)?.bundleID ?? ParaAirBundle.releaseApp
-        // The app's folders, then those under "Cloud Drives" it hasn't learned yet (connect --new-state-folder).
-        let cloudDrives = (try? FileManager.default.contentsOfDirectory(at: CloudDriveSetup.cloudDrivesFolder(home: home), includingPropertiesForKeys: nil)) ?? []
+        // The app's folders, then those under "Cloud Drives" it hasn't learned yet (connect --new-state-folder),
+        // checking both Application Support and the macOS 15 app-group container across OS upgrades.
+        let cloudDrives = CloudDriveSetup.allCloudDrivesFolders(home: home).flatMap {
+            (try? FileManager.default.contentsOfDirectory(at: $0, includingPropertiesForKeys: nil)) ?? []
+        }
         for url in system.appStateFolders(bundleID).map({ URL(fileURLWithPath: $0, isDirectory: true) })
             + cloudDrives.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
             let url = url.standardizedFileURL
@@ -916,9 +931,9 @@ final class CLIApplication {
     private func doctor(_ name: String?, store: ProfileStore, invocation: CLIInvocation) throws -> CLIExecution {
         let appPath = absolutePath(Self.applicationPath(environment: environment))
         let extensionPath = appPath + "/Contents/Extensions/StreamDriveFS.appex"
-        let supported = ProcessInfo.processInfo.isOperatingSystemAtLeast(OperatingSystemVersion(majorVersion: 26, minorVersion: 0, patchVersion: 0))
+        let supported = ProcessInfo.processInfo.isOperatingSystemAtLeast(StandInDiskConfig.minimumMacOS15)
         var checks = [
-            DoctorCheck(name: "macOS", state: supported ? "pass" : "fail", detail: "\(ProcessInfo.processInfo.operatingSystemVersionString); this Finder extension requires macOS 26+"),
+            DoctorCheck(name: "macOS", state: supported ? "pass" : "fail", detail: "\(ProcessInfo.processInfo.operatingSystemVersionString); this Finder extension requires macOS 15.6+"),
             DoctorCheck(name: "filesystemExtension", state: FileManager.default.fileExists(atPath: extensionPath) ? "pass" : "fail", detail: "Expected signed filesystem extension in \(appPath)"),
             DoctorCheck(name: "extensionActivation", state: "unknown", detail: "Enable ParaAir in macOS File System Extensions settings. Activation is not inferred from bundle presence.")
         ]

@@ -113,9 +113,12 @@ enum CloudAccountUploads {
 /// After a sign-out: whether a state folder other than the selected one can leave the Drives list (MenuModel
 /// forgetSignedOutFolders).
 enum SignedOutFolders {
-    /// The state folder a ParaAir mount's source names: a file URL or an absolute path, resolved; nil otherwise.
-    static func stateRoot(fromMountSource source: String) -> String? {
+    /// The state folder a ParaAir mount's source names: a file URL or an absolute path, or a macOS 15 stand-in
+    /// `/dev/diskN` device resolved through `hdiutil info -plist`; nil otherwise.
+    static func stateRoot(fromMountSource source: String,
+                          resolveBlockDevice: (String) -> String? = { StandInDiskConfig.stateRoot(forDevice: $0) }) -> String? {
         if let url = URL(string: source), url.isFileURL { return url.standardizedFileURL.resolvingSymlinksInPath().path }
+        if source.hasPrefix("/dev/") || source.hasPrefix("disk") { return resolveBlockDevice(source) }
         if source.hasPrefix("/") { return URL(fileURLWithPath: source).standardizedFileURL.resolvingSymlinksInPath().path }
         return nil
     }

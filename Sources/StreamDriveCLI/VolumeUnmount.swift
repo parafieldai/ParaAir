@@ -18,6 +18,8 @@ import ucrt
 enum VolumeUnmount {
     static func unmount(_ path: String, timeout: TimeInterval = 30) throws {
         #if canImport(DiskArbitration)
+        let isBlockDevice = MountController.mountedVolumes()
+            .first(where: { $0.mountPoint == path })?.source.hasPrefix("/dev/disk") ?? false
         guard let session = DASessionCreate(nil),
               let disk = DADiskCreateFromVolumePath(nil, session, URL(fileURLWithPath: path) as CFURL) else {
             throw DriveError(ENODEV, "macOS did not recognize this mounted volume")
@@ -40,6 +42,26 @@ enum VolumeUnmount {
                 throw DriveError(EBUSY, "Close files using this drive and retry unmounting; pending writes are retained.")
             }
             throw DriveError(EIO, "macOS rejected unmounting (Disk Arbitration status \(status)); pending writes are retained.")
+        }
+        // On macOS 15 block-device stand-in mounts, also eject the whole virtual disk so no image lingers in Disk Utility.
+        if isBlockDevice {
+            let ejectTarget = DADiskCopyWholeDisk(disk) ?? disk
+            let ejectCompletion = Completion(session: session)
+            let ejectContext = Unmanaged.passRetained(ejectCompletion).toOpaque()
+            DADiskEject(ejectTarget, DADiskEjectOptions(kDADiskEjectOptionDefault), { _, dissenter, context in
+                guard let context else { return }
+                let completion = Unmanaged<Completion>.fromOpaque(context).takeRetainedValue()
+                completion.finish(dissenter.map { DADissenterGetStatus($0) })
+            }, ejectContext)
+            guard ejectCompletion.done.wait(timeout: .now() + min(timeout, 15)) == .success else {
+                throw DriveError(ETIMEDOUT, "macOS unmounted the drive, but detaching its virtual disk timed out.")
+            }
+            if let status = ejectCompletion.status {
+                if status == kDAReturnBusy {
+                    throw DriveError(EBUSY, "macOS unmounted the drive, but its virtual disk is still in use.")
+                }
+                throw DriveError(EIO, "macOS unmounted the drive, but rejected detaching its virtual disk (Disk Arbitration status \(status)).")
+            }
         }
         #else
         _ = path; _ = timeout

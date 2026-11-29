@@ -194,9 +194,16 @@ final class MenuModel: ObservableObject {
             .resolvingSymlinksInPath().path
     ) { [weak self] in
         self?.matchingModuleCount = -1
-        let modules = try await FSClient.shared.installedExtensions.map {
-            FinderExtensionModule(bundleIdentifier: $0.bundleIdentifier,
-                                  path: $0.url.resolvingSymlinksInPath().path, isEnabled: $0.isEnabled)
+        let modules: [FinderExtensionModule]
+        if #available(macOS 26.0, *) {
+            modules = try await FSClient.shared.installedExtensions.map {
+                FinderExtensionModule(bundleIdentifier: $0.bundleIdentifier,
+                                      path: $0.url.resolvingSymlinksInPath().path, isEnabled: $0.isEnabled)
+            }
+        } else {
+            modules = try await Task.detached {
+                try MacOS15ExtensionDiscovery.modules(bundleIdentifier: Self.extensionBundleID, timeout: 5)
+            }.value
         }
         self?.matchingModuleCount = modules.filter { $0.bundleIdentifier == Self.extensionBundleID }.count
         return modules
@@ -217,8 +224,7 @@ final class MenuModel: ObservableObject {
         } else if let value = UserDefaults.standard.string(forKey: "selectedStateRoot") {
             root = URL(fileURLWithPath: value, isDirectory: true).standardizedFileURL
         } else {
-            root = FileManager.default.homeDirectoryForCurrentUser
-                .appendingPathComponent("Library/Application Support/StreamDrive", isDirectory: true)
+            root = ProfileStore.defaultRoot()
         }
         stateRoot = root
         cloudAccount = CloudAccountModel(stateRoot: root)
@@ -392,7 +398,9 @@ final class MenuModel: ObservableObject {
             AppLog.mount.notice("sign-out waits: a drive is still connecting")
             return [((try? ProfileStore(root: root).list())?.first?.finderName) ?? root.lastPathComponent]
         }
-        let paths = roots.flatMap { ParaAirVolumes.mountedPaths(fromStateRoot: $0, savedMountPoints: saved[$0.path] ?? []) }
+        let mountSnapshot = (try? await ParaAirCloudBlocking.run { ParaAirVolumes.mountedByStateRootOffMainActor() })
+            ?? ParaAirVolumes.mountedByStateRoot()
+        let paths = roots.flatMap { ParaAirVolumes.mountedPaths(fromStateRoot: $0, savedMountPoints: saved[$0.path] ?? [], in: mountSnapshot) }
         guard !paths.isEmpty else { return [] }
         AppLog.mount.notice("eject for sign-out drives=\(paths.count)")
         let results = await withCheckedContinuation { continuation in
@@ -432,20 +440,24 @@ final class MenuModel: ObservableObject {
         let selected = stateRoot.standardizedFileURL
         let candidates = knownStateRoots().filter { $0 != selected && mountingFolder != $0.path }
         guard !candidates.isEmpty else { return }
-        let mountedRoots = Set(ParaAirVolumes.mountedByStateRoot().compactMap(\.stateRoot))
         let generation = folderCleanupGeneration
         Task {
-            let idle = (try? await ParaAirCloudBlocking.run {
-                candidates.filter { SignedOutFolders.idle($0, accountID: accountID, mountedRoots: mountedRoots) }
-            }) ?? []
+            let idleResult = try? await ParaAirCloudBlocking.run { () -> (idle: [URL], blockMap: [String: String]) in
+                let map = StandInDiskConfig.attachedDeviceStateRoots(timeout: 3)
+                let mountedRoots = Set(ParaAirVolumes.mountedByStateRoot(blockDeviceMap: map).compactMap(\.stateRoot))
+                let idle = candidates.filter { SignedOutFolders.idle($0, accountID: accountID, mountedRoots: mountedRoots) }
+                return (idle, map)
+            }
+            guard let idleResult else { return }
             // A sign-in since may have restored some: skip the lot, and check each again now before removing it (its
             // files waiting to upload can't have grown while it was signed out and unmounted).
             guard generation == folderCleanupGeneration else { return }
-            let mountedNow = Set(ParaAirVolumes.mountedByStateRoot().compactMap(\.stateRoot))
-            for root in idle where root != stateRoot.standardizedFileURL && isKnown(root)
+            let snapshotNow = ParaAirVolumes.mountedByStateRoot(blockDeviceMap: idleResult.blockMap)
+            let mountedNow = Set(snapshotNow.compactMap(\.stateRoot))
+            for root in idleResult.idle where root != stateRoot.standardizedFileURL && isKnown(root)
                 && SignedOutFolders.idle(root, accountID: accountID, mountedRoots: mountedNow, pending: { _, _ in 0 }) {
                 AppLog.lifecycle.notice("forgetting a signed-out folder")
-                forgetKnownFolder(root)
+                forgetKnownFolder(root, mountSnapshot: snapshotNow)
             }
         }
     }
@@ -740,14 +752,30 @@ final class MenuModel: ObservableObject {
     /// Remove from List: ParaAir forgets another folder's drive. It is no longer listed, renewed, mounted at login or
     /// followed for changes. Its files in storage and its state folder stay, and Choose State Folder… brings it back.
     /// Never the selected folder, nor a drive that is mounted or mounting.
-    func forgetKnownFolder(_ url: URL) {
+    func requestForgetKnownFolder(_ url: URL) {
+        let initial = ParaAirVolumes.mountedByStateRoot()
+        guard initial.contains(where: { $0.stateRoot == nil }) else {
+            forgetKnownFolder(url, mountSnapshot: initial)
+            return
+        }
+        Task { @MainActor [weak self] in
+            let map = (try? await ParaAirCloudBlocking.run {
+                StandInDiskConfig.attachedDeviceStateRoots(timeout: 3)
+            }) ?? [:]
+            guard let self else { return }
+            let freshSnapshot = ParaAirVolumes.mountedByStateRoot(blockDeviceMap: map)
+            self.forgetKnownFolder(url, mountSnapshot: freshSnapshot)
+        }
+    }
+
+    func forgetKnownFolder(_ url: URL, mountSnapshot: [(path: String, stateRoot: String?)]? = nil) {
         let root = url.standardizedFileURL
         guard root != stateRoot, mountingFolder != root.path else { return }
         // The list may be a refresh old: read the folder's drive and the mount table now, before changing anything.
         // A drive mounted from this folder, whatever its mount point; another folder's drive at its old mount point
         // doesn't count.
         let saved = Set(((try? ProfileStore(root: root).list()) ?? []).compactMap(\.mountPoint))
-        guard ParaAirVolumes.mountedPaths(fromStateRoot: root, savedMountPoints: saved).isEmpty else {
+        guard ParaAirVolumes.mountedPaths(fromStateRoot: root, savedMountPoints: saved, in: mountSnapshot).isEmpty else {
             AppLog.lifecycle.notice("forget refused: the drive is mounted")
             reload()
             return
@@ -1002,9 +1030,12 @@ final class MenuModel: ObservableObject {
         return false
     }
     /// macOS 26: the drive goes in /Volumes (its mount point is there, or not chosen yet, which means /Volumes/<name>)
-    /// through ParaAir's /Volumes helper. A mount point elsewhere, set with the paraair CLI, needs no helper.
+    /// through ParaAir's /Volumes helper. On macOS 15.6–15.8 Disk Arbitration mounts directly in /Volumes via the
+    /// stand-in disk image with no root helper needed.
     func usesVolumesHelper(_ profile: DriveProfile) -> Bool {
-        !nativeMountAvailable && (profile.mountPoint.map { $0.hasPrefix("/Volumes/") } ?? true)
+        guard !nativeMountAvailable else { return false }
+        guard ProcessInfo.processInfo.isOperatingSystemAtLeast(StandInDiskConfig.macOS26) else { return false }
+        return profile.mountPoint.map { $0.hasPrefix("/Volumes/") } ?? true
     }
     /// The helper waits for its switch in Login Items & Extensions: the home window shows that step.
     func needsVolumesApproval(_ profile: DriveProfile) -> Bool {

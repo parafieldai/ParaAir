@@ -73,6 +73,9 @@ final class StreamDriveVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWrite
     private var capacityUnknown = false
     private var capacity: VolumeCapacity?
     private var ioSize: Int
+    /// Resource-derived identity from load time. Kept separately from `volumeID` because macOS 15's
+    /// `fskitd` can reassign `volumeID` on rapid unmount→remount while the previous instance finishes unloading.
+    private let resourceIdentifier: UUID
     /// Uptime of the last capacity refresh; uploadQueue only.
     private var capacityRefreshedAt: UInt64 = 0
     /// How often capacity is refreshed or retried; tests shorten it.
@@ -113,6 +116,7 @@ final class StreamDriveVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWrite
         self.engine = engine
         self.setActive = setActive; self.openEngine = openEngine
         self.stateRoot = stateRoot; self.profileName = mountResource.profile.name; self.readOnly = readOnly
+        self.resourceIdentifier = mountResource.identifier
         ioSize = mountResource.profile.blockSize
         super.init(volumeID: FSVolume.Identifier(uuid: mountResource.identifier), volumeName: FSFileName(string: mountResource.profile.finderName))
         nodes["/"] = DriveItem(path: "/", identifier: .rootDirectory)
@@ -439,7 +443,7 @@ final class StreamDriveVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWrite
         queue.async { [self] in
             do {
                 let mount = try FinderMountResource(stateRoot: self.stateRoot, requestedProfile: selectedProfile(taskOptions) ?? self.locked({ self.profileName }))
-                guard mount.identifier == self.volumeID.uuid else {
+                guard mount.identifier == self.resourceIdentifier else {
                     throw DriveError(EINVAL, "The Finder profile changed after loading. Unload this resource and mount the intended profile again.")
                 }
                 let selected = mount.profile.name

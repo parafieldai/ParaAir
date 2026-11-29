@@ -51,13 +51,44 @@ func selectedProfile(_ args: [String]) -> String? {
     return nil
 }
 
-final class StreamDriveFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations {
+/// Resolves a macOS 15 stand-in block device carrying ParaAir's block-0 marker (`PARAAIR-DRIVE-1`)
+/// to its drive state folder inside the shared app group container.
+struct StandInDisk {
+    let stateRoot: URL
+    let profile: String?
+
+    init?(resource: FSBlockDeviceResource) {
+        let length = 4096
+        var buffer = [UInt8](repeating: 0, count: length)
+        let count = (try? buffer.withUnsafeMutableBytes { try resource.read(into: $0, startingAt: 0, length: length) }) ?? 0
+        guard count > StandInDiskConfig.magic.count,
+              let parsed = StandInDiskConfig.parseMarker(Data(buffer.prefix(count))),
+              let container = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: StandInDiskConfig.appGroup) else { return nil }
+        let resolvedContainer = container.resolvingSymlinksInPath().standardizedFileURL.path
+        let prefix = resolvedContainer.hasSuffix("/") ? resolvedContainer : resolvedContainer + "/"
+        let candidate = container.appendingPathComponent(parsed.state, isDirectory: true).resolvingSymlinksInPath().standardizedFileURL
+        guard candidate.path.hasPrefix(prefix) else { return nil }
+        stateRoot = candidate
+        profile = parsed.profile
+    }
+}
+
+final class StreamDriveFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations, FSManageableResourceMaintenanceOperations {
     private var scopedURL: URL?
     private var scopeStarted = false
     private var volume: StreamDriveVolume?
 
     func probeResource(resource: FSResource, replyHandler: @escaping (FSProbeResult?, Error?) -> Void) {
-        guard let resource = resource as? FSPathURLResource, resource.url.isFileURL else {
+        if let device = resource as? FSBlockDeviceResource {
+            // Only claim a stand-in disk carrying ParaAir's exact marker; never claim any other disk.
+            guard let disk = StandInDisk(resource: device) else { replyHandler(.notRecognized, nil); return }
+            do {
+                let mount = try FinderMountResource(stateRoot: disk.stateRoot, requestedProfile: disk.profile)
+                replyHandler(.usable(name: mount.profile.finderName, containerID: FSContainerIdentifier(uuid: mount.identifier)), nil)
+            } catch { replyHandler(nil, filesystemError(error)) }
+            return
+        }
+        guard #available(macOS 26.0, *), let resource = resource as? FSPathURLResource, resource.url.isFileURL else {
             replyHandler(.notRecognized, nil)
             return
         }
@@ -78,10 +109,27 @@ final class StreamDriveFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperation
 
     func loadResource(resource: FSResource, options: FSTaskOptions,
                       replyHandler: @escaping (FSVolume?, Error?) -> Void) {
-        guard let resource = resource as? FSPathURLResource, resource.url.isFileURL else {
+        guard volume == nil else { replyHandler(nil, POSIXError(.EBUSY)); return }
+        if let device = resource as? FSBlockDeviceResource {
+            guard let disk = StandInDisk(resource: device) else { replyHandler(nil, POSIXError(.EINVAL)); return }
+            do {
+                let mount = try FinderMountResource(stateRoot: disk.stateRoot, requestedProfile: selectedProfile(options) ?? disk.profile)
+                let canWrite = StateRootAccess.canCreateFiles(in: disk.stateRoot)
+                let readonly = !canWrite || options.taskOptions.contains("--rdonly")
+                Logger(subsystem: "dev.streamdrive.app.filesystem", category: "mount")
+                    .notice("Stand-in disk \(device.bsdName, privacy: .public): state root writable: \(canWrite, privacy: .public), read-only: \(readonly, privacy: .public)")
+                let loaded = StreamDriveVolume(stateRoot: disk.stateRoot, mountResource: mount, readOnly: readonly) { [weak self] active in
+                    self?.containerStatus = active ? .active : .ready
+                }
+                volume = loaded
+                containerStatus = .ready
+                replyHandler(loaded, nil)
+            } catch { replyHandler(nil, filesystemError(error)) }
+            return
+        }
+        guard #available(macOS 26.0, *), let resource = resource as? FSPathURLResource, resource.url.isFileURL else {
             replyHandler(nil, POSIXError(.EINVAL)); return
         }
-        guard volume == nil else { replyHandler(nil, POSIXError(.EBUSY)); return }
         let url = resource.url
         scopeStarted = url.startAccessingSecurityScopedResource()
         Logger(subsystem: "dev.streamdrive.app.filesystem", category: "mount")
@@ -116,5 +164,16 @@ final class StreamDriveFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperation
         scopedURL = nil; scopeStarted = false
         containerStatus = .notReady(status: POSIXError(.ENOTCONN))
         replyHandler(nil)
+    }
+
+    func startCheck(task: FSTask, options: FSTaskOptions) throws -> Progress {
+        let progress = Progress(totalUnitCount: 1)
+        progress.completedUnitCount = 1
+        task.didComplete(error: nil)
+        return progress
+    }
+
+    func startFormat(task: FSTask, options: FSTaskOptions) throws -> Progress {
+        throw POSIXError(.ENOTSUP)
     }
 }

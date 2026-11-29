@@ -202,9 +202,10 @@ private final class ModulesBox: @unchecked Sendable {
 /// copy counts. "unknown" when FSKit doesn't answer within 5 seconds.
 private func liveExtensionState(appPath: String, bundleID: String?) -> String {
     guard let bundleID else { return "unknown" }
+    let expected = URL(fileURLWithPath: appPath).appendingPathComponent("Contents/Extensions/StreamDriveFS.appex").resolvingSymlinksInPath().path
+    let fsBundleID = ParaAirBundle.filesystemIdentifier(forApp: bundleID)
     #if canImport(FSKit)
     if #available(macOS 26.0, *) {
-        let expected = URL(fileURLWithPath: appPath).appendingPathComponent("Contents/Extensions/StreamDriveFS.appex").resolvingSymlinksInPath().path
         let box = ModulesBox(), done = DispatchSemaphore(value: 0)
         Task.detached {
             let modules = try? await FSClient.shared.installedExtensions.map {
@@ -213,7 +214,20 @@ private func liveExtensionState(appPath: String, bundleID: String?) -> String {
             box.set(modules); done.signal()
         }
         guard done.wait(timeout: .now() + 5) == .success, let modules = box.value else { return "unknown" }
-        switch FinderExtensionState.resolve(modules, bundleIdentifier: ParaAirBundle.filesystemIdentifier(forApp: bundleID), expectedPath: expected) {
+        switch FinderExtensionState.resolve(modules, bundleIdentifier: fsBundleID, expectedPath: expected) {
+        case .enabled: return "enabled"
+        case .disabled: return "disabled"
+        case .notDiscovered: return "notDiscovered"
+        default: return "unknown"
+        }
+    }
+    #endif
+    #if os(macOS)
+    if ProcessInfo.processInfo.isOperatingSystemAtLeast(StandInDiskConfig.minimumMacOS15) {
+        guard let modules = try? MacOS15ExtensionDiscovery.modules(bundleIdentifier: fsBundleID, timeout: 5) else {
+            return "unknown"
+        }
+        switch FinderExtensionState.resolve(modules, bundleIdentifier: fsBundleID, expectedPath: expected) {
         case .enabled: return "enabled"
         case .disabled: return "disabled"
         case .notDiscovered: return "notDiscovered"

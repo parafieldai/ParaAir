@@ -19,20 +19,44 @@ public enum CloudDriveSetup {
     public static func defaultStateRoot(accountID: String, home: URL = FileManager.default.homeDirectoryForCurrentUser) -> URL {
         cloudDrivesFolder(home: home).appendingPathComponent(accountID, isDirectory: true)
     }
-    /// `<appSupport>/ParaAir/Cloud Drives`: the app's sign-ins and the CLI's extra drives make
-    /// their state folders here.
+    /// `<appSupport>/ParaAir/Cloud Drives` on macOS 26+ (and Windows/Linux), or `<groupContainer>/Cloud Drives` on
+    /// macOS 15 so the sandboxed FSKit extension can read/write it.
     public static func cloudDrivesFolder(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> URL {
-        PlatformFS.defaultCloudDrivesFolder(home: home)
+        if StandInDiskConfig.usesAppGroupDefaultRoot {
+            return StandInDiskConfig.groupContainerURL(home: home).appendingPathComponent("Cloud Drives", isDirectory: true)
+        }
+        return PlatformFS.defaultCloudDrivesFolder(home: home)
     }
 
-    /// Every real folder of this user directly inside "Cloud Drives" (no links), whether or not the app has learned it:
-    /// where `connect --new-state-folder` puts extra drives, which `setup-status` reads too. Sign-out keeps the copies
-    /// of the account there in step.
+    /// All candidate `Cloud Drives` parent folders on this machine (primary creation folder first, plus any historical
+    /// macOS 15 app-group or macOS 26 Application Support location so OS upgrades keep discovering existing drives).
+    public static func allCloudDrivesFolders(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> [URL] {
+        var candidates = [cloudDrivesFolder(home: home).standardizedFileURL]
+        #if os(macOS)
+        for extra in [
+            PlatformFS.defaultCloudDrivesFolder(home: home).standardizedFileURL,
+            StandInDiskConfig.groupContainerURL(home: home).appendingPathComponent("Cloud Drives", isDirectory: true).standardizedFileURL
+        ] where !candidates.contains(extra) {
+            candidates.append(extra)
+        }
+        #endif
+        return candidates
+    }
+
+    /// Every real folder of this user directly inside any "Cloud Drives" parent (no links), whether or not the app has
+    /// learned it: where `connect --new-state-folder` puts extra drives, which `setup-status` reads too. Sign-out keeps
+    /// the copies of the account there in step across macOS 15 ↔ 26 upgrades.
     public static func ownedCloudDriveFolders(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> [URL] {
-        let parent = cloudDrivesFolder(home: home).standardizedFileURL
-        guard PlatformFS.isDirectoryOwnedByCurrentUser(parent),
-              let children = try? FileManager.default.contentsOfDirectory(at: parent, includingPropertiesForKeys: nil) else { return [] }
-        return children.map(\.standardizedFileURL).filter(PlatformFS.isDirectoryOwnedByCurrentUser).sorted { $0.path < $1.path }
+        var seen = Set<String>(), results: [URL] = []
+        for parent in allCloudDrivesFolders(home: home) {
+            guard PlatformFS.isDirectoryOwnedByCurrentUser(parent),
+                  let children = try? FileManager.default.contentsOfDirectory(at: parent, includingPropertiesForKeys: nil) else { continue }
+            for child in children.map(\.standardizedFileURL)
+            where PlatformFS.isDirectoryOwnedByCurrentUser(child) && seen.insert(child.path).inserted {
+                results.append(child)
+            }
+        }
+        return results.sorted { $0.path < $1.path }
     }
 
     /// A new, empty state folder for one more drive of `account`, signed in in another folder: `Cloud Drives/<uuid>/`
@@ -56,8 +80,10 @@ public enum CloudDriveSetup {
     /// as one in a folder ParaAir already knows.
     public static func adoptableProfile(_ folder: URL, knownRoots: [URL], home: URL = FileManager.default.homeDirectoryForCurrentUser) throws -> DriveProfile {
         let refused = { (reason: String) in DriveError(EACCES, "ParaAir can’t add this folder: " + reason) }
-        let root = folder.standardizedFileURL, parent = cloudDrivesFolder(home: home).standardizedFileURL
-        guard root.deletingLastPathComponent().standardizedFileURL.path == parent.path else { throw refused("it isn’t a ParaAir Cloud Drives folder") }
+        let root = folder.standardizedFileURL
+        let allowedParents = allCloudDrivesFolders(home: home).map(\.path)
+        let parent = root.deletingLastPathComponent().standardizedFileURL
+        guard allowedParents.contains(parent.path) else { throw refused("it isn’t a ParaAir Cloud Drives folder") }
         for url in [parent, root] {
             guard PlatformFS.isDirectoryOwnedByCurrentUser(url) else {
                 throw refused("it isn’t a folder of this user")
