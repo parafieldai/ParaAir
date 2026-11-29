@@ -17,6 +17,18 @@
 #ifndef DWMWCP_ROUND
 #define DWMWCP_ROUND 2
 #endif
+#ifndef NINF_KEY
+#define NINF_KEY 0x1
+#endif
+#ifndef NIN_SELECT
+#define NIN_SELECT (WM_USER + 0)
+#endif
+#ifndef NIN_KEYSELECT
+#define NIN_KEYSELECT (NIN_SELECT | NINF_KEY)
+#endif
+#ifndef ODS_NOFOCUSRECT
+#define ODS_NOFOCUSRECT 0x0200
+#endif
 
 #define IDI_PARAAIR 101
 
@@ -46,20 +58,21 @@
 
 static const wchar_t *kWindowClass = L"ParaAirTrayPanelWindow";
 static const wchar_t *kSingleInstanceMutex = L"Local\\ParaAir.WindowsTrayApp";
+static const wchar_t *kShowWindowMessage = L"ParaAir.WindowsTrayApp.Show";
 static const wchar_t *kRunKeyPath = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 static const wchar_t *kRunValueName = L"ParaAir";
 static const wchar_t *kDriveLetters[6] = { L"Auto", L"P:", L"Q:", L"R:", L"S:", L"Z:" };
 
 /* ParaAir light-panel palette (matches site/app-panel-light.png) */
-static const COLORREF kPaperBg      = RGB(247, 247, 245);
+static const COLORREF kPaperBg      = RGB(245, 243, 238);
 static const COLORREF kCardBg       = RGB(255, 255, 255);
 static const COLORREF kInk          = RGB(20, 21, 24);
-static const COLORREF kInkHover     = RGB(40, 43, 50);
-static const COLORREF kMuted        = RGB(92, 98, 108);
-static const COLORREF kBorder       = RGB(221, 224, 220);
+static const COLORREF kMuted        = RGB(91, 95, 103);
+static const COLORREF kBorder       = RGB(221, 220, 214);
 static const COLORREF kSage         = RGB(52, 101, 82);
 static const COLORREF kSageLight    = RGB(142, 184, 164);
 static const COLORREF kWarning      = RGB(184, 107, 43);
+static const COLORREF kFocus        = RGB(10, 102, 232);
 
 struct paraair_tray_ui {
     HWND hwnd;
@@ -85,9 +98,10 @@ struct paraair_tray_ui {
     HWND chk_autostart;
     HWND btn_signout;
     HWND btn_quit;
+    UINT msg_taskbar_created;
+    UINT msg_show_window;
     int dpi;
     int suppress_combo_events;
-    int hovered_btn;
     int quit_requested;
 };
 
@@ -108,6 +122,80 @@ static HFONT make_font(const struct paraair_tray_ui *ui, int pt, int weight) {
     return CreateFontW(height, 0, 0, 0, weight, FALSE, FALSE, FALSE,
                        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+}
+
+static void recreate_fonts(struct paraair_tray_ui *ui) {
+    if (ui->font_title) DeleteObject(ui->font_title);
+    if (ui->font_body)  DeleteObject(ui->font_body);
+    if (ui->font_bold)  DeleteObject(ui->font_bold);
+    if (ui->font_small) DeleteObject(ui->font_small);
+    ui->font_title = make_font(ui, 14, FW_SEMIBOLD);
+    ui->font_body  = make_font(ui, 10, FW_NORMAL);
+    ui->font_bold  = make_font(ui, 10, FW_SEMIBOLD);
+    ui->font_small = make_font(ui, 9,  FW_NORMAL);
+}
+
+static void layout_controls(struct paraair_tray_ui *ui, int cw) {
+    int pad = scale_px(ui, 22);
+    int innerW = cw - pad * 2;
+    if (innerW < 100) innerW = scale_px(ui, 336);
+    int letterW = scale_px(ui, 76);
+    int gap = scale_px(ui, 8);
+    int driveW = innerW - letterW - gap;
+    int secY = scale_px(ui, 206);
+    int btnH = scale_px(ui, 34);
+    int colW = (innerW - gap * 2) / 3;
+    int footY = scale_px(ui, 304);
+
+    if (ui->btn_primary) {
+        SetWindowPos(ui->btn_primary, NULL, pad, scale_px(ui, 80), innerW, scale_px(ui, 40), SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    if (ui->combo_drive) {
+        SendMessageW(ui->combo_drive, WM_SETFONT, (WPARAM)ui->font_body, TRUE);
+        SetWindowPos(ui->combo_drive, NULL, pad, scale_px(ui, 166), driveW, scale_px(ui, 180), SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    if (ui->combo_letter) {
+        SendMessageW(ui->combo_letter, WM_SETFONT, (WPARAM)ui->font_body, TRUE);
+        SetWindowPos(ui->combo_letter, NULL, pad + driveW + gap, scale_px(ui, 166), letterW, scale_px(ui, 180), SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    if (ui->btn_secondary) {
+        SetWindowPos(ui->btn_secondary, NULL, pad, secY, colW, btnH, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    if (ui->btn_account) {
+        SetWindowPos(ui->btn_account, NULL, pad + colW + gap, secY, colW, btnH, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    if (ui->btn_refresh) {
+        SetWindowPos(ui->btn_refresh, NULL, pad + (colW + gap) * 2, secY, innerW - (colW + gap) * 2, btnH, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    if (ui->chk_autostart) {
+        SendMessageW(ui->chk_autostart, WM_SETFONT, (WPARAM)ui->font_body, TRUE);
+        SetWindowPos(ui->chk_autostart, NULL, pad, scale_px(ui, 254), innerW, scale_px(ui, 26), SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    if (ui->btn_signout) {
+        SetWindowPos(ui->btn_signout, NULL, cw - pad - scale_px(ui, 148), footY, scale_px(ui, 62), scale_px(ui, 26), SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    if (ui->btn_quit) {
+        SetWindowPos(ui->btn_quit, NULL, cw - pad - scale_px(ui, 82), footY, scale_px(ui, 82), scale_px(ui, 26), SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
+static void register_tray_icon(struct paraair_tray_ui *ui) {
+    paraair_tray_state_t st;
+    EnterCriticalSection(&ui->lock);
+    st = ui->state;
+    LeaveCriticalSection(&ui->lock);
+
+    memset(&ui->nid, 0, sizeof(ui->nid));
+    ui->nid.cbSize = sizeof(ui->nid);
+    ui->nid.hWnd = ui->hwnd;
+    ui->nid.uID = 1;
+    ui->nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
+    ui->nid.uCallbackMessage = WM_APP_TRAY;
+    ui->nid.hIcon = ui->icon_small;
+    utf8_to_wide_buf(st.tray_tooltip[0] ? st.tray_tooltip : "ParaAir", ui->nid.szTip, 128);
+    Shell_NotifyIconW(NIM_ADD, &ui->nid);
+    ui->nid.uVersion = NOTIFYICON_VERSION_4;
+    Shell_NotifyIconW(NIM_SETVERSION, &ui->nid);
 }
 
 static void dispatch_action(struct paraair_tray_ui *ui, int32_t action, int32_t arg) {
@@ -181,6 +269,7 @@ static void position_panel_window(struct paraair_tray_ui *ui, int near_tray) {
         x = work.left + ((work.right - work.left) - w) / 2;
         y = work.top + ((work.bottom - work.top) - h) / 2;
     }
+    ShowWindow(ui->hwnd, SW_SHOWNORMAL);
     SetWindowPos(ui->hwnd, HWND_TOPMOST, x, y, 0, 0, SWP_NOSIZE | SWP_SHOWWINDOW);
     SetWindowPos(ui->hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
     SetForegroundWindow(ui->hwnd);
@@ -213,8 +302,10 @@ static void show_tray_menu(struct paraair_tray_ui *ui) {
             AppendMenuW(menu, MF_STRING, IDM_TRAY_OPEN, L"Open in File Explorer");
             AppendMenuW(menu, MF_STRING, IDM_TRAY_CONNECT, L"Disconnect Drive");
         } else {
-            UINT flags = MF_STRING | (st.drive_count > 0 ? 0 : MF_GRAYED);
-            AppendMenuW(menu, flags, IDM_TRAY_CONNECT, L"Connect Drive");
+            UINT flags = MF_STRING | (st.secondary_enabled ? 0 : MF_GRAYED);
+            wchar_t connectLabel[128];
+            utf8_to_wide_buf(st.primary_label[0] ? st.primary_label : "Connect Drive", connectLabel, 128);
+            AppendMenuW(menu, flags, IDM_TRAY_CONNECT, connectLabel);
         }
     }
 
@@ -236,7 +327,7 @@ static void show_tray_menu(struct paraair_tray_ui *ui) {
 
     switch (cmd) {
     case IDM_TRAY_OPEN:      dispatch_action(ui, PARAAIR_ACTION_OPEN_EXPLORER, 0); break;
-    case IDM_TRAY_CONNECT:   dispatch_action(ui, PARAAIR_ACTION_TOGGLE_CONNECT, 0); break;
+    case IDM_TRAY_CONNECT:   dispatch_action(ui, PARAAIR_ACTION_PRIMARY, 0); break;
     case IDM_TRAY_SIGNIN:    dispatch_action(ui, PARAAIR_ACTION_SIGN_IN, 0); break;
     case IDM_TRAY_WINFSP:    dispatch_action(ui, PARAAIR_ACTION_INSTALL_WINFSP, 0); break;
     case IDM_TRAY_SHOW:      position_panel_window(ui, 1); break;
@@ -279,6 +370,19 @@ static void draw_plane_mark(HDC hdc, int ox, int oy, int size) {
     DeleteObject(foldBrush);
 }
 
+static void draw_focus_outline(HDC hdc, const struct paraair_tray_ui *ui, RECT rc, int radius) {
+    int strokeW = scale_px(ui, 2);
+    if (strokeW < 1) strokeW = 1;
+    HPEN focusPen = CreatePen(PS_SOLID, strokeW, kFocus);
+    HGDIOBJ hollowBr = GetStockObject(HOLLOW_BRUSH);
+    HGDIOBJ oldPen = SelectObject(hdc, focusPen);
+    HGDIOBJ oldBr = SelectObject(hdc, hollowBr);
+    RoundRect(hdc, rc.left + 1, rc.top + 1, rc.right - 1, rc.bottom - 1, radius, radius);
+    SelectObject(hdc, oldBr);
+    SelectObject(hdc, oldPen);
+    DeleteObject(focusPen);
+}
+
 static void draw_pill_button(struct paraair_tray_ui *ui, const DRAWITEMSTRUCT *dis) {
     HDC hdc = dis->hDC;
     RECT rc = dis->rcItem;
@@ -287,6 +391,7 @@ static void draw_pill_button(struct paraair_tray_ui *ui, const DRAWITEMSTRUCT *d
     int is_link = (id == IDC_SIGNOUT_BTN || id == IDC_QUIT_BTN);
     int disabled = (dis->itemState & ODS_DISABLED) != 0;
     int pressed = (dis->itemState & ODS_SELECTED) != 0;
+    int focused = ((dis->itemState & ODS_FOCUS) != 0) && ((dis->itemState & ODS_NOFOCUSRECT) == 0);
 
     FillRect(hdc, &rc, ui->brush_bg);
     SetBkMode(hdc, TRANSPARENT);
@@ -298,6 +403,9 @@ static void draw_pill_button(struct paraair_tray_ui *ui, const DRAWITEMSTRUCT *d
         SelectObject(hdc, ui->font_body);
         SetTextColor(hdc, disabled ? kBorder : (pressed ? kInk : kMuted));
         DrawTextW(hdc, text, -1, &rc, DT_SINGLELINE | DT_VCENTER | (id == IDC_QUIT_BTN ? DT_RIGHT : DT_LEFT));
+        if (focused && !disabled) {
+            draw_focus_outline(hdc, ui, rc, scale_px(ui, 8));
+        }
         return;
     }
 
@@ -318,6 +426,9 @@ static void draw_pill_button(struct paraair_tray_ui *ui, const DRAWITEMSTRUCT *d
     SelectObject(hdc, is_primary ? ui->font_bold : ui->font_body);
     SetTextColor(hdc, is_primary ? RGB(255, 255, 255) : (disabled ? kMuted : kInk));
     DrawTextW(hdc, text, -1, &rc, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+    if (focused && !disabled) {
+        draw_focus_outline(hdc, ui, rc, radius);
+    }
 }
 
 static void paint_panel(struct paraair_tray_ui *ui, HDC hdc) {
@@ -405,6 +516,26 @@ static LRESULT CALLBACK panel_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         EndPaint(hwnd, &ps);
         return 0;
     }
+    case WM_DPICHANGED: {
+        if (ui) {
+            ui->dpi = (int)HIWORD(wParam);
+            if (ui->dpi <= 0) ui->dpi = 96;
+            recreate_fonts(ui);
+            const RECT *suggested = (const RECT *)lParam;
+            if (suggested) {
+                SetWindowPos(hwnd, NULL,
+                             suggested->left, suggested->top,
+                             suggested->right - suggested->left,
+                             suggested->bottom - suggested->top,
+                             SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            RECT client;
+            GetClientRect(hwnd, &client);
+            layout_controls(ui, client.right - client.left);
+            InvalidateRect(hwnd, NULL, TRUE);
+        }
+        return 0;
+    }
     case WM_CTLCOLORSTATIC:
     case WM_CTLCOLORBTN: {
         if (ui) {
@@ -457,7 +588,7 @@ static LRESULT CALLBACK panel_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
     case WM_APP_TRAY: {
         if (!ui) break;
         UINT ev = LOWORD(lParam);
-        if (ev == WM_LBUTTONUP || ev == NIN_SELECT || ev == WM_LBUTTONDBLCLK) {
+        if (ev == WM_LBUTTONUP || ev == NIN_SELECT || ev == NIN_KEYSELECT || ev == WM_LBUTTONDBLCLK) {
             if (IsWindowVisible(hwnd)) {
                 ShowWindow(hwnd, SW_HIDE);
             } else {
@@ -486,6 +617,16 @@ static LRESULT CALLBACK panel_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         PostQuitMessage(0);
         return 0;
     default:
+        if (ui) {
+            if (ui->msg_taskbar_created != 0 && msg == ui->msg_taskbar_created) {
+                register_tray_icon(ui);
+                return 0;
+            }
+            if (ui->msg_show_window != 0 && msg == ui->msg_show_window) {
+                position_panel_window(ui, 0);
+                return 0;
+            }
+        }
         break;
     }
     return DefWindowProcW(hwnd, msg, wParam, lParam);
@@ -495,11 +636,13 @@ int32_t paraair_tray_run(const paraair_tray_state_t *initial_state,
                          paraair_tray_ready_fn on_ready,
                          paraair_tray_action_fn on_action,
                          void *user_ctx) {
+    UINT showMsg = RegisterWindowMessageW(kShowWindowMessage);
     HANDLE mutex = CreateMutexW(NULL, TRUE, kSingleInstanceMutex);
     if (mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
         HWND existing = FindWindowW(kWindowClass, NULL);
         if (existing) {
-            ShowWindow(existing, SW_RESTORE);
+            if (showMsg != 0) PostMessageW(existing, showMsg, 0, 0);
+            else ShowWindow(existing, SW_SHOWNORMAL);
             SetForegroundWindow(existing);
         }
         CloseHandle(mutex);
@@ -520,6 +663,8 @@ int32_t paraair_tray_run(const paraair_tray_state_t *initial_state,
     ui->on_action = on_action;
     ui->user_ctx = user_ctx;
     ui->hinst = GetModuleHandleW(NULL);
+    ui->msg_taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
+    ui->msg_show_window = showMsg;
     ui->dpi = (int)GetDpiForSystem();
     if (ui->dpi <= 0) ui->dpi = 96;
 
@@ -530,11 +675,8 @@ int32_t paraair_tray_run(const paraair_tray_state_t *initial_state,
     if (!ui->icon_small) ui->icon_small = LoadIconW(NULL, IDI_APPLICATION);
     if (!ui->icon_large) ui->icon_large = ui->icon_small;
 
-    ui->font_title = make_font(ui, 14, FW_SEMIBOLD);
-    ui->font_body  = make_font(ui, 10, FW_NORMAL);
-    ui->font_bold  = make_font(ui, 10, FW_SEMIBOLD);
-    ui->font_small = make_font(ui, 9,  FW_NORMAL);
-    ui->brush_bg   = CreateSolidBrush(kPaperBg);
+    recreate_fonts(ui);
+    ui->brush_bg = CreateSolidBrush(kPaperBg);
 
     WNDCLASSEXW wc;
     memset(&wc, 0, sizeof(wc));
@@ -552,7 +694,7 @@ int32_t paraair_tray_run(const paraair_tray_state_t *initial_state,
     int ch = scale_px(ui, 344);
     RECT wr = { 0, 0, cw, ch };
     DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    AdjustWindowRectEx(&wr, style, FALSE, 0);
+    AdjustWindowRectExForDpi(&wr, style, FALSE, 0, (UINT)ui->dpi);
 
     ui->hwnd = CreateWindowExW(0, kWindowClass, L"ParaAir", style,
                                CW_USEDEFAULT, CW_USEDEFAULT,
@@ -560,83 +702,66 @@ int32_t paraair_tray_run(const paraair_tray_state_t *initial_state,
                                NULL, NULL, ui->hinst, NULL);
     if (!ui->hwnd) {
         if (mutex) CloseHandle(mutex);
+        DeleteCriticalSection(&ui->lock);
         free(ui);
         return 1;
     }
     SetWindowLongPtrW(ui->hwnd, GWLP_USERDATA, (LONG_PTR)ui);
 
+    int actualDpi = (int)GetDpiForWindow(ui->hwnd);
+    if (actualDpi > 0 && actualDpi != ui->dpi) {
+        ui->dpi = actualDpi;
+        recreate_fonts(ui);
+        cw = scale_px(ui, 380);
+        ch = scale_px(ui, 344);
+        RECT dwr = { 0, 0, cw, ch };
+        AdjustWindowRectExForDpi(&dwr, style, FALSE, 0, (UINT)ui->dpi);
+        SetWindowPos(ui->hwnd, NULL, 0, 0, dwr.right - dwr.left, dwr.bottom - dwr.top,
+                     SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+
     DWORD cornerPref = DWMWCP_ROUND;
     DwmSetWindowAttribute(ui->hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &cornerPref, sizeof(cornerPref));
 
-    int pad = scale_px(ui, 22);
-    int innerW = cw - pad * 2;
-
     ui->btn_primary = CreateWindowExW(0, L"BUTTON", L"Sign in to ParaAir Cloud",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-        pad, scale_px(ui, 80), innerW, scale_px(ui, 40),
-        ui->hwnd, (HMENU)IDC_PRIMARY_BTN, ui->hinst, NULL);
-
-    int letterW = scale_px(ui, 76);
-    int gap = scale_px(ui, 8);
-    int driveW = innerW - letterW - gap;
+        0, 0, 10, 10, ui->hwnd, (HMENU)IDC_PRIMARY_BTN, ui->hinst, NULL);
 
     ui->combo_drive = CreateWindowExW(0, L"COMBOBOX", NULL,
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
-        pad, scale_px(ui, 166), driveW, scale_px(ui, 180),
-        ui->hwnd, (HMENU)IDC_DRIVE_COMBO, ui->hinst, NULL);
-    SendMessageW(ui->combo_drive, WM_SETFONT, (WPARAM)ui->font_body, TRUE);
+        0, 0, 10, 10, ui->hwnd, (HMENU)IDC_DRIVE_COMBO, ui->hinst, NULL);
 
     ui->combo_letter = CreateWindowExW(0, L"COMBOBOX", NULL,
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
-        pad + driveW + gap, scale_px(ui, 166), letterW, scale_px(ui, 180),
-        ui->hwnd, (HMENU)IDC_LETTER_COMBO, ui->hinst, NULL);
-    SendMessageW(ui->combo_letter, WM_SETFONT, (WPARAM)ui->font_body, TRUE);
+        0, 0, 10, 10, ui->hwnd, (HMENU)IDC_LETTER_COMBO, ui->hinst, NULL);
     for (int i = 0; i < 6; i++) {
         SendMessageW(ui->combo_letter, CB_ADDSTRING, 0, (LPARAM)kDriveLetters[i]);
     }
     SendMessageW(ui->combo_letter, CB_SETCURSEL, 0, 0);
 
-    int secY = scale_px(ui, 206);
-    int btnH = scale_px(ui, 34);
-    int colW = (innerW - gap * 2) / 3;
     ui->btn_secondary = CreateWindowExW(0, L"BUTTON", L"Connect",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-        pad, secY, colW, btnH, ui->hwnd, (HMENU)IDC_SECONDARY_BTN, ui->hinst, NULL);
+        0, 0, 10, 10, ui->hwnd, (HMENU)IDC_SECONDARY_BTN, ui->hinst, NULL);
     ui->btn_account = CreateWindowExW(0, L"BUTTON", L"Account",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-        pad + colW + gap, secY, colW, btnH, ui->hwnd, (HMENU)IDC_ACCOUNT_BTN, ui->hinst, NULL);
+        0, 0, 10, 10, ui->hwnd, (HMENU)IDC_ACCOUNT_BTN, ui->hinst, NULL);
     ui->btn_refresh = CreateWindowExW(0, L"BUTTON", L"Refresh",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-        pad + (colW + gap) * 2, secY, innerW - (colW + gap) * 2, btnH, ui->hwnd, (HMENU)IDC_REFRESH_BTN, ui->hinst, NULL);
+        0, 0, 10, 10, ui->hwnd, (HMENU)IDC_REFRESH_BTN, ui->hinst, NULL);
 
     ui->chk_autostart = CreateWindowExW(0, L"BUTTON", L"Start ParaAir when I sign in to Windows",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
-        pad, scale_px(ui, 254), innerW, scale_px(ui, 26),
-        ui->hwnd, (HMENU)IDC_AUTOSTART_CHK, ui->hinst, NULL);
-    SendMessageW(ui->chk_autostart, WM_SETFONT, (WPARAM)ui->font_body, TRUE);
+        0, 0, 10, 10, ui->hwnd, (HMENU)IDC_AUTOSTART_CHK, ui->hinst, NULL);
 
-    int footY = scale_px(ui, 304);
     ui->btn_signout = CreateWindowExW(0, L"BUTTON", L"Sign out",
         WS_CHILD | WS_TABSTOP | BS_OWNERDRAW,
-        cw - pad - scale_px(ui, 148), footY, scale_px(ui, 62), scale_px(ui, 26),
-        ui->hwnd, (HMENU)IDC_SIGNOUT_BTN, ui->hinst, NULL);
+        0, 0, 10, 10, ui->hwnd, (HMENU)IDC_SIGNOUT_BTN, ui->hinst, NULL);
     ui->btn_quit = CreateWindowExW(0, L"BUTTON", L"Quit ParaAir",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-        cw - pad - scale_px(ui, 82), footY, scale_px(ui, 82), scale_px(ui, 26),
-        ui->hwnd, (HMENU)IDC_QUIT_BTN, ui->hinst, NULL);
+        0, 0, 10, 10, ui->hwnd, (HMENU)IDC_QUIT_BTN, ui->hinst, NULL);
 
-    /* Register system tray icon */
-    memset(&ui->nid, 0, sizeof(ui->nid));
-    ui->nid.cbSize = sizeof(ui->nid);
-    ui->nid.hWnd = ui->hwnd;
-    ui->nid.uID = 1;
-    ui->nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
-    ui->nid.uCallbackMessage = WM_APP_TRAY;
-    ui->nid.hIcon = ui->icon_small;
-    wcscpy_s(ui->nid.szTip, 128, L"ParaAir");
-    Shell_NotifyIconW(NIM_ADD, &ui->nid);
-    ui->nid.uVersion = NOTIFYICON_VERSION_4;
-    Shell_NotifyIconW(NIM_SETVERSION, &ui->nid);
+    layout_controls(ui, cw);
+    register_tray_icon(ui);
 
     sync_controls(ui);
     position_panel_window(ui, 0);

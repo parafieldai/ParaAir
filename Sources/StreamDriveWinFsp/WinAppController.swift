@@ -42,7 +42,8 @@ public struct WinAppSnapshot: Equatable, Sendable {
                             pendingUploads: Int,
                             busyMessage: String?,
                             errorMessage: String?,
-                            autostartEnabled: Bool) -> WinAppSnapshot {
+                            autostartEnabled: Bool,
+                            selectedDriveStorageStep: ParaAirCloudStorageStep = .ready) -> WinAppSnapshot {
         let clampedDrive = drives.isEmpty ? 0 : min(max(selectedDriveIndex, 0), drives.count - 1)
         let clampedLetter = min(max(selectedLetterIndex, 0), driveLetterChoices.count - 1)
         let selectedName = drives.isEmpty ? "ParaAir" : drives[clampedDrive]
@@ -147,6 +148,96 @@ public struct WinAppSnapshot: Equatable, Sendable {
         }
 
         let hasDrives = !drives.isEmpty
+        if hasDrives {
+            switch selectedDriveStorageStep {
+            case .startTrial(_, let days):
+                return WinAppSnapshot(
+                    title: selectedName,
+                    statusText: errorMessage ?? "No storage yet - start your \(days)-day free trial",
+                    primaryLabel: "Start \(days)-Day Free Trial",
+                    primaryEnabled: true,
+                    secondaryLabel: "Start Trial",
+                    secondaryEnabled: true,
+                    accountText: accountText,
+                    trayTooltip: "ParaAir - Start your \(days)-day free trial",
+                    mountPoint: nil,
+                    tone: .warning,
+                    isMounted: false,
+                    isSignedIn: isSignedIn,
+                    winFspInstalled: true,
+                    autostartEnabled: autostartEnabled,
+                    driveNames: drives,
+                    selectedDriveIndex: clampedDrive,
+                    selectedLetterIndex: clampedLetter
+                )
+            case .choosePlan:
+                return WinAppSnapshot(
+                    title: selectedName,
+                    statusText: errorMessage ?? "No storage yet - choose a plan to add files",
+                    primaryLabel: "Choose a Plan",
+                    primaryEnabled: true,
+                    secondaryLabel: "Choose Plan",
+                    secondaryEnabled: true,
+                    accountText: accountText,
+                    trayTooltip: "ParaAir - Choose a plan",
+                    mountPoint: nil,
+                    tone: .warning,
+                    isMounted: false,
+                    isSignedIn: isSignedIn,
+                    winFspInstalled: true,
+                    autostartEnabled: autostartEnabled,
+                    driveNames: drives,
+                    selectedDriveIndex: clampedDrive,
+                    selectedLetterIndex: clampedLetter
+                )
+            case .askOwner:
+                return WinAppSnapshot(
+                    title: selectedName,
+                    statusText: errorMessage ?? "No storage yet - ask the workspace owner to choose a plan",
+                    primaryLabel: "Connect Read-Only",
+                    primaryEnabled: true,
+                    secondaryLabel: "Connect",
+                    secondaryEnabled: true,
+                    accountText: accountText,
+                    trayTooltip: "ParaAir - No storage yet",
+                    mountPoint: nil,
+                    tone: .warning,
+                    isMounted: false,
+                    isSignedIn: isSignedIn,
+                    winFspInstalled: true,
+                    autostartEnabled: autostartEnabled,
+                    driveNames: drives,
+                    selectedDriveIndex: clampedDrive,
+                    selectedLetterIndex: clampedLetter
+                )
+            case .planUnavailable(_, let kind):
+                let unavailable = kind == "team"
+                    ? "No storage yet - Team plans aren't available yet"
+                    : "No storage yet - plans aren't available right now"
+                return WinAppSnapshot(
+                    title: selectedName,
+                    statusText: errorMessage ?? unavailable,
+                    primaryLabel: "Open Account",
+                    primaryEnabled: true,
+                    secondaryLabel: "Connect",
+                    secondaryEnabled: false,
+                    accountText: accountText,
+                    trayTooltip: "ParaAir - No storage yet",
+                    mountPoint: nil,
+                    tone: .warning,
+                    isMounted: false,
+                    isSignedIn: isSignedIn,
+                    winFspInstalled: true,
+                    autostartEnabled: autostartEnabled,
+                    driveNames: drives,
+                    selectedDriveIndex: clampedDrive,
+                    selectedLetterIndex: clampedLetter
+                )
+            case .ready:
+                break
+            }
+        }
+
         return WinAppSnapshot(
             title: selectedName,
             statusText: errorMessage ?? (hasDrives ? "Ready to connect" : "Create a drive in Account, then Refresh"),
@@ -177,7 +268,6 @@ public struct WinAppSnapshot: Equatable, Sendable {
         writeCString(accountText, into: &c.account_text)
         writeCString(trayTooltip, into: &c.tray_tooltip)
         writeCString(mountPoint ?? "", into: &c.mount_point)
-        writeCString(WinFspLicenseNotice.text, into: &c.notice_text)
         c.tone = tone.rawValue
         c.primary_enabled = primaryEnabled ? 1 : 0
         c.secondary_enabled = secondaryEnabled ? 1 : 0
@@ -213,12 +303,65 @@ private func writeCString<T>(_ value: String, into tuple: inout T) {
 
 /// Coordinates the Windows tray app (`ParaAir.exe`) with `StreamDriveCore` and `WinFspHost`.
 public final class WinAppController: @unchecked Sendable {
+    public struct DriveIdentity: Equatable, Sendable {
+        public let cloudAccountID: String?
+        public let cloudDriveID: String?
+        public let stateRootPath: String
+        public let profileName: String
+    }
+
     public struct DriveChoice: Equatable, Sendable {
         public let displayName: String
         public let profileName: String
         public let stateRoot: URL
         public let remoteDriveID: String?
         public let accountID: String?
+        public let workspaceID: String?
+
+        public init(displayName: String,
+                    profileName: String,
+                    stateRoot: URL,
+                    remoteDriveID: String?,
+                    accountID: String?,
+                    workspaceID: String? = nil) {
+            self.displayName = displayName
+            self.profileName = profileName
+            self.stateRoot = stateRoot
+            self.remoteDriveID = remoteDriveID
+            self.accountID = accountID
+            self.workspaceID = workspaceID
+        }
+
+        public var identity: DriveIdentity {
+            if let remoteDriveID, let accountID {
+                return DriveIdentity(cloudAccountID: accountID, cloudDriveID: remoteDriveID, stateRootPath: "", profileName: "")
+            }
+            return DriveIdentity(
+                cloudAccountID: nil,
+                cloudDriveID: nil,
+                stateRootPath: stateRoot.standardizedFileURL.path,
+                profileName: profileName
+            )
+        }
+    }
+
+    public struct Dependencies: @unchecked Sendable {
+        public var cloud: EngineOpenDependencies
+        public var cloudDrivesParent: URL
+        public var isWinFspAvailable: @Sendable () -> Bool
+        public var openBrowser: @Sendable (URL) throws -> Void
+
+        public init(cloud: EngineOpenDependencies = .live,
+                    cloudDrivesParent: URL = CloudDriveSetup.cloudDrivesFolder(),
+                    isWinFspAvailable: @escaping @Sendable () -> Bool = { WinFspHost.isWinFspAvailable },
+                    openBrowser: @escaping @Sendable (URL) throws -> Void = { try PlatformBrowser.open($0) }) {
+            self.cloud = cloud
+            self.cloudDrivesParent = cloudDrivesParent
+            self.isWinFspAvailable = isWinFspAvailable
+            self.openBrowser = openBrowser
+        }
+
+        public static var live: Dependencies { Dependencies() }
     }
 
     public static let winFspDownloadURL = URL(string: "https://github.com/winfsp/winfsp/releases/tag/v2.2")!
@@ -227,9 +370,15 @@ public final class WinAppController: @unchecked Sendable {
     private let lock = NSLock()
     private let workQueue = DispatchQueue(label: "dev.streamdrive.winapp.work", qos: .userInitiated)
     private let defaultStateRoot: URL
+    private let dependencies: Dependencies
     private var uiHandle: OpaquePointer?
+    private var isQuitting = false
+    private var signInTask: Task<Void, Never>?
+    private var signInGeneration = UUID()
     private var winFspInstalled: Bool
     private var signedInAccount: (account: CloudAccount, root: URL)?
+    private var cachedRemoteDrives: [String: [ParaAirCloudDrive]] = [:]
+    private var cachedSummaries: [String: (issuer: URL, me: ParaAirCloudMe)] = [:]
     private var drives: [DriveChoice] = []
     private var selectedDriveIndex: Int = 0
     private var selectedLetterIndex: Int = 1 // Default to P:
@@ -242,11 +391,17 @@ public final class WinAppController: @unchecked Sendable {
     private var autostartEnabled: Bool
     private var statusTimer: DispatchSourceTimer?
 
-    public init(stateRoot: URL? = nil) {
-        self.defaultStateRoot = stateRoot ?? ProfileStore.resolveRoot(explicit: nil)
-        self.winFspInstalled = WinFspHost.isWinFspAvailable
+    public init(stateRoot: URL? = nil, dependencies: Dependencies = .live) {
+        self.defaultStateRoot = (stateRoot ?? ProfileStore.resolveRoot(explicit: nil)).standardizedFileURL
+        self.dependencies = dependencies
+        self.winFspInstalled = dependencies.isWinFspAvailable()
         self.autostartEnabled = paraair_win_get_autostart() != 0
         reloadLocalStateLocked()
+    }
+
+    public var currentDrives: [DriveChoice] {
+        lock.lock(); defer { lock.unlock() }
+        return drives
     }
 
     /// Runs the native Windows tray UI and blocks until Quit.
@@ -273,17 +428,32 @@ public final class WinAppController: @unchecked Sendable {
 
     private func attach(ui: OpaquePointer) {
         lock.lock()
+        guard !isQuitting else { lock.unlock(); return }
         uiHandle = ui
         lock.unlock()
         pushSnapshot()
         startStatusTimer()
-        // Refresh cloud drive list in the background if already signed in.
         workQueue.async { [weak self] in self?.refreshState(fetchRemoteDrives: true) }
+    }
+
+    private func selectedStorageStepLocked() -> (step: ParaAirCloudStorageStep, issuer: URL?) {
+        guard !drives.isEmpty else { return (.ready, nil) }
+        let idx = min(max(selectedDriveIndex, 0), drives.count - 1)
+        let choice = drives[idx]
+        guard let accountID = choice.accountID, let summary = cachedSummaries[accountID] else {
+            return (.ready, nil)
+        }
+        guard let wsID = choice.workspaceID,
+              let workspace = summary.me.workspaces.first(where: { $0.id == wsID }) else {
+            return (.ready, summary.issuer)
+        }
+        return (ParaAirCloudStorageStep.of(workspace), summary.issuer)
     }
 
     public func currentSnapshot() -> WinAppSnapshot {
         lock.lock()
         defer { lock.unlock() }
+        let step = selectedStorageStepLocked().step
         return WinAppSnapshot.make(
             winFspInstalled: winFspInstalled,
             signedInEmail: signedInAccount?.account.email,
@@ -294,7 +464,8 @@ public final class WinAppController: @unchecked Sendable {
             pendingUploads: pendingUploads,
             busyMessage: busyMessage,
             errorMessage: errorMessage,
-            autostartEnabled: autostartEnabled
+            autostartEnabled: autostartEnabled,
+            selectedDriveStorageStep: step
         )
     }
 
@@ -302,8 +473,9 @@ public final class WinAppController: @unchecked Sendable {
         let snapshot = currentSnapshot()
         lock.lock()
         let ui = uiHandle
+        let quitting = isQuitting
         lock.unlock()
-        guard let ui else { return }
+        guard !quitting, let ui else { return }
         var cState = snapshot.toCState()
         paraair_tray_update(ui, &cState)
     }
@@ -314,15 +486,21 @@ public final class WinAppController: @unchecked Sendable {
         timer.setEventHandler { [weak self] in self?.pollMountStatus() }
         timer.resume()
         lock.lock()
-        statusTimer = timer
-        lock.unlock()
+        if isQuitting {
+            lock.unlock()
+            timer.cancel()
+        } else {
+            statusTimer = timer
+            lock.unlock()
+        }
     }
 
     private func pollMountStatus() {
         lock.lock()
         let engine = activeEngine
+        let quitting = isQuitting
         lock.unlock()
-        guard let engine else { return }
+        guard !quitting, let engine else { return }
         let count = (try? engine.status().pendingUploads) ?? 0
         var changed = false
         lock.lock()
@@ -336,6 +514,10 @@ public final class WinAppController: @unchecked Sendable {
 
     // MARK: - Actions
 
+    public func performActionForTesting(_ raw: Int32, arg: Int32 = 0) {
+        handleAction(raw, arg: arg)
+    }
+
     private func handleAction(_ raw: Int32, arg: Int32) {
         switch raw {
         case Int32(PARAAIR_ACTION_PRIMARY.rawValue):
@@ -345,13 +527,13 @@ public final class WinAppController: @unchecked Sendable {
         case Int32(PARAAIR_ACTION_OPEN_EXPLORER.rawValue):
             openExplorer()
         case Int32(PARAAIR_ACTION_SIGN_IN.rawValue):
-            workQueue.async { [weak self] in self?.signIn() }
+            startSignIn()
         case Int32(PARAAIR_ACTION_SIGN_OUT.rawValue):
             workQueue.async { [weak self] in self?.signOut() }
         case Int32(PARAAIR_ACTION_OPEN_ACCOUNT.rawValue):
-            try? PlatformBrowser.open(Self.accountPortalURL)
+            try? dependencies.openBrowser(Self.accountPortalURL)
         case Int32(PARAAIR_ACTION_INSTALL_WINFSP.rawValue):
-            try? PlatformBrowser.open(Self.winFspDownloadURL)
+            try? dependencies.openBrowser(Self.winFspDownloadURL)
         case Int32(PARAAIR_ACTION_REFRESH.rawValue):
             workQueue.async { [weak self] in self?.refreshState(fetchRemoteDrives: true) }
         case Int32(PARAAIR_ACTION_SELECT_DRIVE.rawValue):
@@ -374,7 +556,7 @@ public final class WinAppController: @unchecked Sendable {
         case Int32(PARAAIR_ACTION_ABOUT.rawValue):
             showAbout()
         case Int32(PARAAIR_ACTION_QUIT.rawValue):
-            workQueue.async { [weak self] in self?.quit() }
+            quit()
         default:
             break
         }
@@ -383,11 +565,11 @@ public final class WinAppController: @unchecked Sendable {
     private func handlePrimary() {
         let snap = currentSnapshot()
         if !snap.winFspInstalled {
-            try? PlatformBrowser.open(Self.winFspDownloadURL)
+            try? dependencies.openBrowser(Self.winFspDownloadURL)
             return
         }
         if !snap.isSignedIn && snap.driveNames.isEmpty {
-            workQueue.async { [weak self] in self?.signIn() }
+            startSignIn()
             return
         }
         if snap.isMounted {
@@ -395,10 +577,25 @@ public final class WinAppController: @unchecked Sendable {
             return
         }
         if snap.driveNames.isEmpty {
-            try? PlatformBrowser.open(Self.accountPortalURL)
+            try? dependencies.openBrowser(Self.accountPortalURL)
             return
         }
-        workQueue.async { [weak self] in self?.connectSelectedDrive() }
+        let (step, issuer) = { () -> (ParaAirCloudStorageStep, URL?) in
+            lock.lock(); defer { lock.unlock() }
+            return selectedStorageStepLocked()
+        }()
+        switch step {
+        case .startTrial(let wsID, _), .choosePlan(let wsID):
+            let targetURL = ParaAirCloudStorageStep.planPage(issuer: issuer ?? Self.accountPortalURL, workspaceID: wsID)
+            try? dependencies.openBrowser(targetURL)
+            setError("Finish starting your plan in the browser, then click Refresh")
+            return
+        case .planUnavailable:
+            try? dependencies.openBrowser(Self.accountPortalURL)
+            return
+        case .ready, .askOwner:
+            workQueue.async { [weak self] in self?.connectSelectedDrive() }
+        }
     }
 
     private func openExplorer() {
@@ -412,8 +609,9 @@ public final class WinAppController: @unchecked Sendable {
 
     private func showAbout() {
         lock.lock()
-        let ui = uiHandle
+        let ui = isQuitting ? nil : uiHandle
         lock.unlock()
+        guard let ui else { return }
         let body = "ParaAir for Windows (\(ParaAirCloudConfiguration.clientPlatform)/\(ParaAirCloudConfiguration.clientVersion))\n\n"
             + WinFspLicenseNotice.text
         "About ParaAir".withCString { titlePtr in
@@ -426,96 +624,260 @@ public final class WinAppController: @unchecked Sendable {
     private func toggleConnect() {
         lock.lock()
         let mounted = activeHost != nil
+        let (step, issuer) = selectedStorageStepLocked()
         lock.unlock()
         if mounted {
             disconnectActiveDrive()
-        } else {
-            connectSelectedDrive()
+            return
         }
+        if case .startTrial(let wsID, _) = step {
+            try? dependencies.openBrowser(ParaAirCloudStorageStep.planPage(issuer: issuer ?? Self.accountPortalURL, workspaceID: wsID))
+            setError("Finish starting your free trial in the browser, then click Refresh")
+            return
+        }
+        if case .choosePlan(let wsID) = step {
+            try? dependencies.openBrowser(ParaAirCloudStorageStep.planPage(issuer: issuer ?? Self.accountPortalURL, workspaceID: wsID))
+            setError("Finish choosing a plan in the browser, then click Refresh")
+            return
+        }
+        connectSelectedDrive()
     }
 
-    private func signIn() {
-        setBusy("Signing in in browser...")
+    /// Starts asynchronous browser PKCE sign-in without blocking `workQueue`, so Quit and status polling remain responsive.
+    private func startSignIn() {
+        let gen = UUID()
+        lock.lock()
+        guard !isQuitting else { lock.unlock(); return }
+        signInTask?.cancel()
+        signInGeneration = gen
+        busyMessage = "Signing in in browser..."
+        errorMessage = nil
         let root = defaultStateRoot
-        let policy = ParaAirCloudTransportPolicy.current
+        lock.unlock()
+        pushSnapshot()
+
+        let policy = dependencies.cloud.cloudPolicy
+        let vault = dependencies.cloud.cloudVault
+        let config = dependencies.cloud.cloudConfiguration
+        let openBrowser = dependencies.openBrowser
         let issuer = ParaAirCloudConfiguration.baseURL(stateRoot: root, policy: policy)
             ?? ParaAirCloudConfiguration.defaultServiceURL
 
-        final class Box: @unchecked Sendable { var result: Result<ParaAirCloudSignIn.Result, Error>? }
-        let box = Box()
-        let done = DispatchSemaphore(value: 0)
-        Task.detached {
-            do {
-                let res = try await ParaAirCloudSignIn.run(issuer: issuer, currentStateRoot: root, policy: policy) { url in
-                    try PlatformBrowser.open(url)
-                }
-                box.result = .success(res)
-            } catch {
-                box.result = .failure(error)
-            }
-            done.signal()
+        let checkCancelled: @Sendable () -> Bool = { [weak self] in
+            self?.isSignInCancelled(generation: gen) ?? true
         }
-        done.wait()
+        let task = Task.detached { [weak self] in
+            do {
+                let res = try await ParaAirCloudSignIn.run(
+                    issuer: issuer,
+                    currentStateRoot: root,
+                    policy: policy,
+                    vault: vault,
+                    configuration: config
+                ) { url in
+                    if checkCancelled() || Task.isCancelled { throw CancellationError() }
+                    try openBrowser(url)
+                }
+                guard let self else { return }
+                self.finishSignIn(res, issuer: issuer, generation: gen)
+            } catch is CancellationError {
+                self?.handleSignInCancelled(generation: gen)
+            } catch {
+                self?.handleSignInFailed(error, generation: gen)
+            }
+        }
+        lock.lock()
+        if signInGeneration == gen && !isQuitting {
+            signInTask = task
+        } else {
+            task.cancel()
+        }
+        lock.unlock()
+    }
 
-        switch box.result {
-        case .success(let signedIn):
-            // Auto-attach the first drive when none is attached yet.
-            if let firstDrive = signedIn.drives.first,
-               ((try? ProfileStore(root: signedIn.stateRoot).list().isEmpty) ?? true) {
-                _ = try? CloudDriveSetup.attach(
-                    driveID: firstDrive.id,
-                    finderName: firstDrive.name,
-                    accountID: signedIn.account.id,
-                    stateRoot: signedIn.stateRoot,
-                    replace: true
+    private func isSignInCancelled(generation: UUID) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return isQuitting || signInGeneration != generation
+    }
+
+    private func handleSignInCancelled(generation: UUID) {
+        lock.lock()
+        if signInGeneration == generation {
+            signInTask = nil
+            busyMessage = nil
+        }
+        lock.unlock()
+        pushSnapshot()
+    }
+
+    private func handleSignInFailed(_ error: Error, generation: UUID) {
+        lock.lock()
+        guard signInGeneration == generation else { lock.unlock(); return }
+        signInTask = nil
+        busyMessage = nil
+        errorMessage = error.localizedDescription
+        lock.unlock()
+        pushSnapshot()
+    }
+
+    public func completeSignInForTesting(account: CloudAccount,
+                                         stateRoot: URL,
+                                         me: ParaAirCloudMe,
+                                         drives: [ParaAirCloudDrive],
+                                         issuer: URL) {
+        let gen: UUID = {
+            lock.lock(); defer { lock.unlock() }
+            signInGeneration = UUID()
+            return signInGeneration
+        }()
+        finishSignIn(account: account, stateRoot: stateRoot, me: me, drives: drives, issuer: issuer, generation: gen)
+    }
+
+    private func finishSignIn(_ signedIn: ParaAirCloudSignIn.Result, issuer: URL, generation: UUID) {
+        finishSignIn(
+            account: signedIn.account,
+            stateRoot: signedIn.stateRoot,
+            me: signedIn.me,
+            drives: signedIn.drives,
+            issuer: issuer,
+            generation: generation
+        )
+    }
+
+    private func finishSignIn(account: CloudAccount,
+                              stateRoot: URL,
+                              me: ParaAirCloudMe,
+                              drives: [ParaAirCloudDrive],
+                              issuer: URL,
+                              generation: UUID) {
+        let otherRoots = candidateStateRoots().filter { $0.standardizedFileURL != stateRoot.standardizedFileURL }
+        let restored = CloudAccountCopies.restore(
+            account,
+            in: otherRoots,
+            vault: dependencies.cloud.cloudVault,
+            retryDelay: 0.2
+        )
+
+        var attachedIdentity: DriveIdentity?
+        if let firstDrive = drives.first,
+           ((try? ProfileStore(root: stateRoot).list().isEmpty) ?? true) {
+            if let attached = try? CloudDriveSetup.attach(
+                driveID: firstDrive.id,
+                finderName: firstDrive.name,
+                accountID: account.id,
+                stateRoot: stateRoot,
+                replace: true,
+                dependencies: dependencies.cloud
+            ) {
+                attachedIdentity = DriveIdentity(
+                    cloudAccountID: account.id,
+                    cloudDriveID: attached.cloudDriveID ?? firstDrive.id,
+                    stateRootPath: "",
+                    profileName: ""
                 )
             }
-            lock.lock()
-            signedInAccount = (signedIn.account, signedIn.stateRoot)
+        }
+
+        lock.lock()
+        guard !isQuitting, signInGeneration == generation else { lock.unlock(); return }
+        signInTask = nil
+        cachedSummaries[account.id] = (issuer, me)
+        cachedRemoteDrives[account.id] = drives
+        signedInAccount = (account, stateRoot)
+        busyMessage = nil
+        if !restored.failed.isEmpty {
+            errorMessage = "Signed in, but \(restored.failed.count) shared drive folder(s) could not be updated"
+        } else {
             errorMessage = nil
-            busyMessage = nil
-            reloadLocalStateLocked(remoteDrives: signedIn.drives)
-            lock.unlock()
-            pushSnapshot()
-        case .failure(let error):
-            setError(error.localizedDescription)
-        case nil:
-            setError("Sign-in did not complete")
+        }
+        reloadLocalStateLocked(remoteDrives: drives, preferredSelection: attachedIdentity)
+        let (step, planIssuer) = selectedStorageStepLocked()
+        lock.unlock()
+        pushSnapshot()
+
+        // Offer the free trial immediately during setup when the new workspace has 0 bytes of storage.
+        if case .startTrial(let wsID, _) = step {
+            try? dependencies.openBrowser(ParaAirCloudStorageStep.planPage(issuer: planIssuer ?? issuer, workspaceID: wsID))
+        } else if case .choosePlan(let wsID) = step {
+            try? dependencies.openBrowser(ParaAirCloudStorageStep.planPage(issuer: planIssuer ?? issuer, workspaceID: wsID))
         }
     }
 
+    public func signOutSynchronously() {
+        signOut()
+    }
+
     private func signOut() {
-        disconnectActiveDrive()
         lock.lock()
+        signInGeneration = UUID()
+        let pendingTask = signInTask
+        signInTask = nil
         let current = signedInAccount
         lock.unlock()
+        pendingTask?.cancel()
+
+        disconnectActiveDrive()
         guard let current else { return }
         setBusy("Signing out...")
-        let vault = CloudAccountStore.liveVault
-        if let tokens = try? CloudAccountStore(root: current.root).signOut(current.account.id, vault: vault),
-           let issuer = try? ParaAirCloudIssuer.validate(current.account.issuer) {
-            let done = DispatchSemaphore(value: 0)
-            Task.detached {
-                await ParaAirCloudSignIn.revoke(tokens, issuer: issuer, policy: .current)
-                done.signal()
-            }
-            _ = done.wait(timeout: .now() + 5)
+        let vault = dependencies.cloud.cloudVault
+        var localError: Error?
+        var capturedTokens: OAuthTokens?
+        do {
+            capturedTokens = try CloudAccountStore(root: current.root).signOut(current.account.id, vault: vault)
+        } catch {
+            localError = error
         }
+
+        let localSignedOut = (try? CloudAccountStore(root: current.root).load(current.account.id).state) == .signedOut
+        guard localSignedOut else {
+            setError((localError ?? DriveError(EIO, "Could not sign out of ParaAir Cloud")).localizedDescription)
+            return
+        }
+
+        let otherRoots = candidateStateRoots().filter { $0.standardizedFileURL != current.root.standardizedFileURL }
+        let copies = CloudAccountCopies.signOut(current.account, in: otherRoots, retryDelay: 0.2)
+
+        if let tokens = capturedTokens, let issuer = try? ParaAirCloudIssuer.validate(current.account.issuer) {
+            let policy = dependencies.cloud.cloudPolicy
+            let config = dependencies.cloud.cloudConfiguration
+            Task.detached {
+                await ParaAirCloudSignIn.revoke(tokens, issuer: issuer, policy: policy, configuration: config)
+            }
+        }
+
         lock.lock()
+        cachedRemoteDrives.removeValue(forKey: current.account.id)
+        cachedSummaries.removeValue(forKey: current.account.id)
         signedInAccount = nil
-        drives = []
-        selectedDriveIndex = 0
         busyMessage = nil
-        errorMessage = nil
+        if let localError {
+            errorMessage = localError.localizedDescription
+        } else if !copies.failed.isEmpty {
+            errorMessage = "Signed out, but \(copies.failed.count) shared drive folder(s) could not be updated"
+        } else {
+            errorMessage = nil
+        }
         reloadLocalStateLocked()
         lock.unlock()
         pushSnapshot()
     }
 
+    public func connectSelectedDriveSynchronously() {
+        connectSelectedDrive()
+    }
+
+    private static func uniqueProfileName(base: String, in root: URL) -> String {
+        let taken = Set(((try? ProfileStore(root: root).list()) ?? []).map(\.name))
+        if !taken.contains(base) { return base }
+        var suffix = 2
+        while taken.contains("\(base)-\(suffix)") { suffix += 1 }
+        return "\(base)-\(suffix)"
+    }
+
     private func connectSelectedDrive() {
         lock.lock()
-        guard activeHost == nil else { lock.unlock(); return }
-        winFspInstalled = WinFspHost.isWinFspAvailable
+        guard !isQuitting, activeHost == nil else { lock.unlock(); return }
+        winFspInstalled = dependencies.isWinFspAvailable()
         guard winFspInstalled else {
             errorMessage = "WinFsp 2.2 is required to mount drives"
             lock.unlock()
@@ -534,10 +896,20 @@ public final class WinAppController: @unchecked Sendable {
 
         setBusy("Connecting \(choice.displayName)...")
         do {
-            // Attach on demand if this remote drive has no local profile yet.
             let profile: DriveProfile
             let stateDir: URL
-            if let existing = try? ProfileStore(root: choice.stateRoot).load(choice.profileName) {
+            let loadedExisting = try? ProfileStore(root: choice.stateRoot).load(choice.profileName)
+            let matchesChoice: Bool = {
+                guard let existing = loadedExisting else { return false }
+                if let remoteID = choice.remoteDriveID, let accountID = choice.accountID {
+                    return existing.backend == .paraairCloud
+                        && existing.cloudDriveID == remoteID
+                        && existing.cloudAccountID == accountID
+                }
+                return existing.backend != .paraairCloud
+            }()
+
+            if let existing = loadedExisting, matchesChoice {
                 profile = existing
                 stateDir = choice.stateRoot
             } else if let remoteID = choice.remoteDriveID, let accountID = choice.accountID {
@@ -546,32 +918,64 @@ public final class WinAppController: @unchecked Sendable {
                 if existingProfiles.isEmpty {
                     targetRoot = choice.stateRoot
                 } else if let account = try? CloudAccountStore(root: choice.stateRoot).load(accountID) {
-                    targetRoot = try CloudDriveSetup.newStateRoot(sharing: account, vault: CloudAccountStore.liveVault)
+                    targetRoot = try CloudDriveSetup.newStateRoot(
+                        sharing: account,
+                        vault: dependencies.cloud.cloudVault,
+                        parent: dependencies.cloudDrivesParent
+                    )
                 } else {
                     targetRoot = choice.stateRoot
                 }
+                let uniqueSlug = Self.uniqueProfileName(base: choice.profileName, in: targetRoot)
                 profile = try CloudDriveSetup.attach(
                     driveID: remoteID,
                     finderName: choice.displayName,
-                    name: choice.profileName,
+                    name: uniqueSlug,
                     accountID: accountID,
                     stateRoot: targetRoot,
-                    replace: false
+                    replace: false,
+                    dependencies: dependencies.cloud
                 )
                 stateDir = targetRoot
+                let attachedIdentity = DriveIdentity(cloudAccountID: accountID, cloudDriveID: remoteID, stateRootPath: "", profileName: "")
                 lock.lock()
-                reloadLocalStateLocked()
+                reloadLocalStateLocked(preferredSelection: attachedIdentity)
                 lock.unlock()
             } else {
                 throw DriveError(ENOENT, "Drive profile '\(choice.profileName)' was not found")
             }
 
-            let engine = try Engine.open(profile: profile, stateRoot: stateDir)
-            let volume = WinFspVolume(engine: engine, configuration: .init(volumeLabel: profile.finderName))
+            // Check `/v1/me` before mounting a cloud drive so unpaid 0-byte workspaces offer the free trial instead of
+            // mounting a 0-byte volume; offline / transient errors proceed so cached files remain readable.
+            var mountReadOnly = false
+            if profile.backend == .paraairCloud, let accountID = profile.cloudAccountID {
+                let (account, api) = try CloudDriveSetup.api(accountID: accountID, stateRoot: stateDir, dependencies: dependencies.cloud)
+                let issuer = (try? ParaAirCloudIssuer.validate(account.issuer)) ?? Self.accountPortalURL
+                if let me = try? api.me() {
+                    let wsID = profile.cloudWorkspaceID ?? profile.cloudDriveID.flatMap { try? api.drive($0).drive.workspaceId }
+                    lock.lock()
+                    cachedSummaries[accountID] = (issuer, me)
+                    lock.unlock()
+                    if let wsID, let workspace = me.workspaces.first(where: { $0.id == wsID }) {
+                        let step = ParaAirCloudStorageStep.of(workspace)
+                        if step.offersCheckout {
+                            try? dependencies.openBrowser(ParaAirCloudStorageStep.planPage(issuer: issuer, workspaceID: wsID))
+                            setError("Start your free trial in the browser first, then click Refresh to connect")
+                            return
+                        }
+                        if case .askOwner = step {
+                            mountReadOnly = true
+                        }
+                    }
+                }
+            }
+
+            let engine = try Engine.open(profile: profile, stateRoot: stateDir, dependencies: dependencies.cloud)
+            let volume = WinFspVolume(engine: engine, configuration: .init(volumeLabel: profile.finderName, readOnly: mountReadOnly))
             let host = WinFspHost(volume: volume, options: WinFspMountOptions(
                 mountPoint: preferredLetter,
                 filesystemName: "ParaAir",
-                readOnly: false,
+                readOnly: mountReadOnly,
                 networkDrive: false
             ))
             host.onDispatcherStopped = { [weak self] normally in
@@ -582,6 +986,12 @@ public final class WinAppController: @unchecked Sendable {
             try host.mount()
             let mountedAt = host.activeMountPoint ?? preferredLetter ?? "Z:"
             lock.lock()
+            if isQuitting {
+                lock.unlock()
+                host.unmount()
+                engine.close()
+                return
+            }
             activeEngine = engine
             activeHost = host
             activeMountPoint = mountedAt
@@ -609,24 +1019,44 @@ public final class WinAppController: @unchecked Sendable {
     }
 
     private func handleUnexpectedUnmount() {
+        lock.lock()
+        guard !isQuitting else { lock.unlock(); return }
+        lock.unlock()
         disconnectActiveDrive()
         setError("Drive disconnected unexpectedly")
     }
 
-    private func quit() {
+    /// Cancels any in-flight sign-in and clears `uiHandle` under `lock` immediately so subsequent queued work cannot
+    /// touch the freed C tray handle, then tears down the mount on `workQueue` and posts `WM_APP_QUIT`.
+    public func quit() {
         lock.lock()
+        guard !isQuitting else { lock.unlock(); return }
+        isQuitting = true
+        signInGeneration = UUID()
+        let pendingSignIn = signInTask
+        signInTask = nil
         let timer = statusTimer
         statusTimer = nil
         let ui = uiHandle
+        uiHandle = nil
         lock.unlock()
+
+        pendingSignIn?.cancel()
         timer?.cancel()
-        disconnectActiveDrive()
-        if let ui { paraair_tray_quit(ui) }
+        workQueue.async { [weak self] in
+            self?.disconnectActiveDrive()
+            if let ui { paraair_tray_quit(ui) }
+        }
+    }
+
+    public func refreshSynchronously(fetchRemoteDrives: Bool = true) {
+        refreshState(fetchRemoteDrives: fetchRemoteDrives)
     }
 
     private func refreshState(fetchRemoteDrives: Bool) {
         lock.lock()
-        winFspInstalled = WinFspHost.isWinFspAvailable
+        guard !isQuitting else { lock.unlock(); return }
+        winFspInstalled = dependencies.isWinFspAvailable()
         autostartEnabled = paraair_win_get_autostart() != 0
         reloadLocalStateLocked()
         let currentAccount = signedInAccount
@@ -634,67 +1064,102 @@ public final class WinAppController: @unchecked Sendable {
         pushSnapshot()
 
         guard fetchRemoteDrives, let currentAccount else { return }
-        if let session = try? ParaAirCloudSession.shared(
-            root: currentAccount.root,
+        if let (account, api) = try? CloudDriveSetup.api(
             accountID: currentAccount.account.id,
-            vault: CloudAccountStore.liveVault,
-            configuration: .ephemeral,
-            policy: .current
-        ), let http = try? session.http(),
-           let remote = try? ParaAirCloudAPI(http: http, tokens: session).drives() {
+            stateRoot: currentAccount.root,
+            dependencies: dependencies.cloud
+        ) {
+            let issuer = (try? ParaAirCloudIssuer.validate(account.issuer)) ?? Self.accountPortalURL
+            let me = try? api.me()
+            let remote = try? api.drives()
             lock.lock()
+            if let me { cachedSummaries[account.id] = (issuer, me) }
+            if let remote { cachedRemoteDrives[account.id] = remote }
             reloadLocalStateLocked(remoteDrives: remote)
-            errorMessage = nil
+            if remote != nil || me != nil { errorMessage = nil }
             lock.unlock()
             pushSnapshot()
         }
     }
 
-    private func reloadLocalStateLocked(remoteDrives: [ParaAirCloudDrive] = []) {
-        var candidateRoots: [URL] = [defaultStateRoot]
-        let cloudDrivesDir = CloudDriveSetup.cloudDrivesFolder()
-        if let subdirs = try? FileManager.default.contentsOfDirectory(at: cloudDrivesDir, includingPropertiesForKeys: nil) {
-            candidateRoots.append(contentsOf: subdirs.sorted { $0.lastPathComponent < $1.lastPathComponent })
+    private func candidateStateRoots() -> [URL] {
+        var seen = Set<String>()
+        var roots: [URL] = []
+        func append(_ url: URL) {
+            let std = url.standardizedFileURL
+            if seen.insert(std.path).inserted { roots.append(std) }
         }
+        append(defaultStateRoot)
+        if let subdirs = try? FileManager.default.contentsOfDirectory(at: dependencies.cloudDrivesParent, includingPropertiesForKeys: nil) {
+            for sub in subdirs.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+                append(sub)
+            }
+        }
+        return roots
+    }
 
+    private func reloadLocalStateLocked(remoteDrives: [ParaAirCloudDrive]? = nil,
+                                        preferredSelection: DriveIdentity? = nil) {
+        let previousSelection: DriveIdentity? = preferredSelection ?? {
+            guard selectedDriveIndex >= 0 && selectedDriveIndex < drives.count else { return nil }
+            return drives[selectedDriveIndex].identity
+        }()
+
+        let candidateRoots = candidateStateRoots()
         var foundAccount: (CloudAccount, URL)?
         var foundChoices: [DriveChoice] = []
-        var seenDriveIDs = Set<String>()
+        var seenCloudPairs = Set<String>()
 
         for root in candidateRoots {
-            if foundAccount == nil,
-               let acct = CloudAccountStore(root: root).list().accounts.first(where: { $0.state == .signedIn }) {
+            let accountsInRoot = CloudAccountStore(root: root).list().accounts
+            let signedInIDsInRoot = Set(accountsInRoot.filter { $0.state == .signedIn }.map(\.id))
+            if foundAccount == nil, let acct = accountsInRoot.first(where: { $0.state == .signedIn }) {
                 foundAccount = (acct, root)
             }
             if let profiles = try? ProfileStore(root: root).list() {
                 for p in profiles {
-                    if let cid = p.cloudDriveID { seenDriveIDs.insert(cid) }
+                    if p.backend == .paraairCloud {
+                        // Exclude signed-out cloud profiles so the panel offers Sign In instead of a broken Connect button.
+                        guard let acctID = p.cloudAccountID, signedInIDsInRoot.contains(acctID) else { continue }
+                        if let cid = p.cloudDriveID { seenCloudPairs.insert("\(acctID):\(cid)") }
+                    }
                     foundChoices.append(DriveChoice(
                         displayName: p.finderName,
                         profileName: p.name,
                         stateRoot: root,
                         remoteDriveID: p.cloudDriveID,
-                        accountID: p.cloudAccountID
+                        accountID: p.cloudAccountID,
+                        workspaceID: p.cloudWorkspaceID
                     ))
                 }
             }
         }
 
         if let acct = foundAccount {
-            for drive in remoteDrives where !seenDriveIDs.contains(drive.id) {
+            if let remoteDrives {
+                cachedRemoteDrives[acct.0.id] = remoteDrives
+            }
+            let effectiveRemote = remoteDrives ?? cachedRemoteDrives[acct.0.id] ?? []
+            for drive in effectiveRemote where !seenCloudPairs.contains("\(acct.0.id):\(drive.id)") {
                 foundChoices.append(DriveChoice(
                     displayName: drive.name,
                     profileName: CloudDriveSetup.profileName(for: drive.name),
                     stateRoot: acct.1,
                     remoteDriveID: drive.id,
-                    accountID: acct.0.id
+                    accountID: acct.0.id,
+                    workspaceID: drive.workspaceId
                 ))
             }
         }
 
         signedInAccount = foundAccount
         drives = foundChoices
-        if selectedDriveIndex >= drives.count { selectedDriveIndex = 0 }
+        if let wanted = previousSelection,
+           let matchedIndex = drives.firstIndex(where: { $0.identity == wanted }) {
+            selectedDriveIndex = matchedIndex
+        } else if selectedDriveIndex >= drives.count {
+            selectedDriveIndex = 0
+        }
     }
 
     private func setBusy(_ message: String) {

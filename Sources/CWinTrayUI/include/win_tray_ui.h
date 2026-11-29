@@ -42,7 +42,6 @@ typedef struct paraair_tray_state {
     char account_text[128];
     char tray_tooltip[128];
     char mount_point[32];
-    char notice_text[512];
     int32_t tone;                /* paraair_tray_status_tone_t */
     uint8_t primary_enabled;
     uint8_t secondary_enabled;

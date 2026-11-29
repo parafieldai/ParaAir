@@ -97,17 +97,24 @@ jobs:
         run: |
           pwsh -File scripts/windows/build.ps1 -Configuration debug -Test
 
-      - name: Package self-contained Windows build
+      - name: Install WiX v4 CLI for MSI validation
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          "$env:USERPROFILE\.dotnet\tools" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Package self-contained Windows ZIP + MSI
         shell: pwsh
         run: |
           $shortSha = $env:GITHUB_SHA.Substring(0, 7)
-          pwsh -File scripts/windows/package.ps1 -Version "0.1.0-ci.$shortSha"
+          pwsh -File scripts/windows/package.ps1 -Version "0.1.0-ci.$shortSha" -BuildMsi
 
-      - name: Upload Windows portable build artifact
+      - name: Upload Windows build artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: paraair-windows-x64
           path: |
             .build-windows/dist/*.zip
+            .build-windows/dist/*.msi
             .build-windows/dist/*.sha256
           retention-days: 14

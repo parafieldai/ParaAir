@@ -24,7 +24,7 @@ $StageName = "ParaAir-$Version-windows-$Arch"
 $StageDir = Join-Path $DistRoot $StageName
 
 if (-not $SkipBuild) {
-    & (Join-Path $PSScriptRoot "build.ps1") -Configuration release -WinFspDir $WinFspDir -SqliteDir $SqliteDir
+    & (Join-Path $PSScriptRoot "build.ps1") -Configuration release -Version $Version -WinFspDir $WinFspDir -SqliteDir $SqliteDir
 }
 
 Push-Location $RepoRoot

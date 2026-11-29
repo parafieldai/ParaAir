@@ -150,12 +150,13 @@ jobs:
             & gh release upload $tag @files --repo "${{ github.repository }}" --clobber
           } else {
             $notesLines = @(
-              "ParaAir for Windows ($version, x64) — CLI & WinFsp Streaming Drive Alpha.",
+              "ParaAir for Windows ($version, x64) — Native System Tray App & WinFsp Streaming Drive.",
               "",
               "### Quick start",
               "1. Install **WinFsp 2.2** from https://github.com/winfsp/winfsp/releases/tag/v2.2 (``winfsp-2.2.26323.msi``, default options).",
               "2. Download and run ``ParaAir-$version-windows-x64.msi`` (or extract ``ParaAir-$version-windows-x64.zip``).",
-              "3. In PowerShell:",
+              "3. Launch **ParaAir** from the Start Menu (or run ``ParaAir.exe``), sign in to ParaAir Cloud, pick your drive letter, and click **Connect Drive**.",
+              "4. Optional CLI usage in PowerShell:",
               '   ```powershell',
               "   paraair-winfsp sign-in",
               "   paraair-winfsp mount --profile <profile-name> --mount-point P:",

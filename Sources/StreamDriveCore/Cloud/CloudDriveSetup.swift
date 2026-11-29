@@ -63,8 +63,9 @@ public enum CloudDriveSetup {
     /// with a copy of the account's public record (CloudAccountStore.share), so the folder needs no sign-in of its own.
     /// The folder is removed again if the record can't be saved.
     public static func newStateRoot(sharing account: CloudAccount, vault: any ConnectionVault,
+                                    parent: URL? = nil,
                                     home: URL = FileManager.default.homeDirectoryForCurrentUser) throws -> URL {
-        let parent = cloudDrivesFolder(home: home)
+        let parent = parent ?? cloudDrivesFolder(home: home)
         try PlatformFS.createDirectoryHierarchy(parent)
         let root = parent.appendingPathComponent(UUID().uuidString.lowercased(), isDirectory: true)
         try PlatformFS.createDirectoryPrivate(root)
