@@ -30,17 +30,35 @@ function SoundButton({ stage }) {
 }
 
 // The story's captions, one per chapter, like subtitles.
-const CHAPTERS = [
-  null,
-  { k: "01", h: "Your work lives in your bucket.", p: "Footage, photos and projects, however big they get." },
-  { k: "02", h: "ParaAir carries it to your Mac.", p: "Without downloading it first." },
-  { k: "03", h: "It lands as a drive.", p: "Every file in Finder. Only the pieces you open come down." },
-];
+function chaptersFor(os) {
+  const isWin = os === "windows";
+  return [
+    null,
+    { k: "01", h: "Your work lives in your bucket.", p: "Footage, photos and projects, however big they get." },
+    { k: "02", h: isWin ? "ParaAir carries it to your PC." : "ParaAir carries it to your Mac.", p: "Without downloading it first." },
+    { k: "03", h: "It lands as a drive.", p: isWin ? "Every file in File Explorer. Only the pieces you open come down." : "Every file in Finder. Only the pieces you open come down." },
+  ];
+}
+
+function useCurrentOS() {
+  const [os, setOS] = useState(() => (typeof document !== "undefined" && document.documentElement.dataset.os === "windows" ? "windows" : "mac"));
+  useEffect(() => {
+    const sync = (ev) => {
+      const next = (ev && ev.detail && ev.detail.os) || (document.documentElement.dataset.os === "windows" ? "windows" : "mac");
+      setOS(next);
+    };
+    sync();
+    window.addEventListener("paraair-os-change", sync);
+    return () => window.removeEventListener("paraair-os-change", sync);
+  }, []);
+  return os;
+}
 
 function Captions() {
+  const os = useCurrentOS();
   const chapter = useHero((s) => s.chapter || 0);
   const hint = useHero((s) => s.hint || 0);
-  const c = CHAPTERS[chapter];
+  const c = chaptersFor(os)[chapter];
   return (
     <LazyMotion features={domAnimation}>
       <AnimatePresence mode="wait">

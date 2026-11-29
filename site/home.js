@@ -351,6 +351,12 @@
       [...archive.children].forEach((el) => archive.append(el.cloneNode(true)));
       archive.style.setProperty('--roll', `${Math.round(archive.scrollHeight / 2 / 14)}s`);
     };
+    const machine = () => (document.documentElement.dataset.os === 'windows' ? 'PC' : 'Mac');
+    const updateLocal = () => {
+      local.textContent = total > 0 ? `${total} MB on this ${machine()}` : `Nothing on this ${machine()} yet`;
+    };
+    window.addEventListener('paraair-os-change', updateLocal);
+    updateLocal();
     const open = () => {
       const v = view.getBoundingClientRect();
       const seen = [...archive.querySelectorAll('.photo-grid span:not(.is-here)')].filter((cell) => { const r = cell.getBoundingClientRect(); return r.top > v.top + 12 && r.bottom < v.bottom - 12; });
@@ -361,7 +367,7 @@
       setTimeout(() => {
         twins.forEach((c) => c.classList.add('is-here'));
         total += 41 + Math.floor(Math.random() * 58);
-        local.textContent = `${total} MB on this Mac`;
+        updateLocal();
       }, 700);
       setTimeout(() => twins.forEach((c) => c.classList.remove('is-sel')), 1900);
     };
@@ -372,21 +378,21 @@
       clearInterval(timer);
       if (on) timer = setInterval(open, 2600);
       else if (built) {
-        // Off screen it starts over: nothing on this Mac yet.
+        // Off screen it starts over: nothing on this device yet.
         archive.querySelectorAll('.is-here, .is-sel').forEach((c) => c.classList.remove('is-here', 'is-sel'));
-        total = 0; local.textContent = 'Nothing on this Mac yet';
+        total = 0; updateLocal();
       }
     }, { threshold: 0.2 }).observe(archive.closest('.card'));
   }
 
   // -------------------------------------------------------------------------------------------- the terminal
-  // Under the project's tree, the real steps type themselves out: clone it, build JuiceFS and the app, and where the
+  // Under the project's tree, the real steps type themselves out: clone it, build the app, and where the
   // app ends up. It plays only while on screen and starts over each time.
   const code = document.querySelector('.art-code .code');
   if (code) {
     const html = code.innerHTML;
     const cut = html.indexOf('<span class="c-p">$</span>');
-    const STEPS = [
+    const MAC_STEPS = [
       ['cmd', 'git clone https://github.com/parafieldai/ParaAir'],
       ['out', "Cloning into 'ParaAir'... done."],
       ['cmd', 'cd ParaAir && scripts/build-juicefs.sh && scripts/build-app.sh'],
@@ -394,17 +400,31 @@
       ['out', '▸ ParaAir.app'],
       ['ok', '.build/xcode/Build/Products/Release/ParaAir.app'],
     ];
+    const WIN_STEPS = [
+      ['cmd', 'git clone https://github.com/parafieldai/ParaAir'],
+      ['out', "Cloning into 'ParaAir'... done."],
+      ['cmd', 'cd ParaAir; pwsh -File scripts\\windows\\build.ps1 -Configuration release'],
+      ['out', '▸ WinFsp 2.2 SDK & SQLite3: ready'],
+      ['out', '▸ ParaAir.exe & paraair-winfsp.exe'],
+      ['ok', '.build-windows\\dist\\ParaAir-windows-x64.msi'],
+    ];
     let run = 0, live = false;
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     const play = async (me) => {
       while (live && me === run) {
+        const isWin = document.documentElement.dataset.os === 'windows';
+        const steps = isWin ? WIN_STEPS : MAC_STEPS;
+        const promptChar = isWin ? '> ' : '$ ';
         code.innerHTML = html.slice(0, cut);
+        for (const el of code.querySelectorAll('[data-os]')) {
+          el.hidden = el.dataset.os !== (isWin ? 'windows' : 'mac');
+        }
         const caret = document.createElement('span'); caret.className = 't-caret';
-        for (const [kind, text] of STEPS) {
+        for (const [kind, text] of steps) {
           if (!live || me !== run) return;
           const line = document.createElement('span');
           if (kind === 'cmd') {
-            const sign = document.createElement('span'); sign.className = 'c-p'; sign.textContent = '$ ';
+            const sign = document.createElement('span'); sign.className = 'c-p'; sign.textContent = promptChar;
             const typed = document.createElement('span'); typed.className = 't-cmd';
             line.append(sign, typed, caret); code.append(line);
             await sleep(500);
@@ -417,11 +437,14 @@
           }
           code.append('\n');
         }
-        const sign = document.createElement('span'); sign.className = 'c-p'; sign.textContent = '$ ';
+        const sign = document.createElement('span'); sign.className = 'c-p'; sign.textContent = promptChar;
         code.append(sign, caret);
         await sleep(4200);
       }
     };
+    window.addEventListener('paraair-os-change', () => {
+      if (live) { run++; play(run); }
+    });
     if (cut > 0) new IntersectionObserver((entries) => {
       const on = entries[entries.length - 1].isIntersecting && !still.matches;
       if (on && !live) { live = true; run++; play(run); }

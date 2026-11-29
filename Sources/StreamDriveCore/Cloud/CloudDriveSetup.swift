@@ -63,8 +63,9 @@ public enum CloudDriveSetup {
     /// with a copy of the account's public record (CloudAccountStore.share), so the folder needs no sign-in of its own.
     /// The folder is removed again if the record can't be saved.
     public static func newStateRoot(sharing account: CloudAccount, vault: any ConnectionVault,
+                                    parent: URL? = nil,
                                     home: URL = FileManager.default.homeDirectoryForCurrentUser) throws -> URL {
-        let parent = cloudDrivesFolder(home: home)
+        let parent = parent ?? cloudDrivesFolder(home: home)
         try PlatformFS.createDirectoryHierarchy(parent)
         let root = parent.appendingPathComponent(UUID().uuidString.lowercased(), isDirectory: true)
         try PlatformFS.createDirectoryPrivate(root)
@@ -106,11 +107,13 @@ public enum CloudDriveSetup {
     /// Verifies the drive with `GET /v1/drives/{id}` before saving the profile.
     /// `name` defaults to a slug of `finderName`; `replace` allows replacing a profile of that name.
     public static func attach(driveID: String, finderName: String, name: String? = nil, accountID: String, stateRoot: URL,
-                              replace: Bool = false, dependencies: EngineOpenDependencies = .live) throws -> DriveProfile {
+                              replace: Bool = false, cancellation: ParaAirCloudCancellation? = nil,
+                              dependencies: EngineOpenDependencies = .live) throws -> DriveProfile {
         guard ParaAirCloudIDs.isDriveID(driveID) else { throw DriveError(ENXIO, "Invalid ParaAir Cloud drive") }
         let name = name ?? profileName(for: finderName)
         try requireEmptyFolder(stateRoot, replacing: replace ? name : nil)
         let (account, api) = try connect(accountID: accountID, stateRoot: stateRoot, dependencies: dependencies)
+        api.cancellation = cancellation
         let detail = try api.drive(driveID)
         guard detail.drive.id == driveID else { throw DriveError(ENXIO, "ParaAir Cloud returned a different drive") }
         let value = profile(issuer: account.issuer, accountID: account.id, driveID: driveID, finderName: finderName,

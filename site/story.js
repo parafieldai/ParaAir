@@ -122,8 +122,15 @@
     opening.classList.toggle('is-hidden', st.ready);
     play.classList.toggle('is-hidden', !st.ready || st.playing || step === 2);
     pill.classList.toggle('is-hidden', !st.pillState);
-    const words = st.pillState === 'uploaded' ? 'Uploaded to your bucket' : 'Saved on your Mac';
+    const isWindows = document.documentElement.dataset.os === 'windows';
+    const words = st.pillState === 'uploaded' ? 'Uploaded to your bucket' : (isWindows ? 'Saved on your PC' : 'Saved on your Mac');
     if (pillText.textContent !== words) pillText.textContent = words;
+    const pillRect = pill && pill.querySelector('rect');
+    if (pillRect) {
+      const measured = pillText && typeof pillText.getComputedTextLength === 'function' ? pillText.getComputedTextLength() : 0;
+      const w = measured > 20 ? Math.round(28 + measured + 11) : (st.pillState === 'uploaded' ? 152 : (isWindows ? 126 : 130));
+      pillRect.setAttribute('width', String(w));
+    }
     const here = st.full ? `${st.on.size} pieces: the cache is full` : `${st.on.size} piece${st.on.size === 1 ? '' : 's'} in a small cache`;
     if (count.textContent !== here) count.textContent = here;
     if (shownStep !== step) {
@@ -194,6 +201,7 @@
   document.addEventListener('visibilitychange', syncView);
   // A pending frame would carry the step on past its end, so it goes before the step is shown at rest.
   still.addEventListener('change', () => { cancelAnimationFrame(frame); frame = 0; showPause(); go(step); });
+  window.addEventListener('paraair-os-change', () => render(step, t));
   showPause();
   go(0);
   if (still.matches) render(0, DUR[0]);

@@ -167,6 +167,9 @@
 .hxd-hud span { flex: 1; height: 0.36cqw; overflow: hidden; border-radius: 1cqw; background: rgb(255 255 255 / 0.28); }
 .hxd-hud span b { display: block; height: 100%; border-radius: inherit; background: #FFFFFF; }
 .hxd-panel { position: absolute; right: 18.5%; top: 4.4%; width: 27%; height: auto; border-radius: 1cqw; box-shadow: 0 0 0 0.08cqw rgb(0 0 0 / 0.16), 0 2.4cqw 4cqw -1.6cqw rgb(30 28 24 / 0.45); }
+html[data-os="windows"] .hxd-finder { top: 3.8%; height: 88.8%; border-radius: 1.1cqw; grid-template-columns: 23.5% minmax(0, 1fr); }
+html[data-os="windows"] .hxd-player { left: 29.5%; width: 58%; }
+html[data-os="windows"] .hxd-panel { right: 3.4%; top: auto; bottom: 6.2%; width: 27.5%; }
 .hxd-cursor { position: absolute; width: 2.1cqw; height: 2.1cqw; margin: -0.3cqw 0 0 -0.45cqw; filter: drop-shadow(0 0.15cqw 0.25cqw rgb(0 0 0 / 0.35)); }
 .hxd-cursor path { fill: #111; stroke: #fff; stroke-width: 1.4; stroke-linejoin: round; }
 

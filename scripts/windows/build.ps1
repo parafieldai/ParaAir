@@ -12,6 +12,7 @@
 param(
     [ValidateSet("debug", "release")]
     [string]$Configuration = "debug",
+    [string]$Version = "0.1.0",
     [string]$WinFspDir = "${env:ProgramFiles(x86)}\WinFsp",
     [string]$SqliteDir = "",
     [switch]$Test
@@ -86,7 +87,51 @@ if (-not (Test-Path $SqliteHeader) -or -not (Test-Path $SqliteLib)) {
 }
 Write-Host "Using SQLite3: $SqliteDir"
 
-# 4. Build Swift targets
+# 3b. Compile Windows icon, DPI/VisualStyles manifest, and VERSIONINFO resource (.res) for ParaAir.exe
+$ResDir = Join-Path $BuildWork "resources"
+New-Item -ItemType Directory -Force -Path $ResDir | Out-Null
+$ResFile = Join-Path $ResDir "paraair.res"
+$RcDir = Join-Path $RepoRoot "windows\resources"
+$RcSource = Join-Path $RcDir "paraair.rc"
+$CleanVer = $Version -replace '^v', ''
+# Strip CI commit-hash suffixes (e.g. 0.1.0-ci.85b74b7) before extracting numeric PE version components (0..65535).
+$VerForNums = $CleanVer -replace '-ci\..*$', ''
+$VerNums = @([regex]::Matches($VerForNums, '\d+') | Select-Object -First 4 | ForEach-Object { [Math]::Min(65535, [int]$_.Value) })
+while ($VerNums.Count -lt 4) { $VerNums += 0 }
+$VerComma = "$($VerNums[0]),$($VerNums[1]),$($VerNums[2]),$($VerNums[3])"
+$VerStr = $CleanVer -replace '[^0-9A-Za-z._+-]', ''
+if ([string]::IsNullOrWhiteSpace($VerStr)) { $VerStr = "0.1.0.0" }
+if (Test-Path $RcSource) {
+    $GeneratedRc = Join-Path $ResDir "paraair-versioned.rc"
+    $RcHeader = @(
+        "#define PARAAIR_VERSION_NUM $VerComma",
+        "#define PARAAIR_VERSION_STR `"$VerStr`"",
+        "#include `"paraair.rc`""
+    ) -join "`r`n"
+    Set-Content -Path $GeneratedRc -Value $RcHeader -Encoding ascii
+    $llvmRc = Get-Command llvm-rc -ErrorAction SilentlyContinue
+    $winRc = Get-Command rc -ErrorAction SilentlyContinue
+    Push-Location $RcDir
+    try {
+        if ($llvmRc) {
+            & llvm-rc -I "$RcDir" /fo "$ResFile" "$GeneratedRc"
+        } elseif ($winRc) {
+            & rc /nologo /I "$RcDir" /fo "$ResFile" "$GeneratedRc"
+        } else {
+            Write-Warning "Neither llvm-rc nor rc.exe found; building without embedded Windows icon/VERSIONINFO resource."
+            $ResFile = ""
+        }
+        if ($ResFile -and $LASTEXITCODE -ne 0) {
+            throw "Failed to compile Windows resource file paraair.rc"
+        }
+    } finally {
+        Pop-Location
+    }
+} else {
+    $ResFile = ""
+}
+
+# 4. Build Swift targets (CLI binaries build cleanly without ParaAir.exe's VERSIONINFO; ParaAir.exe links $ResFile)
 # Visual Studio 2026 (MSVC 14.52) enforces STL1000 for Clang < 22 while Swift 6.4.3 bundles Clang 21.
 # Defining _ALLOW_COMPILER_AND_STL_VERSION_MISMATCH lets swift-crypto's C++ sources compile cleanly.
 $SwiftFlags = @(
@@ -104,6 +149,16 @@ try {
     Write-Host "Running: swift build $($SwiftFlags -join ' ')"
     & swift build @SwiftFlags
     if ($LASTEXITCODE -ne 0) { throw "swift build failed (exit $LASTEXITCODE)" }
+
+    if ($ResFile -and (Test-Path $ResFile)) {
+        $BinDir = (& swift build -c $Configuration --show-bin-path).Trim()
+        $AppExe = Join-Path $BinDir "ParaAir.exe"
+        if (Test-Path $AppExe) { Remove-Item -Force $AppExe }
+        $AppFlags = $SwiftFlags + @("--product", "ParaAir", "-Xlinker", $ResFile)
+        Write-Host "Linking ParaAir.exe with Windows resource ($VerStr): $ResFile"
+        & swift build @AppFlags
+        if ($LASTEXITCODE -ne 0) { throw "swift build --product ParaAir failed (exit $LASTEXITCODE)" }
+    }
 
     if ($Test) {
         Write-Host "Running: swift test --filter StreamDriveWinFspTests"

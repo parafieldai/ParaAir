@@ -24,7 +24,7 @@ $StageName = "ParaAir-$Version-windows-$Arch"
 $StageDir = Join-Path $DistRoot $StageName
 
 if (-not $SkipBuild) {
-    & (Join-Path $PSScriptRoot "build.ps1") -Configuration release -WinFspDir $WinFspDir -SqliteDir $SqliteDir
+    & (Join-Path $PSScriptRoot "build.ps1") -Configuration release -Version $Version -WinFspDir $WinFspDir -SqliteDir $SqliteDir
 }
 
 Push-Location $RepoRoot
@@ -37,7 +37,7 @@ try {
 if (Test-Path $StageDir) { Remove-Item -Recurse -Force $StageDir }
 New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
 
-foreach ($bin in @("paraair.exe", "paraair-winfsp.exe")) {
+foreach ($bin in @("ParaAir.exe", "paraair-cli.exe", "paraair-winfsp.exe")) {
     $src = Join-Path $BinPath $bin
     if (-not (Test-Path $src)) { throw "Expected built binary missing: $src" }
     Copy-Item $src $StageDir -Force
@@ -104,24 +104,25 @@ Quick start:
    https://github.com/winfsp/winfsp/releases/tag/v2.2
    Download and run winfsp-2.2.26323.msi with default options.
 
-2. Open PowerShell in this folder and sign in to ParaAir Cloud:
+2. Launch ParaAir:
+   - MSI install: open "ParaAir" from the Start Menu.
+   - Portable ZIP: double-click ParaAir.exe in this folder.
+
+   ParaAir opens a clean control panel and stays in the system tray when closed.
+   Click "Sign in to ParaAir Cloud", pick your drive and drive letter, and click
+   "Connect Drive" to open your streaming cloud drive in File Explorer.
+
+3. Command-line usage (optional):
    .\paraair-winfsp.exe sign-in
-
-   This opens your browser, signs in to https://cloud.parafield.ai, saves your
-   tokens in Windows Credential Manager, and attaches your drive (or lists your
-   drive IDs so you can run: .\paraair-winfsp.exe attach --drive <drive-id>).
-
-3. Mount your streaming drive (for example as P:):
    .\paraair-winfsp.exe mount --profile <profile-name> --mount-point P:
-
-   Keep the window open while using the drive, and press Ctrl+C to unmount cleanly.
 
 Notes:
 - This is an unsigned Windows alpha build; Windows SmartScreen may show a warning
   ("More info" -> "Run anyway").
 - Files stream on demand (only touched blocks download); edits journal locally and
   upload automatically in the background.
-- Run .\paraair-winfsp.exe notice for Apache-2.0 and WinFsp FLOSS licence notices.
+- Run .\paraair-winfsp.exe notice (or choose "About ParaAir & WinFsp" in the tray
+  menu) for Apache-2.0 and WinFsp FLOSS licence notices.
 "@
 Set-Content -Path (Join-Path $StageDir "README-WINDOWS.txt") -Value $QuickStart -Encoding utf8
 
@@ -146,10 +147,12 @@ if ($BuildMsi) {
     $MsiVersion = ($Version -replace '-.*$', '')
     if ($MsiVersion -notmatch '^\d+\.\d+\.\d+(\.\d+)?$') { $MsiVersion = "0.1.0" }
     $MsiOut = Join-Path $DistRoot "$StageName.msi"
+    $ResourceDir = Join-Path $RepoRoot "windows\resources"
     & wix build (Join-Path $RepoRoot "windows\installer\ParaAir.wxs") `
         -arch $Arch `
         -d "ProductVersion=$MsiVersion" `
         -d "StageDir=$StageDir" `
+        -d "ResourceDir=$ResourceDir" `
         -o $MsiOut
     if ($LASTEXITCODE -ne 0) { throw "WiX MSI build failed" }
     Write-Sha256File $MsiOut

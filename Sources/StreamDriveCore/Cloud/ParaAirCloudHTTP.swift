@@ -400,14 +400,14 @@ public final class ParaAirCloudHTTP: NSObject, URLSessionDataDelegate, @unchecke
 /// Stops work on purpose: an upload whose file was deleted, or every call of a drive being unmounted. Cancelling
 /// cancels the requests registered with it and with its children, wakes `wait`, and refuses requests started later.
 /// Its own lock is never held while a task is cancelled, and it never takes the HTTP client's lock.
-final class ParaAirCloudCancellation: @unchecked Sendable {
+public final class ParaAirCloudCancellation: @unchecked Sendable {
     private let condition = NSCondition()
     private var cancelled = false
     private var tasks: [Int: URLSessionTask] = [:]
     private var children: [ObjectIdentifier: Weak] = [:]
     private struct Weak { weak var value: ParaAirCloudCancellation? }
 
-    init() {}
+    public init() {}
 
     /// The error of a request this stopped. Not sent: nothing reached the service. Cut off: it may have.
     static func stopped(disposition: CommitDisposition) -> DriveError {
@@ -430,7 +430,7 @@ final class ParaAirCloudCancellation: @unchecked Sendable {
         return made
     }
 
-    func cancel() {
+    public func cancel() {
         condition.lock()
         guard !cancelled else { condition.unlock(); return }
         cancelled = true

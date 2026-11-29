@@ -34,7 +34,7 @@ public final class ParaAirCloudAPI: @unchecked Sendable {
     var maximumRetryAfter: TimeInterval = 5
     var sleep: (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) }
     /// Stops every call of this instance when cancelled (the drive is closing); a call may name a narrower one.
-    var cancellation: ParaAirCloudCancellation?
+    public var cancellation: ParaAirCloudCancellation?
     /// The service's clock minus this Mac's, from the latest reply's `Date` header (1 s resolution).
     /// Read-token expiry is service time (spec 2.7), so it is judged on the service's clock.
     var serviceClockOffset: TimeInterval? { clockLock.lock(); defer { clockLock.unlock() }; return clockOffset }
