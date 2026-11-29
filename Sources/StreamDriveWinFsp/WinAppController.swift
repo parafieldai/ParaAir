@@ -807,6 +807,7 @@ public final class WinAppController: @unchecked Sendable {
                 accountID: account.id,
                 stateRoot: stateRoot,
                 replace: true,
+                cancellation: apiCancellation,
                 dependencies: dependencies.cloud
             ) {
                 attachedIdentity = DriveIdentity(
@@ -974,6 +975,7 @@ public final class WinAppController: @unchecked Sendable {
                     accountID: accountID,
                     stateRoot: targetRoot,
                     replace: false,
+                    cancellation: apiCancellation,
                     dependencies: dependencies.cloud
                 )
                 stateDir = targetRoot
@@ -987,7 +989,16 @@ public final class WinAppController: @unchecked Sendable {
 
             // Check `/v1/me` before mounting a cloud drive so unpaid 0-byte workspaces offer the free trial instead of
             // mounting a 0-byte volume; offline / transient errors proceed so cached files remain readable.
-            var mountReadOnly = false
+            var mountReadOnly: Bool = {
+                guard profile.backend == .paraairCloud,
+                      let accountID = profile.cloudAccountID,
+                      let wsID = profile.cloudWorkspaceID else { return false }
+                lock.lock(); defer { lock.unlock() }
+                guard let cachedMe = cachedSummaries[accountID]?.me,
+                      let cachedWS = cachedMe.workspaces.first(where: { $0.id == wsID }) else { return false }
+                if case .askOwner = ParaAirCloudStorageStep.of(cachedWS) { return true }
+                return false
+            }()
             if profile.backend == .paraairCloud, let accountID = profile.cloudAccountID {
                 lock.lock(); let quittingBeforeCheck = isQuitting; lock.unlock()
                 if quittingBeforeCheck { return }
@@ -1008,6 +1019,8 @@ public final class WinAppController: @unchecked Sendable {
                         }
                         if case .askOwner = step {
                             mountReadOnly = true
+                        } else {
+                            mountReadOnly = false
                         }
                     }
                 }
@@ -1031,8 +1044,8 @@ public final class WinAppController: @unchecked Sendable {
             lock.lock()
             if isQuitting {
                 lock.unlock()
-                host.unmount()
                 engine.close()
+                host.unmount()
                 return
             }
             activeEngine = engine
@@ -1056,8 +1069,10 @@ public final class WinAppController: @unchecked Sendable {
         activeMountPoint = nil
         pendingUploads = 0
         lock.unlock()
-        host?.unmount()
+        // Close the engine first so in-flight cloud calls in WinFsp dispatcher threads abort immediately instead of
+        // stalling FspFileSystemStopDispatcher during host.unmount().
         engine?.close()
+        host?.unmount()
         pushSnapshot()
     }
 

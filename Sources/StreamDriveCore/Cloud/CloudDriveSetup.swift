@@ -107,11 +107,13 @@ public enum CloudDriveSetup {
     /// Verifies the drive with `GET /v1/drives/{id}` before saving the profile.
     /// `name` defaults to a slug of `finderName`; `replace` allows replacing a profile of that name.
     public static func attach(driveID: String, finderName: String, name: String? = nil, accountID: String, stateRoot: URL,
-                              replace: Bool = false, dependencies: EngineOpenDependencies = .live) throws -> DriveProfile {
+                              replace: Bool = false, cancellation: ParaAirCloudCancellation? = nil,
+                              dependencies: EngineOpenDependencies = .live) throws -> DriveProfile {
         guard ParaAirCloudIDs.isDriveID(driveID) else { throw DriveError(ENXIO, "Invalid ParaAir Cloud drive") }
         let name = name ?? profileName(for: finderName)
         try requireEmptyFolder(stateRoot, replacing: replace ? name : nil)
         let (account, api) = try connect(accountID: accountID, stateRoot: stateRoot, dependencies: dependencies)
+        api.cancellation = cancellation
         let detail = try api.drive(driveID)
         guard detail.drive.id == driveID else { throw DriveError(ENXIO, "ParaAir Cloud returned a different drive") }
         let value = profile(issuer: account.issuer, accountID: account.id, driveID: driveID, finderName: finderName,

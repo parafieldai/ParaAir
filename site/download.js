@@ -74,7 +74,8 @@
       }
     }
 
-    for (const block of osBlocks) {
+    const liveOsBlocks = typeof document.querySelectorAll === 'function' ? document.querySelectorAll('[data-os]') : osBlocks;
+    for (const block of (liveOsBlocks.length ? liveOsBlocks : osBlocks)) {
       const hide = block.dataset.os !== target;
       block.hidden = hide;
       if (typeof block.toggleAttribute === 'function') {

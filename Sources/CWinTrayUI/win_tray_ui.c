@@ -47,6 +47,7 @@
 #define IDC_QUIT_BTN       1009
 #define IDC_DRIVE_LBL      1010
 #define IDC_LETTER_LBL     1011
+#define IDC_STATUS_LBL     1012
 
 #define IDM_TRAY_OPEN      2001
 #define IDM_TRAY_CONNECT   2002
@@ -92,7 +93,9 @@ struct paraair_tray_ui {
     paraair_tray_state_t state;
     paraair_tray_action_fn on_action;
     void *user_ctx;
+    HWND lbl_status;
     HWND btn_primary;
+    char prev_status_text[192];
     HWND btn_secondary;
     HWND btn_account;
     HWND btn_refresh;
@@ -153,6 +156,12 @@ static void layout_controls(struct paraair_tray_ui *ui, int cw) {
     int colW = (innerW - gap * 2) / 3;
     int footY = scale_px(ui, 304);
 
+    if (ui->lbl_status) {
+        int textLeft = pad + scale_px(ui, 34) + scale_px(ui, 14);
+        int statusLeft = textLeft + scale_px(ui, 10) + scale_px(ui, 7);
+        SendMessageW(ui->lbl_status, WM_SETFONT, (WPARAM)ui->font_body, TRUE);
+        SetWindowPos(ui->lbl_status, NULL, statusLeft, scale_px(ui, 46), cw - pad - statusLeft, scale_px(ui, 20), SWP_NOZORDER | SWP_NOACTIVATE);
+    }
     if (ui->btn_primary) {
         SetWindowPos(ui->btn_primary, NULL, pad, scale_px(ui, 80), innerW, scale_px(ui, 40), SWP_NOZORDER | SWP_NOACTIVATE);
     }
@@ -231,6 +240,13 @@ static void sync_controls(struct paraair_tray_ui *ui) {
     LeaveCriticalSection(&ui->lock);
 
     wchar_t buf[256];
+    if (ui->lbl_status && strncmp(ui->prev_status_text, st.status_text, sizeof(ui->prev_status_text)) != 0) {
+        memcpy(ui->prev_status_text, st.status_text, sizeof(ui->prev_status_text));
+        ui->prev_status_text[sizeof(ui->prev_status_text) - 1] = '\0';
+        utf8_to_wide_buf(st.status_text, buf, 256);
+        SetWindowTextW(ui->lbl_status, buf);
+        NotifyWinEvent(EVENT_OBJECT_NAMECHANGE, ui->lbl_status, OBJID_CLIENT, CHILDID_SELF);
+    }
     utf8_to_wide_buf(st.primary_label, buf, 256);
     SetWindowTextW(ui->btn_primary, buf);
     EnableWindow(ui->btn_primary, st.primary_enabled ? TRUE : FALSE);
@@ -488,11 +504,7 @@ static void paint_panel(struct paraair_tray_ui *ui, HDC hdc) {
     SelectObject(hdc, oldPen);
     DeleteObject(dotBr);
 
-    SelectObject(hdc, ui->font_body);
-    SetTextColor(hdc, kMuted);
-    utf8_to_wide_buf(st.status_text, wbuf, 256);
-    RECT statusRc = { textLeft + dotSize + scale_px(ui, 7), scale_px(ui, 44), client.right - pad, scale_px(ui, 66) };
-    DrawTextW(hdc, wbuf, -1, &statusRc, DT_SINGLELINE | DT_END_ELLIPSIS | DT_VCENTER);
+    /* Status text is exposed via native STATIC control ui->lbl_status for MSAA/UIA screen readers */
 
     /* Subtle horizontal dividers */
     HPEN sepPen = CreatePen(PS_SOLID, 1, kBorder);
@@ -551,7 +563,7 @@ static LRESULT CALLBACK panel_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             HDC hdc = (HDC)wParam;
             HWND ctl = (HWND)lParam;
             SetBkMode(hdc, TRANSPARENT);
-            SetTextColor(hdc, (ctl == ui->lbl_drive || ctl == ui->lbl_letter) ? kMuted : kInk);
+            SetTextColor(hdc, (ctl == ui->lbl_drive || ctl == ui->lbl_letter || ctl == ui->lbl_status) ? kMuted : kInk);
             return (LRESULT)ui->brush_bg;
         }
         break;
@@ -737,6 +749,10 @@ int32_t paraair_tray_run(const paraair_tray_state_t *initial_state,
 
     DWORD cornerPref = DWMWCP_ROUND;
     DwmSetWindowAttribute(ui->hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &cornerPref, sizeof(cornerPref));
+
+    ui->lbl_status = CreateWindowExW(0, L"STATIC", L"",
+        WS_CHILD | WS_VISIBLE | SS_LEFT | SS_ENDELLIPSIS | SS_NOPREFIX,
+        0, 0, 10, 10, ui->hwnd, (HMENU)IDC_STATUS_LBL, ui->hinst, NULL);
 
     ui->btn_primary = CreateWindowExW(0, L"BUTTON", L"Sign in to ParaAir Cloud",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
