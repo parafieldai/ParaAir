@@ -8,14 +8,14 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <language>en</language>
     <item>
       <title>ParaAir 0.1.0 alpha 15</title>
-      <pubDate>Sun, 29 Nov 2026 07:32:30 GMT</pubDate>
+      <pubDate>Sun, 29 Nov 2026 07:49:36 GMT</pubDate>
       <sparkle:version>96</sparkle:version>
       <sparkle:shortVersionString>0.1.0</sparkle:shortVersionString>
       <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
       <sparkle:fullReleaseNotesLink>https://github.com/parafieldai/ParaAir/releases/tag/v0.1.0-alpha.15</sparkle:fullReleaseNotesLink>
       <description><![CDATA[<ul>
 <li>Signing out of ParaAir Cloud now ejects that account's drives, so none stays mounted or stuck in the Drives list. A drive with files open keeps you signed in until you close them.</li>
-<li>An account with drives in several folders on this Mac is signed out of all of them, and signing in again reconnects them.</li>
+<li>An account with drives in several folders on this Mac is signed out of all of them. Signing in again with the same account signs those folders back in. With Connect drives when ParaAir opens turned on, their drives reconnect; otherwise use Connect in the Drives list.</li>
 <li>After signing out, the account's other drives leave the Drives list once nothing is waiting to upload.</li>
 </ul>
 ]]></description>
@@ -202,6 +202,6 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
   </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: rZ2Kqz9RMl8e9zZqRcNUQJkclqAxNX83uow1mchOjkUIGSdrwlvR7rr4i631nACJR/vgVZQfQDdvwbHZ5iN5BQ==
-length: 15853
+edSignature: 6MDHoyZ61FdRjsLurU0Np3hid+ZVTiu5H0V9h526b0akNt+qjd5oLGqJowdTkvosRmBdePwhNjropp7bwWrfDQ==
+length: 15999
 -->
