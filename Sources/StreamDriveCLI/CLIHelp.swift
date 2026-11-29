@@ -240,7 +240,7 @@ enum CLIHelp {
             State: --state-dir, then STREAMDRIVE_HOME, then ~/Library/Application Support/StreamDrive.
             The streamdrive command remains available for compatibility.
             Doctor app override: PARAAIR_APP_PATH (legacy STREAMDRIVE_APP_PATH is also supported).
-            This Finder extension requires macOS 26+ and the installed, signed, enabled ParaAir app.
+            This Finder extension requires macOS 15.6+ and the installed, signed, enabled ParaAir app.
             Profiles contain no credentials. Sign in or enter keys in the separate Connections window.
             Untouched files are not downloaded; cache, pins, dirty writes and metadata are accounted separately.
             Exit codes: 0 success, 1 operation failed, 2 usage error, 3 uploads remain after retry, 10 the app isn't

@@ -13,7 +13,12 @@
   <key>EXExtensionPointIdentifier</key><string>com.apple.fskit.fsmodule</string>
   <key>FSShortName</key><string>streamdrive</string>
   <key>FSActivateOptionSyntax</key><dict><key>shortOptions</key><string>p:o:</string></dict>
-  <key>FSMediaTypes</key><dict/>
+  <key>FSMediaTypes</key><dict>
+    <key>ParaAirStandInDisk</key><dict>
+      <key>FSMediaProperties</key><dict><key>Leaf</key><true/><key>Whole</key><true/></dict>
+      <key>FSProbeOrder</key><integer>9000</integer>
+    </dict>
+  </dict>
   <key>FSPersonalities</key><dict><key>StreamDrive</key><dict>
     <key>FSName</key><string>ParaAir</string>
     <key>FSfileObjectsAreCaseSensitive</key><true/>
@@ -21,7 +26,7 @@
   <key>FSRequiresSecurityScopedPathURLResources</key><true/>
   <key>FSSupportsPathURLs</key><true/>
   <key>FSSupportsGenericURLResources</key><false/>
-  <key>FSSupportsBlockResources</key><false/>
+  <key>FSSupportsBlockResources</key><true/>
   <key>FSSupportsServerURLs</key><false/>
   <key>FSVolumeAlwaysIgnoreOwnership</key><true/>
 </dict>

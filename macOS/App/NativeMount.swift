@@ -16,7 +16,7 @@ final class NativeMountOperation {
     private var timer: Task<Void, Never>?
     private var reportedPending = false
     private var started = false
-    private var activeResource: FSPathURLResource?
+    private var activeResourceURL: URL?
     private(set) var isWaiting = true
     private let log = Logger(subsystem: "dev.streamdrive.app", category: "mount")
 
@@ -44,7 +44,7 @@ final class NativeMountOperation {
             throw DriveError(EACCES, "Cannot grant the filesystem access to its saved state directory")
         }
         // Keep the host's scoped access alive through the asynchronous handoff.
-        activeResource = resource
+        activeResourceURL = resource.url
         timer = Task { [weak self] in
             do { try await Task.sleep(nanoseconds: 40_000_000_000) } catch { return }
             self?.markPending()
@@ -65,6 +65,7 @@ final class NativeMountOperation {
     /// explicitly scoped URL; the implicit bookmark grant was usable only in
     /// the host in the live test. Do not canonicalize the resolved URL again:
     /// that loses its scope. No bookmark or access token is persisted.
+    @available(macOS 26.0, *)
     static func scopedResource(stateRoot: URL) throws -> FSPathURLResource {
         guard stateRoot.isFileURL else { throw DriveError(EINVAL, "Use the saved local state directory") }
         let canonical = stateRoot.standardizedFileURL.resolvingSymlinksInPath()
@@ -89,8 +90,8 @@ final class NativeMountOperation {
     func finish(url: URL?, error: Error?, profileName: String) {
         guard isWaiting else { return }
         isWaiting = false
-        activeResource?.url.stopAccessingSecurityScopedResource()
-        activeResource = nil
+        activeResourceURL?.stopAccessingSecurityScopedResource()
+        activeResourceURL = nil
         timer?.cancel(); timer = nil
         if let error {
             // Domain and code only: descriptions can carry paths.

@@ -9,6 +9,67 @@ public struct FinderExtensionModule: Equatable, Sendable {
     }
 }
 
+/// On macOS 15.x, `FSClient.shared.installedExtensions` lists only Apple's built-in modules (`exfat`, `msdos`) and
+/// omits third-party FSKit extensions. Unsandboxed host processes (ParaAir.app and the CLI) recover the exact same
+/// discovery + enabled state via `pluginkit -m -v -i <bundleID>` and FSKit's per-user `enabledModules.plist`.
+public enum MacOS15ExtensionDiscovery {
+    public static func enabledModulesURL(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> URL {
+        home.appendingPathComponent("Library/Group Containers/group.com.apple.fskit.settings/enabledModules.plist")
+    }
+
+    public static func parsePluginKitPaths(_ output: String, bundleIdentifier: String) -> [String] {
+        var paths: [String] = []
+        for rawLine in output.split(whereSeparator: \.isNewline) {
+            let line = String(rawLine)
+            guard line.contains(bundleIdentifier + "(") || line.contains(bundleIdentifier + "\t") else { continue }
+            let fields = line.split(separator: "\t", omittingEmptySubsequences: false).map { $0.trimmingCharacters(in: .whitespaces) }
+            if let path = fields.last, path.hasPrefix("/") {
+                paths.append(URL(fileURLWithPath: path).resolvingSymlinksInPath().path)
+            }
+        }
+        return paths
+    }
+
+    public static func isEnabledInSettings(bundleIdentifier: String,
+                                           home: URL = FileManager.default.homeDirectoryForCurrentUser) -> Bool {
+        let url = enabledModulesURL(home: home)
+        guard let data = try? Data(contentsOf: url),
+              let list = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String] else {
+            return false
+        }
+        return list.contains(bundleIdentifier)
+    }
+
+    public static func modules(bundleIdentifier: String,
+                               home: URL = FileManager.default.homeDirectoryForCurrentUser) -> [FinderExtensionModule] {
+        #if os(macOS)
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/pluginkit")
+        process.arguments = ["-m", "-v", "-i", bundleIdentifier]
+        process.standardInput = FileHandle.nullDevice
+        let stdout = Pipe()
+        process.standardOutput = stdout
+        process.standardError = FileHandle.nullDevice
+        do {
+            try process.run()
+            let data = stdout.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            guard process.terminationStatus == 0 else { return [] }
+            let text = String(decoding: data, as: UTF8.self)
+            let enabled = isEnabledInSettings(bundleIdentifier: bundleIdentifier, home: home)
+            return parsePluginKitPaths(text, bundleIdentifier: bundleIdentifier).map {
+                FinderExtensionModule(bundleIdentifier: bundleIdentifier, path: $0, isEnabled: enabled)
+            }
+        } catch {
+            return []
+        }
+        #else
+        _ = bundleIdentifier; _ = home
+        return []
+        #endif
+    }
+}
+
 public enum FinderExtensionState: Equatable, Sendable {
     case unchecked, enabled, disabled, notDiscovered, ambiguous, failed
 

@@ -1,4 +1,5 @@
 import AppKit
+import DiskArbitration
 import SwiftUI
 import Combine
 import Sparkle
@@ -208,9 +209,46 @@ enum ParaAirVolumes {
                 try NSWorkspace.shared.unmountAndEjectDevice(at: URL(fileURLWithPath: path, isDirectory: true))
                 return (name, true)
             } catch {
+                // On macOS 15 stand-in block-device mounts, StorageKit-backed eject can fail with 0x10;
+                // fall back to direct Disk Arbitration unmount + eject.
+                if ejectViaDiskArbitration(path) { return (name, true) }
                 AppLog.mount.error("eject failed: \(error.localizedDescription, privacy: .public)")
                 return (name, false)
             }
         }
+    }
+
+    private nonisolated static func ejectViaDiskArbitration(_ path: String, timeout: TimeInterval = 20) -> Bool {
+        guard let session = DASessionCreate(nil),
+              let disk = DADiskCreateFromVolumePath(nil, session, URL(fileURLWithPath: path) as CFURL) else {
+            return false
+        }
+        final class Box {
+            let sem = DispatchSemaphore(value: 0)
+            var status: DAReturn?
+        }
+        DASessionSetDispatchQueue(session, DispatchQueue(label: "dev.paraair.app.eject"))
+        let unmountBox = Box()
+        DADiskUnmount(disk, DADiskUnmountOptions(kDADiskUnmountOptionDefault), { _, dissenter, ctx in
+            guard let ctx else { return }
+            let box = Unmanaged<Box>.fromOpaque(ctx).takeRetainedValue()
+            box.status = dissenter.map { DADissenterGetStatus($0) }
+            box.sem.signal()
+        }, Unmanaged.passRetained(unmountBox).toOpaque())
+        guard unmountBox.sem.wait(timeout: .now() + timeout) == .success, unmountBox.status == nil else {
+            return false
+        }
+        let whole = DADiskCopyWholeDisk(disk) ?? disk
+        let ejectBox = Box()
+        DADiskEject(whole, DADiskEjectOptions(kDADiskEjectOptionDefault), { _, dissenter, ctx in
+            guard let ctx else { return }
+            let box = Unmanaged<Box>.fromOpaque(ctx).takeRetainedValue()
+            box.status = dissenter.map { DADissenterGetStatus($0) }
+            box.sem.signal()
+        }, Unmanaged.passRetained(ejectBox).toOpaque())
+        guard ejectBox.sem.wait(timeout: .now() + min(timeout, 15)) == .success, ejectBox.status == nil else {
+            return false
+        }
+        return true
     }
 }

@@ -92,7 +92,10 @@ enum MountController {
             let type = withUnsafePointer(to: &entry.f_fstypename) {
                 $0.withMemoryRebound(to: CChar.self, capacity: Int(MFSNAMELEN)) { String(cString: $0) }
             }
-            return MountedVolume(mountPoint: path, type: type)
+            let source = withUnsafePointer(to: &entry.f_mntfromname) {
+                $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) { String(cString: $0) }
+            }
+            return MountedVolume(mountPoint: path, type: type, source: source)
         }
         #elseif os(Windows)
         var result: [MountedVolume] = []
@@ -121,6 +124,7 @@ enum MountController {
 struct MountedVolume: Equatable {
     var mountPoint: String
     var type: String
+    var source: String = ""
     /// Release ("streamdrive"), development ("streamdrive-dev") and legacy ("paraair") ParaAir volumes.
     var isStreamDrive: Bool { ParaAirBundle.volumeTypes.contains(type.lowercased()) }
 }

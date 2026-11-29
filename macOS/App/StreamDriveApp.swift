@@ -194,9 +194,16 @@ final class MenuModel: ObservableObject {
             .resolvingSymlinksInPath().path
     ) { [weak self] in
         self?.matchingModuleCount = -1
-        let modules = try await FSClient.shared.installedExtensions.map {
-            FinderExtensionModule(bundleIdentifier: $0.bundleIdentifier,
-                                  path: $0.url.resolvingSymlinksInPath().path, isEnabled: $0.isEnabled)
+        let modules: [FinderExtensionModule]
+        if #available(macOS 26.0, *) {
+            modules = try await FSClient.shared.installedExtensions.map {
+                FinderExtensionModule(bundleIdentifier: $0.bundleIdentifier,
+                                      path: $0.url.resolvingSymlinksInPath().path, isEnabled: $0.isEnabled)
+            }
+        } else {
+            modules = await Task.detached {
+                MacOS15ExtensionDiscovery.modules(bundleIdentifier: Self.extensionBundleID)
+            }.value
         }
         self?.matchingModuleCount = modules.filter { $0.bundleIdentifier == Self.extensionBundleID }.count
         return modules
@@ -217,8 +224,7 @@ final class MenuModel: ObservableObject {
         } else if let value = UserDefaults.standard.string(forKey: "selectedStateRoot") {
             root = URL(fileURLWithPath: value, isDirectory: true).standardizedFileURL
         } else {
-            root = FileManager.default.homeDirectoryForCurrentUser
-                .appendingPathComponent("Library/Application Support/StreamDrive", isDirectory: true)
+            root = ProfileStore.defaultRoot()
         }
         stateRoot = root
         cloudAccount = CloudAccountModel(stateRoot: root)
@@ -1002,9 +1008,12 @@ final class MenuModel: ObservableObject {
         return false
     }
     /// macOS 26: the drive goes in /Volumes (its mount point is there, or not chosen yet, which means /Volumes/<name>)
-    /// through ParaAir's /Volumes helper. A mount point elsewhere, set with the paraair CLI, needs no helper.
+    /// through ParaAir's /Volumes helper. On macOS 15.6–15.8 Disk Arbitration mounts directly in /Volumes via the
+    /// stand-in disk image with no root helper needed.
     func usesVolumesHelper(_ profile: DriveProfile) -> Bool {
-        !nativeMountAvailable && (profile.mountPoint.map { $0.hasPrefix("/Volumes/") } ?? true)
+        guard !nativeMountAvailable else { return false }
+        guard ProcessInfo.processInfo.isOperatingSystemAtLeast(StandInDiskConfig.macOS26) else { return false }
+        return profile.mountPoint.map { $0.hasPrefix("/Volumes/") } ?? true
     }
     /// The helper waits for its switch in Login Items & Extensions: the home window shows that step.
     func needsVolumesApproval(_ profile: DriveProfile) -> Bool {

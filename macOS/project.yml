@@ -2,14 +2,14 @@ name: ParaAir
 options:
   minimumXcodeGenVersion: 2.40.0
   deploymentTarget:
-    macOS: "26.0"
+    macOS: "15.6"
 packages:
   ParaAir:
     path: ..
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MACOSX_DEPLOYMENT_TARGET: "26.0"
+    MACOSX_DEPLOYMENT_TARGET: "15.6"
     CODE_SIGN_STYLE: Manual
     CODE_SIGN_IDENTITY: "-"
     ENABLE_HARDENED_RUNTIME: YES
