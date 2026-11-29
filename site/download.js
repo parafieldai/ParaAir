@@ -75,7 +75,15 @@
     }
 
     for (const block of osBlocks) {
-      block.hidden = block.dataset.os !== target;
+      const hide = block.dataset.os !== target;
+      block.hidden = hide;
+      if (typeof block.toggleAttribute === 'function') {
+        block.toggleAttribute('hidden', hide);
+      } else if (hide && typeof block.setAttribute === 'function') {
+        block.setAttribute('hidden', '');
+      } else if (!hide && typeof block.removeAttribute === 'function') {
+        block.removeAttribute('hidden');
+      }
     }
 
     for (const img of osImages) {

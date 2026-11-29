@@ -73,7 +73,7 @@ export function MacDemo() {
       const r = el.getBoundingClientRect();
       return { left: `${(((r.left + r.width * fx - box.left) / box.width) * 100).toFixed(2)}%`, top: `${(((r.top + r.height * fy - box.top) / box.height) * 100).toFixed(2)}%` };
     };
-    const panelSpot = isWin ? { left: "88.4%", top: "97.8%" } : { left: "79.6%", top: "2.4%" };
+    const panelSpot = isWin ? { left: "91.0%", top: "97.6%" } : { left: "79.6%", top: "2.4%" };
     const spot = step === "point" || step === "open" ? at(clip.current, 0.56, 0.58) : step === "play" ? at(hud.current, 0.66, 0.5) : step === "panel" ? panelSpot : null;
     setCursor(spot || { left: "88%", top: "90%" });
   }, [step, isWin]);
@@ -99,7 +99,7 @@ export function MacDemo() {
               <div className="hxd-tools">
                 <span className="hxd-nav"><Icon id="#t-back" /><Icon id="#t-fwd" /></span>
                 <b>{driveTitle}</b>
-                <span className="hxd-acts"><Icon id="#t-grid" /><Icon id="#t-group" /><Icon id="#t-share" /><Icon id="#t-tag" /><Icon id="#t-more" /><Icon id="#t-search" /></span>
+                <span className="hxd-acts"><Icon id="#t-grid" /><Icon id="#t-group" />{!isWin && <Icon id="#t-share" />}{!isWin && <Icon id="#t-tag" />}<Icon id="#t-more" /><Icon id="#t-search" /></span>
               </div>
               <div className="hxd-grid">
                 {FILES.map((file, i) => (

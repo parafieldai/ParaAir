@@ -134,7 +134,7 @@
               <span class="f-group f-nav"><svg viewBox="0 0 20 20"><use href="#t-back"/></svg><svg class="f-dim" viewBox="0 0 20 20"><use href="#t-fwd"/></svg></span>
               <span class="f-title">Spring Campaign</span>
               <span class="f-group f-view"><svg viewBox="0 0 20 20"><use href="#t-grid"/></svg><svg class="f-small" viewBox="0 0 20 20"><use href="#t-caret"/></svg></span>
-              <span class="f-group f-acts"><svg viewBox="0 0 20 20"><use href="#t-group"/></svg><svg viewBox="0 0 20 20"><use href="#t-share"/></svg><svg viewBox="0 0 20 20"><use href="#t-tag"/></svg><svg viewBox="0 0 20 20"><use href="#t-more"/></svg></span>
+              <span class="f-group f-acts"><svg viewBox="0 0 20 20"><use href="#t-group"/></svg><svg data-os="mac" viewBox="0 0 20 20"><use href="#t-share"/></svg><svg data-os="mac" viewBox="0 0 20 20"><use href="#t-tag"/></svg><svg viewBox="0 0 20 20"><use href="#t-more"/></svg></span>
               <span class="f-group f-search"><svg viewBox="0 0 20 20"><use href="#t-search"/></svg></span>
             </div>
             <div class="f-items">
@@ -154,27 +154,27 @@
               <div class="f-item"><span class="f-docicon"><svg viewBox="0 0 48 60"><use href="#i-doc"/></svg><em class="f-type">AEP</em></span><span class="f-name">titles.aep</span><span class="f-size">310 MB</span></div>
               <div class="f-item"><span class="f-thumb"><img data-src="photos/podcast.jpg" alt="" width="640" height="480" decoding="async"></span><span class="f-name">review-cut.mp4</span><span class="f-size">6.4 GB</span></div>
             </div>
-            <div class="f-path"><svg viewBox="0 0 20 20"><use href="#i-drive"/></svg>Studio Footage<b>›</b><svg class="f-mini" viewBox="0 0 64 50"><use href="#i-folder"/></svg>Projects<b>›</b><svg class="f-mini" viewBox="0 0 64 50"><use href="#i-folder"/></svg>Spring Campaign</div>
+            <div class="f-path"><svg viewBox="0 0 20 20"><use href="#i-drive"/></svg><span data-os="mac">Studio Footage</span><span data-os="windows" hidden>Studio Footage (P:)</span><b>›</b><svg class="f-mini" viewBox="0 0 64 50"><use href="#i-folder"/></svg>Projects<b>›</b><svg class="f-mini" viewBox="0 0 64 50"><use href="#i-folder"/></svg>Spring Campaign</div>
           </div>
 
           <div class="f-menu" data-menu>
             <p data-menu-open>Open</p>
-            <p class="f-sub">Open With</p>
+            <p class="f-sub"><span data-os="mac">Open With</span><span data-os="windows" hidden>Open with</span></p>
             <hr>
-            <p>Move to Trash</p>
+            <p><span data-os="mac">Move to Trash</span><span data-os="windows" hidden>Delete</span></p>
             <hr>
-            <p>Get Info</p>
+            <p><span data-os="mac">Get Info</span><span data-os="windows" hidden>Properties</span></p>
             <p>Rename</p>
-            <p>Compress “campfire-night.mov”</p>
-            <p>Duplicate</p>
-            <p>Make Alias</p>
-            <p>Quick Look</p>
+            <p><span data-os="mac">Compress “campfire-night.mov”</span><span data-os="windows" hidden>Compress to ZIP file</span></p>
+            <p data-os="mac">Duplicate</p>
+            <p><span data-os="mac">Make Alias</span><span data-os="windows" hidden>Create shortcut</span></p>
+            <p data-os="mac">Quick Look</p>
             <hr>
             <p>Copy</p>
-            <p>Share…</p>
-            <hr>
-            <div class="f-tags"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
-            <p>Tags…</p>
+            <p><span data-os="mac">Share…</span><span data-os="windows" hidden>Copy as path</span></p>
+            <hr data-os="mac">
+            <div class="f-tags" data-os="mac"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+            <p data-os="mac">Tags…</p>
           </div>
 
           <div class="f-player" data-player>
@@ -284,9 +284,9 @@ phases.
 <ins>$3.9M with a 12% contingency</ins></pre>
             </div>
             <div class="win win-term">
-              <div class="win-bar"><span>Team: zsh</span></div>
-              <pre class="win-body term" data-term><span class="t-dim">/Volumes/Team/clients</span>
-<span class="t-p">$</span> paraair changes . --follow --json
+              <div class="win-bar"><span data-os="mac">Team: zsh</span><span data-os="windows" hidden>Team: PowerShell</span></div>
+              <pre class="win-body term" data-term><span class="t-dim" data-os="mac">/Volumes/Team/clients</span><span class="t-dim" data-os="windows" hidden>P:\clients</span>
+<span data-os="mac"><span class="t-p">$</span> paraair changes . --follow --json</span><span data-os="windows" hidden><span class="t-p">PS&gt;</span> paraair-cli changes . --follow --json</span>
 {"following":true,"cursor":4180}
 {"cursor":4181,"change":"write","kind":"file","path":"/clients/proposal.md","version":"pv:212"}
 {"cursor":4182,"change":"create","kind":"file","path":"/clients/notes/call-0614.md","version":"pv:213"}
@@ -407,8 +407,8 @@ phases.
         <li class="agent-card reveal">
           <div class="agent-art" aria-hidden="true">
             <div class="win win-dark agent-win">
-              <div class="win-bar"><span>sync-agent: zsh</span></div>
-              <pre class="win-body agent-term"><span class="c-p">$</span> paraair restore-version Team \
+              <div class="win-bar"><span data-os="mac">sync-agent: zsh</span><span data-os="windows" hidden>sync-agent: pwsh</span></div>
+              <pre class="win-body agent-term"><span class="c-p">$</span> <span data-os="mac">paraair</span><span data-os="windows" hidden>paraair-cli</span> restore-version Team \
   /clients/plan.md pv:211 \
   --expected-version pv:212 --json
 {<span class="j-k">"error"</span>: <span class="j-s">"The file changed on the server"</span>,
@@ -436,7 +436,7 @@ phases.
           </div>
           <h3>Every change, as it happens</h3>
           <p>A live feed of every change in a folder, for an agent that reacts to new&nbsp;files.</p>
-          <p class="agent-cmd"><code>paraair changes --follow</code></p>
+          <p class="agent-cmd"><code data-os="mac">paraair changes --follow</code><code data-os="windows" hidden>paraair-cli changes --follow</code></p>
         </li>
         <li class="agent-card reveal">
           <div class="agent-art" aria-hidden="true">
@@ -452,7 +452,7 @@ phases.
           </div>
           <h3>Earlier versions</h3>
           <p>Earlier versions of a file, and one command to bring one&nbsp;back.</p>
-          <p class="agent-cmd"><code>paraair restore-version</code></p>
+          <p class="agent-cmd"><code data-os="mac">paraair restore-version</code><code data-os="windows" hidden>paraair-cli restore-version</code></p>
         </li>
         <li class="agent-card reveal">
           <div class="agent-art" aria-hidden="true">
@@ -482,7 +482,7 @@ phases.
           </div>
           <h3>Folder permissions</h3>
           <p>For each person, role or agent login: none, read, create or write, folder by&nbsp;folder.</p>
-          <p class="agent-cmd"><code>paraair access set</code></p>
+          <p class="agent-cmd"><code data-os="mac">paraair access set</code><code data-os="windows" hidden>paraair-cli access set</code></p>
         </li>
         <li class="agent-card reveal">
           <div class="agent-art" aria-hidden="true">
@@ -497,7 +497,7 @@ phases.
           </div>
           <h3>A login for each agent</h3>
           <p>Limited to the folders you give it, and revoked with one&nbsp;command.</p>
-          <p class="agent-cmd"><code>paraair credentials</code></p>
+          <p class="agent-cmd"><code data-os="mac">paraair credentials</code><code data-os="windows" hidden>paraair-cli credentials</code></p>
         </li>
       </ul>
     </section>
