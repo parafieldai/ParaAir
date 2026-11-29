@@ -252,16 +252,16 @@ final class EngineTests: XCTestCase {
         XCTAssertEqual(try drive.list("/").map(\.name), ["a", "b", "c"], "a change the feed names drops the listing")
         XCTAssertEqual(backend.lists, 2)
         XCTAssertTrue(try drive.flushUploads().isEmpty)
-        _ = try drive.list("/")
-        XCTAssertEqual(backend.lists, 3, "this Mac's own upload drops the listing")
-        _ = try drive.list("/")
-        XCTAssertEqual(backend.lists, 3)
+        let published = try backend.stat("/b")
+        XCTAssertEqual(try drive.list("/").first { $0.name == "b" }?.version, published.version,
+                       "this Mac's own upload goes into the saved listing")
+        XCTAssertEqual(backend.lists, 2)
         usleep(350_000)
         _ = try drive.list("/")
-        XCTAssertEqual(backend.lists, 4, "after the listing lifetime, storage is asked again")
+        XCTAssertEqual(backend.lists, 3, "after the listing lifetime, storage is asked again")
         let plain = try engine()
         _ = try plain.list("/"); _ = try plain.list("/")
-        XCTAssertEqual(backend.lists, 6, "without a listing lifetime (your own storage), every listing asks storage")
+        XCTAssertEqual(backend.lists, 5, "without a listing lifetime (your own storage), every listing asks storage")
     }
 
     func testAListingInFlightWhileAnotherProcessPublishesIsNotSaved() throws {
@@ -1563,5 +1563,92 @@ final class EngineTests: XCTestCase {
         expectError(ENOENT, try drive.stat("/a"))
         expectError(ENOENT, try drive.stat("/b"))
         XCTAssertEqual(backend.stats, start)
+    }
+
+    // MARK: Renames and removals forget only what they touch (2026-11-29)
+
+    /// A rename drops what this Mac remembers at both names and beneath them, and the two folders' listings. Everything
+    /// else (other files, other folders' listings) still answers without storage.
+    func testARenameForgetsOnlyWhatItTouched() throws {
+        try seed("a", Data("a".utf8)); try seed("b", Data("b".utf8))
+        try FileManager.default.createDirectory(at: remote.appendingPathComponent("d"), withIntermediateDirectories: false)
+        try seed("d/x", Data("x".utf8))
+        let drive = try cloudLikeEngine(listings: true)
+        _ = try drive.list("/"); _ = try drive.list("/d")
+        for path in ["/a", "/b", "/d", "/d/x"] { _ = try drive.stat(path) }
+        let (stats, lists) = (backend.stats, backend.lists)
+        try drive.move("/a", to: "/c")
+        for path in ["/b", "/d", "/d/x"] { _ = try drive.stat(path) }
+        XCTAssertEqual(try drive.list("/d").map(\.name), ["x"])
+        expectError(ENOENT, try drive.stat("/a"))
+        XCTAssertEqual(backend.stats, stats, "a rename sent other names' lookups to storage")
+        XCTAssertEqual(backend.lists, lists, "a rename dropped another folder's listing")
+        XCTAssertEqual(try drive.list("/").map(\.name), ["b", "c", "d"])
+        XCTAssertEqual(backend.lists, lists + 1, "the destination's folder is listed again (this storage doesn't give the moved entry)")
+        XCTAssertEqual(try drive.stat("/c").size, 1)
+        // A folder's rename takes everything beneath it along.
+        try drive.move("/d", to: "/e")
+        XCTAssertEqual(try drive.stat("/e/x").size, 1)
+        expectError(ENOENT, try drive.stat("/d/x"))
+        XCTAssertEqual(try drive.list("/e").map(\.name), ["x"])
+        XCTAssertEqual(try drive.stat("/b").size, 1)
+    }
+
+    /// A removal drops what this Mac remembers at the path and beneath it and takes it out of its folder's saved listing;
+    /// the rest still answers without storage.
+    func testARemovalForgetsOnlyWhatItTouched() throws {
+        try seed("a", Data("a".utf8)); try seed("b", Data("b".utf8))
+        try FileManager.default.createDirectory(at: remote.appendingPathComponent("d"), withIntermediateDirectories: false)
+        let drive = try cloudLikeEngine(listings: true)
+        _ = try drive.list("/"); _ = try drive.list("/d")
+        for path in ["/a", "/b", "/d"] { _ = try drive.stat(path) }
+        let (stats, lists) = (backend.stats, backend.lists)
+        try drive.remove("/a", directory: false)
+        XCTAssertEqual(try drive.list("/").map(\.name), ["b", "d"])
+        XCTAssertEqual(try drive.stat("/b").size, 1)
+        try drive.remove("/d", directory: true)
+        XCTAssertEqual(try drive.list("/").map(\.name), ["b"])
+        expectError(ENOENT, try drive.stat("/a")); expectError(ENOENT, try drive.stat("/d"))
+        XCTAssertEqual(backend.stats, stats); XCTAssertEqual(backend.lists, lists)
+    }
+
+    /// A folder this Mac makes is known empty: lookups in it (FSKit's, before each create) don't ask storage, and the
+    /// folder shows in its parent's saved listing.
+    func testAFolderMadeHereIsKnownEmpty() throws {
+        let drive = try cloudLikeEngine(listings: true)
+        _ = try drive.stat("/"); _ = try drive.list("/")
+        let (stats, lists) = (backend.stats, backend.lists)
+        _ = try drive.create("/new", directory: true)
+        for name in ["a", "b", "c"] {
+            expectError(ENOENT, try drive.stat("/new/" + name))
+            _ = try drive.create("/new/" + name, directory: false)
+        }
+        XCTAssertEqual(try drive.list("/new").map(\.name), ["a", "b", "c"])
+        XCTAssertEqual(try drive.list("/").map(\.name), ["new"])
+        XCTAssertEqual(backend.stats, stats); XCTAssertEqual(backend.lists, lists)
+        XCTAssertTrue(try drive.flushUploads().isEmpty)
+        XCTAssertEqual(try drive.list("/new").map(\.size), [0, 0, 0])
+        XCTAssertEqual(backend.lists, lists, "this Mac's uploads went into the saved listing")
+    }
+
+    /// Another process on the drive's state renames a file while this one lists its folder and looks it up: neither
+    /// answer, which storage gave before the rename, is kept.
+    func testALookupAndListingInFlightAcrossAnotherProcesssRenameAreNotKept() throws {
+        try seed("a", Data("a".utf8))
+        let gated = GatedBackend(backend)
+        let drive = try Engine(backend: gated, stateDirectory: state, cacheLimitBytes: 65536, minFreeBytes: 0, blockSize: 4096,
+                               maxJournalBytes: 1 << 20, tuning: EngineTuning(metadataLifetimeNanoseconds: 60_000_000_000,
+                                                                            listingLifetimeNanoseconds: 60_000_000_000))
+        let other = try cloudLikeEngine(listings: true)
+        let listGate = gated.hold(.list, "/", timing: .after), statGate = gated.hold(.stat, "/a", timing: .after)
+        let listing = Background { try drive.list("/") }, lookup = Background { try drive.stat("/a") }
+        XCTAssertEqual(listGate.entered.wait(timeout: .now() + 5), .success)
+        XCTAssertEqual(statGate.entered.wait(timeout: .now() + 5), .success)
+        try other.move("/a", to: "/c")
+        listGate.release.signal(); statGate.release.signal()
+        XCTAssertEqual(try listing.result().map(\.name), ["a"], "storage answered before the rename")
+        XCTAssertEqual(try lookup.result().size, 1)
+        expectError(ENOENT, try drive.stat("/a"))
+        XCTAssertEqual(try drive.list("/").map(\.name), ["c"])
     }
 }

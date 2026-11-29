@@ -189,7 +189,10 @@ public final class ParaAirCloudBackend: StorageBackend, @unchecked Sendable {
     }
 
     public func move(_ source: String, to destination: String) throws {
-        _ = try api().move(driveID: driveID, from: canonicalPath(source), to: canonicalPath(destination), idempotencyKey: UUID())
+        _ = try moveReturningEntry(source, to: destination)
+    }
+    public func moveReturningEntry(_ source: String, to destination: String) throws -> FileEntry? {
+        try api().move(driveID: driveID, from: canonicalPath(source), to: canonicalPath(destination), idempotencyKey: UUID())
     }
 
     public func remove(_ path: String, directory: Bool) throws {

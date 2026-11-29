@@ -88,6 +88,9 @@ public protocol StorageBackend: AnyObject {
     func commit(_ commit: FileCommit) throws -> FileEntry
     func createDirectory(_ path: String) throws -> FileEntry
     func move(_ source: String, to destination: String) throws
+    /// `move`, returning the entry now at `destination` when storage gives it with its answer (ParaAir Cloud does), so
+    /// nothing asks for it again; nil otherwise. Wrappers forward it.
+    func moveReturningEntry(_ source: String, to destination: String) throws -> FileEntry?
     func remove(_ path: String, directory: Bool) throws
     func close() throws
     func transferMetrics() throws -> TransferMetrics?
@@ -145,6 +148,7 @@ public struct StorageOwnership: Sendable, Equatable {
 
 public extension StorageBackend {
     func close() throws {}
+    func moveReturningEntry(_ source: String, to destination: String) throws -> FileEntry? { try move(source, to: destination); return nil }
     func transferMetrics() throws -> TransferMetrics? { nil }
     func readSnapshot(_ path: String, version: String, offset: Int64, length: Int) throws -> Data {
         guard try stat(path).version == version else { throw DriveError(ESTALE, "File changed before range read") }

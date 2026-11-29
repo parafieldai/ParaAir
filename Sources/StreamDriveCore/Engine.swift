@@ -293,6 +293,11 @@ private struct Metadata: Codable { var entry: FileEntry; var verified: Int64 }
 /// storage answered ENOENT (the start of that request) or by this Mac's own delete or rename away. For the metadata
 /// lifetime it answers ENOENT without storage, until this Mac creates or moves something there or the change feed names it.
 private struct Absence: Codable { var verified: Int64 }
+/// When this Mac last changed the namespace at a path (created, published, renamed to or from, removed), stored as
+/// ("nschange", path), and when it last changed a folder's listing, stored as ("lschange", folder): wall-clock
+/// nanoseconds. Shared by every process on the drive's state: what a request begun earlier found at the path or beneath
+/// it, or in the folder's listing, may predate the change, so it isn't recorded (changedLocallySince). Kept 10 minutes.
+private struct NamespaceChange: Codable { var path: String; var at: Int64 }
 /// When a saved folder listing ("listing") was fetched: the start of the request that returned it.
 private struct ListingStamp: Codable { var verified: Int64 }
 /// A file or folder the change feed (or a change made outside the mount) named, kept until the mounted drive's
@@ -414,10 +419,8 @@ public final class Engine {
     private let blockSize: Int
     private let journalLimit: Int64
     private var offline = false
-    /// Bumped under the state lock by create, move, remove and publication. A listing
-    /// fetched across a change is returned but not recorded; so is an entry whose
-    /// metadata a move or remove may have cleared meanwhile.
-    private var namespaceEpoch: UInt64 = 0
+    /// Namespace changes noted since the last pruning of old notes (noteNamespaceChange). Under the state lock.
+    private var changesSincePrune = 0
     private let tuning: EngineTuning
     private var metadataLifetime: Int64 { tuning.metadataLifetimeNanoseconds }
     // Guarded by `memory`.
@@ -553,12 +556,11 @@ public final class Engine {
               let saved: [FileEntry] = try db.get("listing", folder) else { return false }
         return !saved.contains { $0.path == path }
     }
-    /// Under the state lock, after storage answered ENOENT for `path` to a request that began at `started` (namespace
-    /// epoch `epoch`): records the absence, unless something may have created it meanwhile: a namespace change in
-    /// this process (create, move, remove, publication), any change that dropped saved listings (those of other
-    /// processes on this drive's state too), a change the feed named, or a journal or metadata recorded since.
-    private func recordAbsence(_ path: String, started: Int64, epoch: UInt64) throws {
-        guard path != "/", namespaceEpoch == epoch, try !invalidatedSince(started), try !listingsDroppedSince(started),
+    /// Under the state lock, after storage answered ENOENT for `path` to a request that began at `started`: records the
+    /// absence, unless something may have created it meanwhile: a change this Mac made there or above it (any process on
+    /// the drive's state), a drop of every saved listing, a change the feed named, or a journal or metadata recorded since.
+    private func recordAbsence(_ path: String, started: Int64) throws {
+        guard path != "/", try !changedLocallySince(started, at: path), try !invalidatedSince(started), try !listingsDroppedSince(started),
               (try db.get("journal", path) as Journal?) == nil, (try db.get("metadata", path) as Metadata?) == nil else { return }
         try db.put("absent", path, Absence(verified: started))
     }
@@ -568,13 +570,11 @@ public final class Engine {
         guard let mark: RemoteInvalidation = try db.get("feed", "invalidated") else { return false }
         return mark.at >= started
     }
-    /// Under the state lock: whether a single-entry refresh that began at `epoch` may
-    /// record what it found. Move and remove clear all metadata, so if `path` has
-    /// metadata now, either neither ran since, or it was recorded after the request
-    /// began and recordFetched keeps it. Other changes are per path, as recordFetched checks.
-    private func unchanged(_ path: String, since epoch: UInt64) throws -> Bool {
-        if namespaceEpoch == epoch { return true }
-        return (try db.get("metadata", path) as Metadata?) != nil
+    /// Under the state lock: whether a single-entry refresh that began at `started` may record what it found: this Mac
+    /// changed nothing at the path or above it meanwhile (a rename or removal of a folder above it moves or removes it
+    /// too). Changes made elsewhere are checked by recordFetched.
+    private func unchanged(_ path: String, since started: Int64) throws -> Bool {
+        try !changedLocallySince(started, at: path)
     }
     /// Refreshes `path`'s metadata when it is older than the metadata lifetime, with
     /// the network call outside the state lock. Returns the entry it fetched; nil when
@@ -588,13 +588,13 @@ public final class Engine {
             }
             return nil
         }
-        let (needed, epoch, hasCache) = try lock.withLock(timeout: 10) { () -> (Bool, UInt64, Bool) in
-            if let _: Journal = try db.get("journal", path) { return (false, namespaceEpoch, true) }
+        let (needed, hasCache) = try lock.withLock(timeout: 10) { () -> (Bool, Bool) in
+            if let _: Journal = try db.get("journal", path) { return (false, true) }
             let cached: Metadata? = try db.get("metadata", path)
-            if !force, let cached, now() - cached.verified < metadataLifetime { return (false, namespaceEpoch, true) }
+            if !force, let cached, now() - cached.verified < metadataLifetime { return (false, true) }
             // Storage was found not to have it a moment ago (a lookup just before a create asks twice).
             if !force, cached == nil, try knownAbsent(path) { throw DriveError(ENOENT, "No such file") }
-            return (true, namespaceEpoch, cached != nil)
+            return (true, cached != nil)
         }
         guard needed else { return nil }
         let started = now()
@@ -602,17 +602,17 @@ public final class Engine {
             let entry = try backend.stat(path)
             try lock.withLock(timeout: 10) {
                 offline = false
-                if try unchanged(path, since: epoch) { try recordFetched(entry, started: started, exceptPin: exceptPin) }
+                if try unchanged(path, since: started) { try recordFetched(entry, started: started, exceptPin: exceptPin) }
             }
             return entry
         } catch {
             if isOfflineError(error), hasCache { try lock.withLock(timeout: 10) { offline = true }; return nil }
             if (error as? DriveError)?.code == ENOENT {
                 try lock.withLock(timeout: 10) {
-                    guard try unchanged(path, since: epoch), (try db.get("journal", path) as Journal?) == nil else { return }
+                    guard try unchanged(path, since: started), (try db.get("journal", path) as Journal?) == nil else { return }
                     if let stored: Metadata = try db.get("metadata", path), stored.verified > started { return }
                     try db.delete("metadata", path); try invalidatePins(under: path, except: exceptPin)
-                    try recordAbsence(path, started: started, epoch: epoch)
+                    try recordAbsence(path, started: started)
                 }
             }
             throw error
@@ -651,15 +651,15 @@ public final class Engine {
             _ = try currentEntry(path) // ENOENT when absent
             throw DriveError(ENOTDIR, "Not a directory")
         }
-        let (started, epoch, fresh) = try lock.withLock(timeout: 10) { () -> (Int64, UInt64, [FileEntry]?) in
+        let (started, fresh) = try lock.withLock(timeout: 10) { () -> (Int64, [FileEntry]?) in
             let clock = now()
             // A listing fetched within the listing lifetime, and not dropped since by a change, answers without storage.
             // A pin always enumerates storage, so it never completes on a listing older than what storage holds.
             guard exceptPin == nil, tuning.listingLifetimeNanoseconds > 0, let stamp: ListingStamp = try db.get("listingat", path),
                   clock - stamp.verified < tuning.listingLifetimeNanoseconds, try !invalidatedSince(stamp.verified),
                   try !listingsDroppedSince(stamp.verified),
-                  let saved: [FileEntry] = try db.get("listing", path) else { return (clock, namespaceEpoch, nil) }
-            return (clock, namespaceEpoch, saved)
+                  let saved: [FileEntry] = try db.get("listing", path) else { return (clock, nil) }
+            return (clock, saved)
         }
         var entries: [FileEntry]
         if let fresh {
@@ -668,7 +668,7 @@ public final class Engine {
             entries = try backend.list(path).filter { !Housekeeping.hides($0) }
             try lock.withLock(timeout: 10) {
                 offline = false
-                guard namespaceEpoch == epoch, try !invalidatedSince(started), try !listingsDroppedSince(started) else { return }
+                guard try !listingChangedSince(started, folder: path), try !invalidatedSince(started), try !listingsDroppedSince(started) else { return }
                 try db.transaction {
                     if let previous: [FileEntry] = try db.get("listing", path), Set(previous.map(\.path)) != Set(entries.map(\.path)) {
                         try invalidatePins(under: path, except: exceptPin)
@@ -911,22 +911,31 @@ public final class Engine {
         return try lock.withLock {
             try refuseIfUpdateRequired(path)
             if let _: Journal = try db.get("journal", path) { throw DriveError(EEXIST, "Path already exists") }
-            namespaceEpoch &+= 1
             if directory {
+                let started = now()
                 let entry: FileEntry
                 do { entry = try backend.createDirectory(path) }
                 catch let error as DriveError where error.code == EEXIST {
                     // Another device has it: whatever this Mac remembered as absent there is wrong.
                     try db.delete("absent", path); throw error
                 }
-                noteIndexChange(); try record(entry); try invalidateListings(); return entry
+                noteIndexChange()
+                try db.transaction {
+                    try noteNamespaceChange(path); try record(entry); try updateSavedListing(with: entry)
+                    // A folder storage just made is empty: names looked up in it are absent without asking (knownAbsent).
+                    try db.put("listing", path, [FileEntry]()); try db.put("listingat", path, ListingStamp(verified: started))
+                }
+                return entry
             }
             try ensureJournalSpace(0)
             let timestamp = now()
             let pending = Journal(transactionID: UUID().uuidString, path: path, base: nil, size: 0,
                                   baseVisibleSize: 0, modified: timestamp, id: UInt64.random(in: (1 << 62)..<UInt64.max),
                                   mode: 0o644, segments: [], accessed: timestamp, mayHaveApplied: false, createdAt: timestamp)
-            try db.transaction { try db.put("journal", path, pending); try db.delete("absent", path); try invalidatePins(under: path) }
+            try db.transaction {
+                try db.put("journal", path, pending); try db.delete("absent", path); try noteNamespaceChange(path, listing: false)
+                try invalidatePins(under: path)
+            }
             touched(path)
             return pending.entry
         }
@@ -1043,8 +1052,8 @@ public final class Engine {
                 case .applied(let entry):
                     try lock.withLock {
                         guard let current: Journal = try db.get("journal", path), current.transactionID == item.transactionID else { return }
-                        try db.transaction { try settlePublished(path, as: entry); try record(entry); try invalidateListings() }
-                        namespaceEpoch &+= 1; offline = false; noteIndexChange(); try recoverOrphans()
+                        try db.transaction { try settlePublished(path, as: entry); try recordPublished(entry) }
+                        offline = false; noteIndexChange(); try recoverOrphans()
                     }
                     published(path, lock: pathLock, sealedAt: DispatchTime.now().uptimeNanoseconds)
                 case .absent:
@@ -1213,9 +1222,9 @@ public final class Engine {
             do { published = try publisher.commit(commit); recordTraffic(on: publisher) }
             catch { recordTraffic(on: publisher); throw error }
             try lock.withLock {
-                try db.transaction { try settlePublished(path, as: published); try record(published); try invalidateListings() }
+                try db.transaction { try settlePublished(path, as: published); try recordPublished(published) }
                 // Published: a failed cleanup is not a failed upload. Later passes reclaim the payloads.
-                namespaceEpoch &+= 1; offline = false; noteIndexChange(); try? persistTraffic(); try? recoverOrphans()
+                offline = false; noteIndexChange(); try? persistTraffic(); try? recoverOrphans()
                 continues = (try db.get("journal", path) as Journal?) != nil
             }
             self.published(path, lock: pathLock, sealedAt: sealedAt)
@@ -1346,14 +1355,18 @@ public final class Engine {
             guard !pending.contains(where: { !Housekeeping.staysLocal($0.path) && (contains(from, $0.path) || contains(to, $0.path)) }) else {
                 throw DriveError(EBUSY, "File changed during rename preparation; retry after saving")
             }
-            namespaceEpoch &+= 1
-            try backend.move(from, to: to)
+            let moved = try backend.moveReturningEntry(from, to: to)
             noteIndexChange()
             try rekeyLocalFiles(pending, from: from, to: to)
             try rekeyConflictRecords(from: from, to: to)
-            try db.clear("metadata"); try invalidateListings()
-            // What this Mac remembered as absent at the destination is there now; the source is gone.
-            try db.deleteSubtree("absent", to); try db.put("absent", from, Absence(verified: now()))
+            try db.transaction {
+                // Only what the rename touched: both names and everything beneath them, and the two folders' listings.
+                try noteNamespaceChange(from); try noteNamespaceChange(to)
+                try forgetSubtree(from); try forgetSubtree(to); try removeFromSavedListing(from)
+                // What this Mac remembered as absent at the destination is there now; the source is gone.
+                try db.deleteSubtree("absent", to); try db.put("absent", from, Absence(verified: now()))
+                if let moved, moved.path == to { try record(moved); try updateSavedListing(with: moved) } else { try dropSavedListing(parent(to)) }
+            }
             // Cached content remains evictable; pin snapshots must be recreated.
             try invalidatePins(under: from); try invalidatePins(under: to)
         }
@@ -1365,7 +1378,7 @@ public final class Engine {
         if Housekeeping.staysLocal(path) {
             try lock.withLock {
                 guard (try db.get("journal", path) as Journal?) != nil else { throw DriveError(ENOENT, "No such file") }
-                namespaceEpoch &+= 1
+                try noteNamespaceChange(path, listing: false)
                 try db.delete("journal", path); try recoverOrphans()
             }
             return
@@ -1378,7 +1391,6 @@ public final class Engine {
             guard !pending.contains(where: { !Housekeeping.staysLocal($0.path) && contains(path, $0.path) }) else {
                 throw DriveError(EBUSY, "File changed during removal preparation; retry after saving")
             }
-            namespaceEpoch &+= 1
             do { try backend.remove(path, directory: directory) }
             catch let error as DriveError where directory && error.code == ENOTEMPTY {
                 // Earlier versions stored housekeeping files. They are hidden now, but
@@ -1395,8 +1407,12 @@ public final class Engine {
                 for record in records where contains(path, record.path) { try db.delete("conflictcopy", record.path) }
             }
             try recoverOrphans()
-            try db.clear("metadata"); try invalidateListings(); try invalidatePins(under: path)
-            try db.put("absent", path, Absence(verified: now()))
+            try db.transaction {
+                // Only what the removal touched: the path and everything beneath it, and its folder's listing.
+                try noteNamespaceChange(path); try forgetSubtree(path); try removeFromSavedListing(path)
+                try db.put("absent", path, Absence(verified: now()))
+            }
+            try invalidatePins(under: path)
         }
     }
     /// Renames a local-only file. The destination folder must exist; an existing
@@ -1406,7 +1422,7 @@ public final class Engine {
         try lock.withLock {
             guard var item: Journal = try db.get("journal", from) else { throw DriveError(ENOENT, "No such file") }
             guard from != to else { return }
-            namespaceEpoch &+= 1
+            try noteNamespaceChange(from, listing: false); try noteNamespaceChange(to, listing: false)
             item.path = to
             try db.transaction { try db.delete("journal", from); try db.put("journal", to, item) }
             try recoverOrphans()
@@ -1466,12 +1482,12 @@ public final class Engine {
                 }
                 try lock.withLock {
                     guard let current: Journal = try db.get("journal", path), current.transactionID == item.transactionID else { return }
-                    namespaceEpoch &+= 1
                     try db.transaction {
                         try db.delete("journal", path); try db.delete("metadata", path)
                         // A conflict copy deleted before it uploaded takes its record along, as remove does.
                         try db.delete("conflictcopy", path)
-                        try invalidateListings(); try invalidatePins(under: path)
+                        // Storage never had it; its folder's listing goes anyway, as it showed the file from the journal.
+                        try noteNamespaceChange(path); try dropSavedListing(parent(path)); try invalidatePins(under: path)
                     }
                     dropped = true
                     memory.withLock {
@@ -1500,6 +1516,63 @@ public final class Engine {
     private func listingsDroppedSince(_ started: Int64) throws -> Bool {
         guard let mark: ListingsDropped = try db.get("feed", "listings") else { return false }
         return mark.at >= started
+    }
+    /// Under the state lock: notes a namespace change this Mac makes at `path`, and in its folder's listing unless
+    /// `listing` is false (a journal only: listings show pending files from the journal), so requests in flight since
+    /// before don't record what they found (changedLocallySince, listingChangedSince).
+    private func noteNamespaceChange(_ path: String, listing: Bool = true) throws {
+        let clock = now()
+        try db.put("nschange", path, NamespaceChange(path: path, at: clock))
+        if listing, path != "/" { try db.put("lschange", parent(path), NamespaceChange(path: parent(path), at: clock)) }
+        changesSincePrune += 1
+        guard changesSincePrune >= 256 else { return }
+        changesSincePrune = 0
+        let stale = clock - 600_000_000_000
+        for kind in ["nschange", "lschange"] {
+            for old in try db.all(kind, as: NamespaceChange.self) where old.at < stale { try db.delete(kind, old.path) }
+        }
+    }
+    /// Under the state lock: whether this Mac changed the namespace at `path`, or at a folder above it, at or after
+    /// `started` (noteNamespaceChange), in any process on the drive's state.
+    private func changedLocallySince(_ started: Int64, at path: String) throws -> Bool {
+        var current = path
+        while true {
+            if let mark: NamespaceChange = try db.get("nschange", current), mark.at >= started { return true }
+            guard current != "/" else { return false }
+            current = parent(current)
+        }
+    }
+    /// Under the state lock: whether `folder`'s listing may have changed here at or after `started`: a change in it,
+    /// or to it or a folder above it.
+    private func listingChangedSince(_ started: Int64, folder: String) throws -> Bool {
+        if let mark: NamespaceChange = try db.get("lschange", folder), mark.at >= started { return true }
+        return try changedLocallySince(started, at: folder)
+    }
+    /// Under the state lock: records an entry this Mac just published, and puts it into its folder's saved listing
+    /// (storage answered for that one name), noting the change.
+    private func recordPublished(_ entry: FileEntry) throws {
+        try noteNamespaceChange(entry.path); try record(entry); try updateSavedListing(with: entry)
+    }
+    /// Under the state lock: puts `entry`, which this Mac just made, published or renamed in storage, into its folder's
+    /// saved listing if one is saved, instead of dropping the listing.
+    private func updateSavedListing(with entry: FileEntry) throws {
+        guard entry.path != "/", var saved: [FileEntry] = try db.get("listing", parent(entry.path)) else { return }
+        saved.removeAll { $0.path == entry.path }
+        if !Housekeeping.hides(entry) { saved.append(entry) }
+        try db.put("listing", parent(entry.path), saved)
+    }
+    /// Under the state lock: takes `path` out of its folder's saved listing, if one is saved.
+    private func removeFromSavedListing(_ path: String) throws {
+        guard path != "/", var saved: [FileEntry] = try db.get("listing", parent(path)) else { return }
+        saved.removeAll { $0.path == path }
+        try db.put("listing", parent(path), saved)
+    }
+    private func dropSavedListing(_ folder: String) throws {
+        try db.delete("listing", folder); try db.delete("listingat", folder)
+    }
+    /// Under the state lock: forgets the metadata and saved listings of `path` and everything beneath it.
+    private func forgetSubtree(_ path: String) throws {
+        try db.deleteSubtree("metadata", path); try db.deleteSubtree("listing", path); try db.deleteSubtree("listingat", path)
     }
     /// Marks pins covering `path` incomplete. A pin in progress learns of it at completion.
     private func invalidatePins(under path: String, except pinning: String? = nil) throws {
@@ -1766,8 +1839,8 @@ public final class Engine {
                 copy.lastError = nil; copy.lastErrno = nil; copy.failures = nil; copy.failingSince = nil; copy.nextAttemptAt = nil
                 let record = ConflictCopyRecord(path: target, original: path, baseVersion: current.base?.version, theirsVersion: theirs,
                                                 createdAt: now(), settled: false, attempts: 0, nextAttemptAt: nil)
-                namespaceEpoch &+= 1
                 try db.transaction {
+                    try noteNamespaceChange(path, listing: false); try noteNamespaceChange(target, listing: false)
                     try db.delete("journal", path); try db.put("journal", target, copy); try db.put("conflictcopy", target, record)
                     try db.delete("metadata", path); try db.delete("absent", target); try invalidateListings()
                     try invalidatePins(under: path); try invalidatePins(under: target)
@@ -1906,7 +1979,6 @@ public final class Engine {
         var folders: [String] = [], seen = Set<String>()
         func note(_ folder: String) { if !Housekeeping.staysLocal(folder), seen.insert(folder).inserted { folders.append(folder) } }
         try lock.withLock(timeout: 10) {
-            namespaceEpoch &+= 1
             try db.transaction {
                 try db.put("feed", "invalidated", RemoteInvalidation(at: now()))
                 if reset { try db.clear("metadata"); try db.clear("absent"); try invalidatePins(under: "/"); note("/") }
@@ -2095,8 +2167,8 @@ public final class Engine {
         case .applied(let entry):
             try lock.withLock {
                 guard let current: Journal = try db.get("journal", path), current.transactionID == item.transactionID else { return }
-                try db.transaction { try settlePublished(path, as: entry); try record(entry); try invalidateListings() }
-                namespaceEpoch &+= 1; offline = false; noteIndexChange(); try recoverOrphans()
+                try db.transaction { try settlePublished(path, as: entry); try recordPublished(entry) }
+                offline = false; noteIndexChange(); try recoverOrphans()
             }
             published(path, lock: pathLock, sealedAt: DispatchTime.now().uptimeNanoseconds)
             throw DriveError(EALREADY, "This change already reached storage, so nothing waits for a decision.")
@@ -2118,9 +2190,8 @@ public final class Engine {
             guard let current: Journal = try db.get("journal", path), unchanged(current, since: item) else {
                 throw DriveError(EBUSY, "The file changed meanwhile, and its newer change is kept. Try again.")
             }
-            namespaceEpoch &+= 1
             try db.transaction {
-                try db.delete("journal", path); try db.delete("metadata", path)
+                try noteNamespaceChange(path, listing: false); try db.delete("journal", path); try db.delete("metadata", path)
                 try invalidateListings(); try invalidatePins(under: path)
             }
             try recoverOrphans()

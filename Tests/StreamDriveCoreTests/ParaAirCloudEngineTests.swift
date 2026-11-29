@@ -342,6 +342,26 @@ final class ParaAirCloudEngineTests: XCTestCase {
         XCTAssertTrue(try engine.flushUploads(policy: .immediate).isEmpty, "an explicit retry still goes at once")
     }
 
+    /// ParaAir Cloud answers a rename with the moved entry: the destination is recorded and put into its folder's saved
+    /// listing, so neither a lookup of it nor a listing of the folder asks again.
+    func testARenameKeepsTheEntryTheServiceReturned() throws {
+        let engine = try open()
+        _ = try engine.create("/a.txt", directory: false)
+        _ = try engine.write("/a.txt", offset: 0, data: Data("moved".utf8))
+        XCTAssertTrue(try engine.flushUploads().isEmpty)
+        XCTAssertEqual(try engine.list("/").map(\.name), ["a.txt"])
+        expectDriveError(ENOENT) { _ = try engine.stat("/b.txt") }
+        fake.clearLog()
+        try engine.move("/a.txt", to: "/b.txt")
+        XCTAssertEqual(try engine.stat("/b.txt").size, 5)
+        expectDriveError(ENOENT) { _ = try engine.stat("/a.txt") }
+        XCTAssertEqual(try engine.list("/").map(\.name), ["b.txt"])
+        XCTAssertEqual(fake.requests("POST /v1/drives/{d}/move").count, 1)
+        XCTAssertTrue(fake.requests("GET /v1/drives/{d}/stat").isEmpty, "a lookup after the rename asked the service")
+        XCTAssertTrue(fake.requests("GET /v1/drives/{d}/list").isEmpty, "the folder was listed again after the rename")
+        XCTAssertEqual(try engine.read("/b.txt", offset: 0, length: 5), Data("moved".utf8))
+    }
+
     func testExpiredAccessTokenRefreshedThroughEngineOpen() throws {
         let engine = try open()
         XCTAssertEqual(try engine.list("/").count, 0)
@@ -357,7 +377,8 @@ final class ParaAirCloudEngineTests: XCTestCase {
         var options = ParaAirCloudSession.Options(); options.minimumValidity = 30
         options.reloadInterval = 1
         let reopened = try open(options)
-        XCTAssertEqual(try reopened.list("/").map(\.name), ["after-401"])
+        XCTAssertEqual(try reopened.list("/").map(\.name), ["after-401"], "the mkdir is in the saved listing")
+        XCTAssertEqual(try reopened.statFromStorage("/after-401").kind, .directory)
         XCTAssertEqual(fake.tokenRequests, 2, "a token within minimumValidity is refreshed before use")
     }
 
