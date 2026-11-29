@@ -32,15 +32,15 @@ extension FSMutableFileDataBuffer: ReadDestination {
     func withBytes<R>(_ body: (UnsafeMutableRawBufferPointer) throws -> R) throws -> R { try withUnsafeMutableBytes(body) }
 }
 
-/// The serial queue keeps FSItem identity, directory cookies and path changes in
-/// step with journal operations. The storage engine fetches bounded ranges only.
-/// Uploads run on `uploadQueue`, never on the serial queue. Reads and attribute
-/// requests run concurrently on `reads`, and fall back to the serial queue when a
-/// rename or removal touches their path.
+/// `operations` runs lookups, creates, renames, removals, writes and listings several at a time, in order only among
+/// those on related paths (PathOrderedQueue), so a request one of them makes to storage doesn't hold up the others:
+/// FSItem identity, directory cookies and path changes stay in step with journal operations for each path. The storage
+/// engine fetches bounded ranges only. Uploads run on `uploadQueue`, never on `operations`. Reads and attribute
+/// requests run concurrently on `reads`, and fall back to `operations` when a rename or removal touches their path.
 final class StreamDriveVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOperations,
                                FSVolume.OpenCloseOperations {
     typealias EngineOpener = (DriveProfile, URL) throws -> Engine
-    private let queue = DispatchQueue(label: "dev.streamdrive.filesystem.io", qos: .userInitiated)
+    private let operations = PathOrderedQueue(label: "dev.streamdrive.filesystem.io", width: 8)
     private let uploadQueue = DispatchQueue(label: "dev.streamdrive.filesystem.upload", qos: .utility)
     /// Index backups (a metadata dump and its upload) run here, never delaying uploads.
     private let indexQueue = DispatchQueue(label: "dev.streamdrive.filesystem.index", qos: .utility)
@@ -51,9 +51,9 @@ final class StreamDriveVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWrite
         reads.qualityOfService = .userInitiated
         return reads
     }()
-    /// Guards the mutable state below and `DriveItem.path`/`.deleted`, which the
-    /// uploader and concurrent reads use off the serial queue. No engine call runs
-    /// while it is held.
+    /// Guards the mutable state below and `DriveItem.path`/`.deleted`, which operations, the
+    /// uploader and concurrent reads use from several threads. No engine call runs
+    /// while it is held, and nothing is queued on `operations` while it is held.
     private let stateLock = NSRecursiveLock()
     private let stateRoot: URL
     private let setActive: (Bool) -> Void
@@ -106,7 +106,7 @@ final class StreamDriveVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWrite
     private static let cacheLog = Logger(subsystem: "dev.streamdrive.app.filesystem", category: "cache")
     /// BSD flags of the volume root: hidden, so Finder doesn't put the drive on the desktop. Every other item reports 0.
     static let rootFlags = UInt32(UF_HIDDEN)
-    /// Kernel cache changes for items another device changed. Never the serial queue and never under `stateLock`:
+    /// Kernel cache changes for items another device changed. Never on `operations` and never under `stateLock`:
     /// the kernel may call back into the volume while it applies one.
     private let invalidationQueue = DispatchQueue(label: "dev.streamdrive.filesystem.invalidate", qos: .utility)
     var isOpenCloseInhibited = false
@@ -194,8 +194,22 @@ final class StreamDriveVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWrite
     }
     private func abandonChange(_ id: UUID) { locked { inFlightChanges[id] = nil } }
     /// Whether two paths are equal or one contains the other.
-    private func related(_ a: String, _ b: String) -> Bool {
-        a == b || a == "/" || b == "/" || b.hasPrefix(a + "/") || a.hasPrefix(b + "/")
+    private func related(_ a: String, _ b: String) -> Bool { PathOrderedQueue.related(a, b) }
+    /// What an operation on `item` claims on `operations`: its path, or nothing once it is gone (the operation then
+    /// fails at once with ESTALE).
+    private func claim(_ item: FSItem) -> [String] { (try? path(item)).map { [$0] } ?? [] }
+    /// What an operation on `name` in `directory` claims: the child's path; "." the folder's, ".." its parent's.
+    private func claim(_ name: FSFileName, in directory: FSItem) -> [String] {
+        guard let folder = try? path(directory) else { return [] }
+        switch name.string {
+        case ".": return [folder]
+        case "..": return [folder == "/" ? "/" : (folder as NSString).deletingLastPathComponent]
+        default: return (try? child(name, in: directory)).map { [$0] } ?? [folder]
+        }
+    }
+    /// Runs `body` on `operations` once nothing queued earlier on a related path is in the way.
+    private func ordered(_ access: PathOrderedQueue.Access, _ paths: @escaping () -> [String], _ body: @escaping () -> Void) {
+        operations.async(access, paths: paths, body)
     }
     /// For a concurrent read: the item's path, the namespace generation and the
     /// engine, or nil when an in-flight rename or removal touches the path.
@@ -212,7 +226,7 @@ final class StreamDriveVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWrite
     /// Runs `body` on `reads` from a namespace snapshot. A result stands only if no
     /// rename or removal finished meanwhile; an ENOENT during an in-flight change is
     /// retried. After three tries, or when a change touches the path, `serial`
-    /// answers on the serial queue instead.
+    /// answers on `operations` instead, in order with what touches the path.
     private func concurrently<T>(_ item: FSItem, _ body: @escaping (String, Engine) throws -> T,
                                  reply: @escaping (Result<T, Error>) -> Void, serial: @escaping () -> Void) {
         reads.addOperation { [self] in
@@ -228,7 +242,7 @@ final class StreamDriveVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWrite
                 if case .failure(let error) = result, (error as? DriveError)?.code == ENOENT, changing { continue }
                 reply(result); return
             }
-            queue.async(execute: serial)
+            ordered(.read, { self.claim(item) }, serial)
         }
     }
     private func child(_ name: FSFileName, in directory: FSItem) throws -> String {
@@ -338,7 +352,7 @@ final class StreamDriveVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWrite
                 let removed = nodes.filter { $0.key == path || $0.key.hasPrefix(path + "/") }
                 for (key, stale) in removed { stale.deleted = true; nodes.removeValue(forKey: key) }
                 moveOpenModes(from: path, to: nil)
-                changed()
+                changed(at: [path])
                 namespaceGeneration &+= 1
             }
             Self.cacheLog.notice("forgot folder gone from storage id=\(((item as? DriveItem)?.identifier.rawValue) ?? 0, privacy: .public)")
@@ -397,7 +411,18 @@ final class StreamDriveVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWrite
             }
         }
     }
-    private func changed() { locked { generation &+= 1; listings.removeAll() } }
+    /// After a change at `paths`: drops the directory snapshots of folders related to them (the folder a path is in, the
+    /// folders above it, and anything inside a renamed or removed folder), so an enumeration in progress there starts
+    /// over. Snapshots of other folders stay: operations on other paths run alongside (PathOrderedQueue).
+    private func changed(at paths: [String]) {
+        locked {
+            generation &+= 1
+            listings = listings.filter { key, _ in
+                let folder = key.lastIndex(of: "#").map { String(key[..<$0]) } ?? key
+                return !paths.contains { related(folder, $0) }
+            }
+        }
+    }
     private func attributes(_ entry: FileEntry, wanted: FSItem.GetAttributesRequest? = nil, engine: Engine? = nil) throws -> FSItem.Attributes {
         let result = FSItem.Attributes()
         result.type = entry.kind == .directory ? .directory : .file
@@ -440,7 +465,7 @@ final class StreamDriveVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWrite
     // Keep the exact activation path testable without inventing FSTaskOptions,
     // whose initializer is unavailable outside FSKit.
     func activate(taskOptions: [String], replyHandler: @escaping (FSItem?, Error?) -> Void) {
-        queue.async { [self] in
+        ordered(.change, { ["/"] }) { [self] in
             do {
                 let mount = try FinderMountResource(stateRoot: self.stateRoot, requestedProfile: selectedProfile(taskOptions) ?? self.locked({ self.profileName }))
                 guard mount.identifier == self.resourceIdentifier else {
@@ -496,7 +521,7 @@ final class StreamDriveVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWrite
         }
     }
     func deactivate(options: FSDeactivateOptions, replyHandler: @escaping (Error?) -> Void) {
-        queue.async {
+        ordered(.change, { ["/"] }) {
             let (timer, opened) = self.locked { () -> (DispatchSourceTimer?, Engine?) in
                 defer {
                     self.uploader = nil; self.engine = nil
@@ -563,10 +588,10 @@ final class StreamDriveVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWrite
     func mount(options: FSTaskOptions, replyHandler: @escaping (Error?) -> Void) { replyHandler(nil) }
     func unmount(replyHandler: @escaping () -> Void) { replyHandler() }
     func synchronize(flags: FSSyncFlags, replyHandler: @escaping (Error?) -> Void) {
-        // A barrier on the serial queue, so writes queued before this sync are
+        // A barrier on `operations`, so writes queued before this sync are
         // journaled first. The upload runs on uploadQueue: lookups, reads and other
         // writes keep flowing while it is in flight.
-        queue.async {
+        ordered(.change, { ["/"] }) {
             let opened: Engine
             do {
                 if self.locked({ self.readOnly }) { replyHandler(nil); return }
@@ -599,7 +624,7 @@ final class StreamDriveVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWrite
     }
     func lookupItem(named name: FSFileName, inDirectory directory: FSItem,
                     replyHandler: @escaping (FSItem?, FSFileName?, Error?) -> Void) {
-        queue.async {
+        ordered(.read, { self.claim(name, in: directory) }) {
             do {
                 let path: String
                 if name.string == "." { path = try self.path(directory) }
@@ -615,7 +640,7 @@ final class StreamDriveVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWrite
     func createItem(named name: FSFileName, type: FSItem.ItemType, inDirectory directory: FSItem,
                     attributes: FSItem.SetAttributesRequest,
                     replyHandler: @escaping (FSItem?, FSFileName?, Error?) -> Void) {
-        queue.async {
+        ordered(.change, { self.claim(name, in: directory) }) {
             do {
                 try self.writable()
                 guard type == .file || type == .directory else { throw POSIXError(.ENOTSUP) }
@@ -628,7 +653,7 @@ final class StreamDriveVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWrite
                     try self.storage().truncate(path, size: Int64(attributes.size))
                     attributes.consumedAttributes.insert(.size)
                 }
-                self.changed()
+                self.changed(at: [path])
                 replyHandler(self.node(path), FSFileName(string: entry.name), nil)
                 if type == .file, name.string == Housekeeping.refreshName {
                     self.recheck((path as NSString).deletingLastPathComponent)
@@ -651,7 +676,7 @@ final class StreamDriveVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWrite
     func renameItem(_ item: FSItem, inDirectory sourceDirectory: FSItem, named sourceName: FSFileName,
                     to destinationName: FSFileName, inDirectory destinationDirectory: FSItem,
                     overItem: FSItem?, replyHandler: @escaping (FSFileName?, Error?) -> Void) {
-        queue.async {
+        ordered(.change, { self.claim(item) + self.claim(destinationName, in: destinationDirectory) }) {
             do {
                 try self.writable()
                 let source = try self.path(item), destination = try self.child(destinationName, in: destinationDirectory)
@@ -676,7 +701,7 @@ final class StreamDriveVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWrite
                     }
                     self.moveOpenModes(from: destination, to: nil)
                     self.moveOpenModes(from: source, to: destination)
-                    self.changed()
+                    self.changed(at: [source, destination])
                     self.namespaceGeneration &+= 1; self.inFlightChanges[change] = nil
                 }
                 replyHandler(destinationName, nil)
@@ -685,7 +710,7 @@ final class StreamDriveVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWrite
     }
     func removeItem(_ item: FSItem, named name: FSFileName, fromDirectory directory: FSItem,
                     replyHandler: @escaping (Error?) -> Void) {
-        queue.async {
+        ordered(.change, { self.claim(item) }) {
             do {
                 if try self.forgetFolderGoneFromStorage(item) { replyHandler(nil); return }
                 try self.writable()
@@ -697,7 +722,7 @@ final class StreamDriveVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWrite
                     let removed = self.nodes.filter { $0.key == path || $0.key.hasPrefix(path + "/") }
                     for (key, stale) in removed { stale.deleted = true; self.nodes.removeValue(forKey: key) }
                     self.moveOpenModes(from: path, to: nil)
-                    self.changed()
+                    self.changed(at: [path])
                     self.namespaceGeneration &+= 1; self.inFlightChanges[change] = nil
                 }
                 replyHandler(nil)
@@ -718,7 +743,7 @@ final class StreamDriveVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWrite
     }
     func setAttributes(_ newAttributes: FSItem.SetAttributesRequest, on item: FSItem,
                        replyHandler: @escaping (FSItem.Attributes?, Error?) -> Void) {
-        queue.async {
+        ordered(.change, { self.claim(item) }) {
             do {
                 try self.writable()
                 let path = try self.path(item)
@@ -726,7 +751,7 @@ final class StreamDriveVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWrite
                     guard newAttributes.size <= UInt64(Int64.max) else { throw POSIXError(.EFBIG) }
                     try self.storage().truncate(path, size: Int64(newAttributes.size))
                     newAttributes.consumedAttributes.insert(.size)
-                    self.changed()
+                    self.changed(at: [path])
                 }
                 // Unsupported metadata remains unconsumed, as required by FSKit.
                 replyHandler(try self.attributes(self.storage().stat(path)), nil)
@@ -737,11 +762,13 @@ final class StreamDriveVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWrite
                             verifier: FSDirectoryVerifier, attributes requested: FSItem.GetAttributesRequest?,
                             packer: FSDirectoryEntryPacker,
                             replyHandler: @escaping (FSDirectoryVerifier, Error?) -> Void) {
-        queue.async {
+        ordered(.read, { self.claim(directory) }) {
             do {
                 let path = try self.path(directory)
                 let snapshotKey = path + (requested == nil ? "#names" : "#attributes")
                 var changed: [DriveItem] = []
+                // A new enumeration answers from the snapshot it just made, even if a change on another path ran meanwhile.
+                var fresh: Listing?
                 if cookie.rawValue == 0 {
                     let listed = try self.storage().list(path)
                     changed = self.changedElsewhere(listed, in: path)
@@ -756,14 +783,16 @@ final class StreamDriveVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWrite
                         entries.insert(("..", folder(parent)), at: 0)
                         entries.insert((".", folder(path)), at: 0)
                     }
-                    self.locked {
+                    fresh = self.locked {
                         self.generation &+= 1
                         // Bound abandoned enumeration snapshots without loading file bytes.
                         if self.listings.count >= 128 { self.listings.removeAll() }
-                        self.listings[snapshotKey] = Listing(generation: self.generation, entries: entries)
+                        let made = Listing(generation: self.generation, entries: entries)
+                        self.listings[snapshotKey] = made
+                        return made
                     }
                 }
-                guard let listing = self.locked({ self.listings[snapshotKey] }),
+                guard let listing = fresh ?? self.locked({ self.listings[snapshotKey] }),
                       cookie.rawValue <= UInt64(listing.entries.count),
                       cookie.rawValue == 0 || verifier.rawValue == listing.generation else {
                     throw NSError(domain: NSPOSIXErrorDomain, code: Int(FSError.Code.invalidDirectoryCookie.rawValue))
@@ -783,7 +812,7 @@ final class StreamDriveVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWrite
         }
     }
     func openItem(_ item: FSItem, modes: FSVolume.OpenModes, replyHandler: @escaping (Error?) -> Void) {
-        queue.async {
+        ordered(.read, { self.claim(item) }) {
             do {
                 let path = try self.path(item)
                 _ = try self.storage().stat(path)
@@ -796,7 +825,7 @@ final class StreamDriveVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWrite
         // FSKit passes the modes still open after this close. Every write already has
         // a durable journal record; the uploader publishes the file once it is closed
         // and idle. fsync/synchronize are the explicit remote durability boundary.
-        queue.async {
+        ordered(.change, { self.claim(item) }) {
             var revoke = false
             if let path = try? self.path(item) {
                 self.locked {
@@ -852,13 +881,15 @@ final class StreamDriveVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWrite
     }
     func write(contents: Data, to item: FSItem, at offset: off_t,
                replyHandler: @escaping (Int, Error?) -> Void) {
-        queue.async {
+        ordered(.change, { self.claim(item) }) {
             var completed = 0
-            defer { if completed > 0 { self.changed() } }
+            var written: String?
+            defer { if completed > 0, let written { self.changed(at: [written]) } }
             do {
                 try self.writable()
                 guard offset >= 0, offset <= Int64.max - Int64(contents.count) else { throw POSIXError(.EINVAL) }
                 let path = try self.path(item)
+                written = path
                 while completed < contents.count {
                     let length = min(contents.count - completed, 8 * 1024 * 1024)
                     let data = contents.subdata(in: completed..<(completed + length))

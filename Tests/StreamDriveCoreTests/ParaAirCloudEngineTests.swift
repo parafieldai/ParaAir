@@ -342,6 +342,61 @@ final class ParaAirCloudEngineTests: XCTestCase {
         XCTAssertTrue(try engine.flushUploads(policy: .immediate).isEmpty, "an explicit retry still goes at once")
     }
 
+    /// ParaAir Cloud answers a rename with the moved entry: the destination is recorded and put into its folder's saved
+    /// listing, so neither a lookup of it nor a listing of the folder asks again.
+    func testARenameKeepsTheEntryTheServiceReturned() throws {
+        let engine = try open()
+        _ = try engine.create("/a.txt", directory: false)
+        _ = try engine.write("/a.txt", offset: 0, data: Data("moved".utf8))
+        XCTAssertTrue(try engine.flushUploads().isEmpty)
+        XCTAssertEqual(try engine.list("/").map(\.name), ["a.txt"])
+        expectDriveError(ENOENT) { _ = try engine.stat("/b.txt") }
+        fake.clearLog()
+        try engine.move("/a.txt", to: "/b.txt")
+        XCTAssertEqual(try engine.stat("/b.txt").size, 5)
+        expectDriveError(ENOENT) { _ = try engine.stat("/a.txt") }
+        XCTAssertEqual(try engine.list("/").map(\.name), ["b.txt"])
+        XCTAssertEqual(fake.requests("POST /v1/drives/{d}/move").count, 1)
+        XCTAssertTrue(fake.requests("GET /v1/drives/{d}/stat").isEmpty, "a lookup after the rename asked the service")
+        XCTAssertTrue(fake.requests("GET /v1/drives/{d}/list").isEmpty, "the folder was listed again after the rename")
+        XCTAssertEqual(try engine.read("/b.txt", offset: 0, length: 5), Data("moved".utf8))
+    }
+
+    /// Requests ParaAir Cloud gets per namespace operation as FSKit makes it (a lookup of the name, then the operation;
+    /// a rename and a removal look their item up again), 20 of each in a folder made here, like
+    /// research/flashdrive-vs-paraair's meta_bench.py through a mount. Printed as NSBENCH for before/after comparisons.
+    func testNamespaceOperationsAskTheServiceOnce() throws {
+        let engine = try open()
+        let routes = ["GET /v1/drives/{d}/stat", "GET /v1/drives/{d}/list", "POST /v1/drives/{d}/mkdir", "POST /v1/drives/{d}/move",
+                      "POST /v1/drives/{d}/remove", "POST /v1/drives/{d}/uploads", "POST /v1/drives/{d}/uploads/{u}/commit",
+                      "PUT /v1/drives/{d}/chunks/{sha}", "POST /v1/drives/{d}/transactions/{tx}/fence"]
+        func requests() -> Int { routes.reduce(0) { $0 + fake.requests($1).count } }
+        func lookup(_ path: String) { _ = try? engine.stat(path) }
+        var perOperation: [(String, Double)] = []
+        func phase(_ name: String, count: Int = 20, _ body: () throws -> Void) rethrows {
+            let before = requests(); try body(); perOperation.append((name, Double(requests() - before) / Double(count)))
+        }
+        lookup("/meta"); _ = try engine.create("/meta", directory: true)
+        try phase("mkdir") { for i in 0..<20 { lookup("/meta/d\(i)"); _ = try engine.create("/meta/d\(i)", directory: true) } }
+        try phase("create") { for i in 0..<20 { lookup("/meta/f\(i)"); _ = try engine.create("/meta/f\(i)", directory: false) } }
+        try phase("upload") { XCTAssertTrue(try engine.flushUploads().isEmpty) }
+        try phase("stat") { for i in 0..<20 { lookup("/meta/f\(i)") } }
+        try phase("rename") {
+            for i in 0..<20 { lookup("/meta/f\(i)"); lookup("/meta/g\(i)"); try engine.move("/meta/f\(i)", to: "/meta/g\(i)") }
+        }
+        try phase("readdir", count: 1) { XCTAssertEqual(try engine.list("/meta").count, 40) }
+        try phase("unlink") { for i in 0..<20 { lookup("/meta/g\(i)"); lookup("/meta/g\(i)"); try engine.remove("/meta/g\(i)", directory: false) } }
+        try phase("rmdir") { for i in 0..<20 { lookup("/meta/d\(i)"); lookup("/meta/d\(i)"); try engine.remove("/meta/d\(i)", directory: true) } }
+        print("NSBENCH " + perOperation.map { "\($0.0)=\($0.1)" }.joined(separator: " "))
+        let cost = Dictionary(uniqueKeysWithValues: perOperation)
+        XCTAssertEqual(cost["mkdir"], 1, "a mkdir asks only to make the folder")
+        XCTAssertEqual(cost["create"], 0, "a new file in a folder made here asks nothing until it uploads")
+        XCTAssertEqual(cost["stat"], 0)
+        XCTAssertEqual(cost["rename"], 1, "a rename asks only to rename")
+        XCTAssertEqual(cost["readdir"], 0, "the folder's listing was kept up to date here")
+        XCTAssertEqual(cost["unlink"], 1); XCTAssertEqual(cost["rmdir"], 1)
+    }
+
     func testExpiredAccessTokenRefreshedThroughEngineOpen() throws {
         let engine = try open()
         XCTAssertEqual(try engine.list("/").count, 0)
@@ -357,7 +412,8 @@ final class ParaAirCloudEngineTests: XCTestCase {
         var options = ParaAirCloudSession.Options(); options.minimumValidity = 30
         options.reloadInterval = 1
         let reopened = try open(options)
-        XCTAssertEqual(try reopened.list("/").map(\.name), ["after-401"])
+        XCTAssertEqual(try reopened.list("/").map(\.name), ["after-401"], "the mkdir is in the saved listing")
+        XCTAssertEqual(try reopened.statFromStorage("/after-401").kind, .directory)
         XCTAssertEqual(fake.tokenRequests, 2, "a token within minimumValidity is refreshed before use")
     }
 
@@ -387,6 +443,9 @@ final class ParaAirCloudEngineTests: XCTestCase {
         XCTAssertEqual(item.expiresAt.timeIntervalSince(item.deletedAt), 30 * 86400, accuracy: 5)
         let restored = try api.restore(driveID: account.driveID, nodeID: item.nodeId, to: nil, idempotencyKey: UUID())
         XCTAssertEqual(restored.path, "/a.txt")
+        // As `paraair restore` does: the engine remembers the delete (and the ENOENT above) until told of the restore.
+        expectDriveError(ENOENT) { _ = try engine.stat("/a.txt") }
+        engine.changedOutsideMount(restored.path, mountPoint: nil)
         XCTAssertEqual(try engine.stat("/a.txt").size, Int64(data.count))
         _ = try engine.evictCache()
         XCTAssertEqual(try engine.read("/a.txt", offset: 0, length: data.count), data)

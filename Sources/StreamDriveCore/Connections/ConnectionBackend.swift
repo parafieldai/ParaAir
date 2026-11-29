@@ -210,6 +210,9 @@ final class ConnectionBackend: StorageBackend {
     }
     func createDirectory(_ path: String) throws -> FileEntry { try perform { try $0.createDirectory(path) } }
     func move(_ source: String, to destination: String) throws { try perform { try $0.move(source, to: destination) } }
+    func moveReturningEntry(_ source: String, to destination: String) throws -> FileEntry? {
+        try perform { try $0.moveReturningEntry(source, to: destination) }
+    }
     func remove(_ path: String, directory: Bool) throws { try perform { try $0.remove(path, directory: directory) } }
     func backupIndex(replacing previous: String?) throws -> String? { try perform { try $0.backupIndex(replacing: previous) } }
     /// Only from the current session: asking must never open one.

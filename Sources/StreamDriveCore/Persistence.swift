@@ -29,6 +29,24 @@ final class Database {
         try execute("PRAGMA fullfsync=ON")
         try execute("PRAGMA checkpoint_fullfsync=ON")
         try execute("CREATE TABLE IF NOT EXISTS records (kind TEXT NOT NULL, key TEXT NOT NULL, value BLOB NOT NULL, PRIMARY KEY(kind,key))")
+        // Enforce active out-of-lock namespace fences inside SQLite itself so an older binary sharing this state
+        // directory cannot acknowledge a journal or metadata mutation under a path currently mid-rename/remove/mkdir.
+        for op in [("nsbusy_guard_insert", "INSERT"), ("nsbusy_guard_update", "UPDATE")] {
+            try execute("""
+            CREATE TRIGGER IF NOT EXISTS \(op.0)
+            BEFORE \(op.1) ON records
+            WHEN NEW.kind IN ('journal', 'metadata') AND EXISTS (
+                SELECT 1 FROM records f, json_each(CAST(f.value AS TEXT), '$.paths') p
+                WHERE f.kind = 'nsbusy'
+                  AND ((strftime('%s','now') * 1000000000) - json_extract(CAST(f.value AS TEXT), '$.at')) < 600000000000
+                  AND (p.value = '/' OR NEW.key = p.value
+                       OR substr(NEW.key, 1, length(p.value) + 1) = p.value || '/')
+            )
+            BEGIN
+                SELECT RAISE(ABORT, 'Drive namespace is busy');
+            END
+            """)
+        }
     }
     deinit { sqlite3_close(handle) }
     private func prepare(_ sql: String) throws -> OpaquePointer {
@@ -55,7 +73,12 @@ final class Database {
         defer { sqlite3_finalize(stmt) }
         bind(kind, at: 1, to: stmt); bind(key, at: 2, to: stmt)
         _ = data.withUnsafeBytes { sqlite3_bind_blob(stmt, 3, $0.baseAddress, Int32(data.count), transient) }
-        guard sqlite3_step(stmt) == SQLITE_DONE else { throw DriveError(EIO, "Cannot persist drive state") }
+        guard sqlite3_step(stmt) == SQLITE_DONE else {
+            if let handle, let msg = sqlite3_errmsg(handle), String(cString: msg).contains("Drive namespace is busy") {
+                throw DriveError(EBUSY, "A rename or deletion is in progress here; retry")
+            }
+            throw DriveError(EIO, "Cannot persist drive state")
+        }
     }
     func get<T: Decodable>(_ kind: String, _ key: String, as: T.Type = T.self) throws -> T? {
         let stmt = try prepare("SELECT value FROM records WHERE kind=? AND key=?")
@@ -249,7 +272,11 @@ final class StateLock {
         guard replaceable else { return }
         local.lock(); defer { local.unlock() }
         guard depth > 0 else { return }
+        #if !os(Windows)
+        // On Windows NTFS, DeleteFileW marks an open file handle as delete-pending until CloseHandle, causing
+        // concurrent CreateFileW openings of the same per-path lock file to fail with ERROR_ACCESS_DENIED.
         PlatformFS.unlinkFile(url)
+        #endif
     }
 }
 
@@ -300,6 +327,25 @@ final class SharedStateLock {
         try acquire()
         defer { release() }
         return try body()
+    }
+    /// Runs `body` only when no thread in this or any other process currently holds this lock (shared or exclusive).
+    func tryWithExclusive(_ body: () -> Void) {
+        local.lock(); defer { local.unlock() }
+        guard holders == 0 else { return }
+        #if os(Windows)
+        var overlapped = OVERLAPPED()
+        guard LockFileEx(handle, DWORD(LOCKFILE_EXCLUSIVE_LOCK) | DWORD(LOCKFILE_FAIL_IMMEDIATELY),
+                         0, DWORD.max, DWORD.max, &overlapped) else { return }
+        defer {
+            var rel = OVERLAPPED()
+            _ = UnlockFileEx(handle, 0, DWORD.max, DWORD.max, &rel)
+        }
+        body()
+        #else
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { return }
+        defer { flock(fd, LOCK_UN) }
+        body()
+        #endif
     }
     private func acquire() throws {
         local.lock(); defer { local.unlock() }

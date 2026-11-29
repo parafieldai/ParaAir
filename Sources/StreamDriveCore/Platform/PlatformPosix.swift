@@ -393,6 +393,30 @@ enum PlatformFS {
         #endif
     }
 
+    /// Deletes `url` on Windows only when zero handles to it are open anywhere on the machine (`dwShareMode = 0` +
+    /// `FILE_FLAG_DELETE_ON_CLOSE`), so an open lock handle in this or another process never enters NTFS delete-pending state.
+    static func unlinkIfUnopened(_ url: URL) {
+        #if os(Windows)
+        let wide = windowsWidePath(url.path)
+        let h = wide.withUnsafeBufferPointer {
+            CreateFileW(
+                $0.baseAddress,
+                DWORD(DELETE),
+                0,
+                nil,
+                DWORD(OPEN_EXISTING),
+                DWORD(FILE_ATTRIBUTE_NORMAL) | DWORD(FILE_FLAG_DELETE_ON_CLOSE) | DWORD(FILE_FLAG_OPEN_REPARSE_POINT),
+                nil
+            )
+        }
+        if let h, h != INVALID_HANDLE_VALUE {
+            CloseHandle(h)
+        }
+        #else
+        _ = unlink(url.path)
+        #endif
+    }
+
     /// Creates `url` exclusively (fails without modifying existing file if present) and writes `data` durably.
     /// Returns true if created, false if a file already existed (EEXIST).
     static func exclusiveCreateAndWrite(_ data: Data, to url: URL, mode: UInt32 = 0o600) throws -> Bool {
@@ -771,6 +795,32 @@ enum PlatformFS {
         )
     }
     #endif
+
+    // MARK: - Process identity & liveness
+
+    static func currentProcessID() -> Int32 {
+        #if os(Windows)
+        return Int32(bitPattern: GetCurrentProcessId())
+        #else
+        return getpid()
+        #endif
+    }
+
+    static func isProcessAlive(_ pid: Int32) -> Bool {
+        guard pid > 0 else { return false }
+        #if os(Windows)
+        let handle = OpenProcess(DWORD(PROCESS_QUERY_LIMITED_INFORMATION), false, DWORD(bitPattern: pid))
+        if handle == nil {
+            return GetLastError() == DWORD(ERROR_ACCESS_DENIED)
+        }
+        defer { CloseHandle(handle) }
+        var code: DWORD = 0
+        guard GetExitCodeProcess(handle, &code) else { return false }
+        return code == DWORD(STILL_ACTIVE)
+        #else
+        return kill(pid, 0) == 0 || errno == EPERM
+        #endif
+    }
 }
 
 /// Opens an HTTPS (or loopback HTTP) URL in the user's default system browser.

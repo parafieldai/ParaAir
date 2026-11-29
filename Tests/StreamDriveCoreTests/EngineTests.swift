@@ -17,6 +17,7 @@ private final class ObservedBackend: StorageBackend, @unchecked Sendable {
         var failNotDispatched: Int32?
         var failAbsent: Int32?
         var statusUnknown = false
+        var loseMoveReply = false
         var commits = 0
         var committedPaths: [String] = []
         var statusCalls = 0
@@ -48,6 +49,8 @@ private final class ObservedBackend: StorageBackend, @unchecked Sendable {
     /// Rejects commits with a fenced error, like quota_exceeded or parent_not_found.
     var failAbsent: Int32? { get { with { $0.failAbsent } } set { with { $0.failAbsent = newValue } } }
     var statusUnknown: Bool { get { with { $0.statusUnknown } } set { with { $0.statusUnknown = newValue } } }
+    /// The next rename happens in storage, but its answer is lost.
+    var loseMoveReply: Bool { get { with { $0.loseMoveReply } } set { with { $0.loseMoveReply = newValue } } }
     var capacityValue: VolumeCapacity? { get { with { $0.capacity } } set { with { $0.capacity = newValue } } }
     var onCommit: (() -> Void)? { get { with { $0.onCommit } } set { with { $0.onCommit = newValue } } }
     var onCommitOf: ((String) -> Void)? { get { with { $0.onCommitOf } } set { with { $0.onCommitOf = newValue } } }
@@ -90,7 +93,12 @@ private final class ObservedBackend: StorageBackend, @unchecked Sendable {
     }
     func capacity() throws -> VolumeCapacity? { try available(); return try capacityValue ?? base.capacity() }
     func createDirectory(_ p: String) throws -> FileEntry { try available(); return try base.createDirectory(p) }
-    func move(_ p: String, to d: String) throws { try available(); try base.move(p, to: d) }
+    func move(_ p: String, to d: String) throws {
+        try available(); try base.move(p, to: d)
+        if with({ values -> Bool in defer { values.loseMoveReply = false }; return values.loseMoveReply }) {
+            throw DriveError(ECONNRESET, "Injected lost reply")
+        }
+    }
     func remove(_ p: String, directory: Bool) throws { try available(); try base.remove(p, directory: directory) }
 }
 
@@ -99,7 +107,7 @@ private final class ObservedBackend: StorageBackend, @unchecked Sendable {
 /// matching call only. `.before` holds the call before it runs; `.after` runs it
 /// first, so it returns what storage said before the release.
 private final class GatedBackend: StorageBackend, @unchecked Sendable {
-    enum Operation: String { case stat, list, read, readSnapshot, move }
+    enum Operation: String { case stat, list, read, readSnapshot, move, mkdir, remove }
     enum Timing { case before, after }
     final class Gate: @unchecked Sendable {
         let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
@@ -152,8 +160,8 @@ private final class GatedBackend: StorageBackend, @unchecked Sendable {
         try base.commitStatus(transactionID: transactionID, path: path, expectedVersion: expectedVersion)
     }
     func capacity() throws -> VolumeCapacity? { try base.capacity() }
-    func createDirectory(_ path: String) throws -> FileEntry { try base.createDirectory(path) }
-    func remove(_ path: String, directory: Bool) throws { try base.remove(path, directory: directory) }
+    func createDirectory(_ path: String) throws -> FileEntry { try pass(.mkdir, path) { try base.createDirectory(path) } }
+    func remove(_ path: String, directory: Bool) throws { try pass(.remove, path) { try base.remove(path, directory: directory) } }
 }
 
 /// Runs one engine call on another thread.
@@ -252,16 +260,16 @@ final class EngineTests: XCTestCase {
         XCTAssertEqual(try drive.list("/").map(\.name), ["a", "b", "c"], "a change the feed names drops the listing")
         XCTAssertEqual(backend.lists, 2)
         XCTAssertTrue(try drive.flushUploads().isEmpty)
-        _ = try drive.list("/")
-        XCTAssertEqual(backend.lists, 3, "this Mac's own upload drops the listing")
-        _ = try drive.list("/")
-        XCTAssertEqual(backend.lists, 3)
+        let published = try backend.stat("/b")
+        XCTAssertEqual(try drive.list("/").first { $0.name == "b" }?.version, published.version,
+                       "this Mac's own upload goes into the saved listing")
+        XCTAssertEqual(backend.lists, 2)
         usleep(350_000)
         _ = try drive.list("/")
-        XCTAssertEqual(backend.lists, 4, "after the listing lifetime, storage is asked again")
+        XCTAssertEqual(backend.lists, 3, "after the listing lifetime, storage is asked again")
         let plain = try engine()
         _ = try plain.list("/"); _ = try plain.list("/")
-        XCTAssertEqual(backend.lists, 6, "without a listing lifetime (your own storage), every listing asks storage")
+        XCTAssertEqual(backend.lists, 5, "without a listing lifetime (your own storage), every listing asks storage")
     }
 
     func testAListingInFlightWhileAnotherProcessPublishesIsNotSaved() throws {
@@ -1446,5 +1454,464 @@ final class EngineTests: XCTestCase {
         XCTAssertTrue(probe.sealed)
         XCTAssertTrue(try drive.flushUploads().isEmpty)
         XCTAssertEqual(try remoteData("new"), Data("data".utf8))
+    }
+
+    // MARK: Paths storage doesn't have (2026-11-29)
+
+    /// Metadata and absences last a minute, like ParaAir Cloud's; `listings` reuses folder listings for as long.
+    private func cloudLikeEngine(_ storage: StorageBackend? = nil, listings: Bool = false) throws -> Engine {
+        try Engine(backend: storage ?? backend, stateDirectory: state, cacheLimitBytes: 65536, minFreeBytes: 0, blockSize: 4096,
+                   maxJournalBytes: 1 << 20, tuning: EngineTuning(metadataLifetimeNanoseconds: 60_000_000_000,
+                                                                listingLifetimeNanoseconds: listings ? 60_000_000_000 : 0))
+    }
+    private func change(_ cursor: Int64, _ change: String, _ kind: String, _ path: String, from: String? = nil) -> ParaAirCloudChange {
+        ParaAirCloudChange(cursor: cursor, change: change, kind: kind, path: path, fromPath: from, at: "", author: ParaAirCloudAuthor())
+    }
+
+    /// A lookup storage answers ENOENT is remembered: the create that follows it (FSKit looks a name up first) and
+    /// later lookups don't ask storage again.
+    func testAPathStorageDoesNotHaveIsAskedOnceAndCreatedWithoutAskingAgain() throws {
+        let drive = try cloudLikeEngine()
+        _ = try drive.stat("/")
+        let start = backend.stats
+        expectError(ENOENT, try drive.stat("/new"))
+        expectError(ENOENT, try drive.stat("/new"))
+        XCTAssertEqual(backend.stats - start, 1)
+        _ = try drive.create("/new", directory: false)
+        XCTAssertEqual(backend.stats - start, 1, "the create's own existence check was answered by the lookup's")
+        XCTAssertEqual(try drive.stat("/new").size, 0)
+        expectError(ENOENT, try drive.stat("/folder"))
+        XCTAssertEqual(try drive.create("/folder", directory: true).kind, .directory)
+        XCTAssertEqual(try drive.stat("/folder").kind, .directory)
+        XCTAssertEqual(backend.stats - start, 2)
+    }
+
+    /// mkdir still claims the name in storage: a folder another device made after this Mac's lookup fails with EEXIST,
+    /// and the stale absence goes with it.
+    func testMkdirStillFailsWhenAnotherDeviceMadeTheFolderAfterTheLookup() throws {
+        let drive = try cloudLikeEngine()
+        expectError(ENOENT, try drive.stat("/claim"))
+        try FileManager.default.createDirectory(at: remote.appendingPathComponent("claim"), withIntermediateDirectories: false)
+        expectError(EEXIST, try drive.create("/claim", directory: true))
+        XCTAssertEqual(try drive.stat("/claim").kind, .directory)
+    }
+
+    /// The change feed, and the end of the metadata lifetime, end a remembered absence.
+    func testTheChangeFeedAndTheLifetimeEndARememberedAbsence() throws {
+        let drive = try cloudLikeEngine()
+        expectError(ENOENT, try drive.stat("/c"))
+        try seed("c", Data("c".utf8))
+        expectError(ENOENT, try drive.stat("/c"))
+        _ = try drive.applyRemoteChanges([change(1, "create", "file", "/c")])
+        XCTAssertEqual(try drive.stat("/c").size, 1)
+        // A folder the feed names takes the absences inside it along: here it was moved in from elsewhere.
+        expectError(ENOENT, try drive.stat("/d/x"))
+        try FileManager.default.createDirectory(at: remote.appendingPathComponent("d"), withIntermediateDirectories: false)
+        try seed("d/x", Data("xx".utf8))
+        expectError(ENOENT, try drive.stat("/d/x"))
+        _ = try drive.applyRemoteChanges([change(2, "move", "directory", "/d", from: "/e")])
+        XCTAssertEqual(try drive.stat("/d/x").size, 2)
+        let brief = try Engine(backend: backend, stateDirectory: state, cacheLimitBytes: 65536, minFreeBytes: 0, blockSize: 4096,
+                               maxJournalBytes: 1 << 20, tuning: EngineTuning(metadataLifetimeNanoseconds: 200_000_000))
+        expectError(ENOENT, try brief.stat("/late"))
+        try seed("late", Data("late".utf8))
+        expectError(ENOENT, try brief.stat("/late"))
+        usleep(250_000)
+        XCTAssertEqual(try brief.stat("/late").size, 4)
+    }
+
+    /// A fresh listing of the folder answers for names it doesn't have, without storage; a pending local file still shows.
+    func testAFreshListingAnswersThatANameIsAbsent() throws {
+        try seed("a", Data("a".utf8))
+        let drive = try cloudLikeEngine(listings: true)
+        _ = try drive.stat("/")
+        _ = try drive.list("/")
+        let start = backend.stats
+        expectError(ENOENT, try drive.stat("/b"))
+        XCTAssertEqual(try drive.stat("/a").size, 1)
+        _ = try drive.create("/b", directory: false)
+        XCTAssertEqual(try drive.stat("/b").size, 0, "a file created here shows at once")
+        XCTAssertEqual(backend.stats, start)
+        try seed("z", Data("z".utf8))
+        _ = try drive.applyRemoteChanges([change(1, "create", "file", "/z")])
+        XCTAssertEqual(try drive.stat("/z").size, 1, "a change the feed names drops the listing")
+    }
+
+    /// An ENOENT storage gave for a path that this process, or another on the drive's state, created meanwhile isn't
+    /// remembered.
+    func testAnAbsenceSeenAcrossALocalCreateIsNotRemembered() throws {
+        let gated = GatedBackend(backend), drive = try gatedEngine(gated)
+        var gate = gated.hold(.stat, "/p", timing: .after)
+        var lookup = Background { try drive.stat("/p") }
+        XCTAssertEqual(gate.entered.wait(timeout: .now() + 5), .success)
+        let other = try cloudLikeEngine()
+        XCTAssertEqual(try other.create("/p", directory: true).kind, .directory)
+        gate.release.signal()
+        expectError(ENOENT, try lookup.result())
+        XCTAssertEqual(try drive.stat("/p").kind, .directory, "the ENOENT from before another process made the folder was kept")
+        gate = gated.hold(.stat, "/q", timing: .after)
+        lookup = Background { try drive.stat("/q") }
+        XCTAssertEqual(gate.entered.wait(timeout: .now() + 5), .success)
+        _ = try drive.create("/q", directory: false)
+        try drive.fsync("/q")
+        gate.release.signal()
+        expectError(ENOENT, try lookup.result())
+        XCTAssertEqual(try drive.stat("/q").size, 0, "the ENOENT from before this process made the file was kept")
+    }
+
+    /// This Mac's own rename and delete leave the old names known absent; the destination shows.
+    func testARenameAndADeleteRememberTheOldNameAsAbsent() throws {
+        try seed("a", Data("a".utf8)); try seed("b", Data("b".utf8))
+        let drive = try cloudLikeEngine()
+        expectError(ENOENT, try drive.stat("/c"))
+        try drive.move("/a", to: "/c")
+        XCTAssertEqual(try drive.stat("/c").size, 1, "the destination remembered as absent shows")
+        try drive.remove("/b", directory: false)
+        let start = backend.stats
+        expectError(ENOENT, try drive.stat("/a"))
+        expectError(ENOENT, try drive.stat("/b"))
+        XCTAssertEqual(backend.stats, start)
+    }
+
+    // MARK: Renames and removals forget only what they touch (2026-11-29)
+
+    /// A rename drops what this Mac remembers at both names and beneath them, and the two folders' listings. Everything
+    /// else (other files, other folders' listings) still answers without storage.
+    func testARenameForgetsOnlyWhatItTouched() throws {
+        try seed("a", Data("a".utf8)); try seed("b", Data("b".utf8))
+        try FileManager.default.createDirectory(at: remote.appendingPathComponent("d"), withIntermediateDirectories: false)
+        try seed("d/x", Data("x".utf8))
+        let drive = try cloudLikeEngine(listings: true)
+        _ = try drive.list("/"); _ = try drive.list("/d")
+        for path in ["/a", "/b", "/d", "/d/x"] { _ = try drive.stat(path) }
+        let (stats, lists) = (backend.stats, backend.lists)
+        try drive.move("/a", to: "/c")
+        for path in ["/b", "/d", "/d/x"] { _ = try drive.stat(path) }
+        XCTAssertEqual(try drive.list("/d").map(\.name), ["x"])
+        expectError(ENOENT, try drive.stat("/a"))
+        XCTAssertEqual(backend.stats, stats, "a rename sent other names' lookups to storage")
+        XCTAssertEqual(backend.lists, lists, "a rename dropped another folder's listing")
+        XCTAssertEqual(try drive.list("/").map(\.name), ["b", "c", "d"])
+        XCTAssertEqual(backend.lists, lists + 1, "the destination's folder is listed again (this storage doesn't give the moved entry)")
+        XCTAssertEqual(try drive.stat("/c").size, 1)
+        // A folder's rename takes everything beneath it along.
+        try drive.move("/d", to: "/e")
+        XCTAssertEqual(try drive.stat("/e/x").size, 1)
+        expectError(ENOENT, try drive.stat("/d/x"))
+        XCTAssertEqual(try drive.list("/e").map(\.name), ["x"])
+        XCTAssertEqual(try drive.stat("/b").size, 1)
+    }
+
+    /// A removal drops what this Mac remembers at the path and beneath it and takes it out of its folder's saved listing;
+    /// the rest still answers without storage.
+    func testARemovalForgetsOnlyWhatItTouched() throws {
+        try seed("a", Data("a".utf8)); try seed("b", Data("b".utf8))
+        try FileManager.default.createDirectory(at: remote.appendingPathComponent("d"), withIntermediateDirectories: false)
+        let drive = try cloudLikeEngine(listings: true)
+        _ = try drive.list("/"); _ = try drive.list("/d")
+        for path in ["/a", "/b", "/d"] { _ = try drive.stat(path) }
+        let (stats, lists) = (backend.stats, backend.lists)
+        try drive.remove("/a", directory: false)
+        XCTAssertEqual(try drive.list("/").map(\.name), ["b", "d"])
+        XCTAssertEqual(try drive.stat("/b").size, 1)
+        try drive.remove("/d", directory: true)
+        XCTAssertEqual(try drive.list("/").map(\.name), ["b"])
+        expectError(ENOENT, try drive.stat("/a")); expectError(ENOENT, try drive.stat("/d"))
+        XCTAssertEqual(backend.stats, stats); XCTAssertEqual(backend.lists, lists)
+    }
+
+    /// A folder this Mac makes is known empty: lookups in it (FSKit's, before each create) don't ask storage, and the
+    /// folder shows in its parent's saved listing.
+    func testAFolderMadeHereIsKnownEmpty() throws {
+        let drive = try cloudLikeEngine(listings: true)
+        _ = try drive.stat("/"); _ = try drive.list("/")
+        let (stats, lists) = (backend.stats, backend.lists)
+        _ = try drive.create("/new", directory: true)
+        for name in ["a", "b", "c"] {
+            expectError(ENOENT, try drive.stat("/new/" + name))
+            _ = try drive.create("/new/" + name, directory: false)
+        }
+        XCTAssertEqual(try drive.list("/new").map(\.name), ["a", "b", "c"])
+        XCTAssertEqual(try drive.list("/").map(\.name), ["new"])
+        XCTAssertEqual(backend.stats, stats); XCTAssertEqual(backend.lists, lists)
+        XCTAssertTrue(try drive.flushUploads().isEmpty)
+        XCTAssertEqual(try drive.list("/new").map(\.size), [0, 0, 0])
+        XCTAssertEqual(backend.lists, lists, "this Mac's uploads went into the saved listing")
+    }
+
+    /// Another process on the drive's state renames a file while this one lists its folder and looks it up: neither
+    /// answer, which storage gave before the rename, is kept.
+    func testALookupAndListingInFlightAcrossAnotherProcesssRenameAreNotKept() throws {
+        try seed("a", Data("a".utf8))
+        let gated = GatedBackend(backend)
+        let drive = try Engine(backend: gated, stateDirectory: state, cacheLimitBytes: 65536, minFreeBytes: 0, blockSize: 4096,
+                               maxJournalBytes: 1 << 20, tuning: EngineTuning(metadataLifetimeNanoseconds: 60_000_000_000,
+                                                                            listingLifetimeNanoseconds: 60_000_000_000))
+        let other = try cloudLikeEngine(listings: true)
+        let listGate = gated.hold(.list, "/", timing: .after), statGate = gated.hold(.stat, "/a", timing: .after)
+        let listing = Background { try drive.list("/") }, lookup = Background { try drive.stat("/a") }
+        XCTAssertEqual(listGate.entered.wait(timeout: .now() + 5), .success)
+        XCTAssertEqual(statGate.entered.wait(timeout: .now() + 5), .success)
+        try other.move("/a", to: "/c")
+        listGate.release.signal(); statGate.release.signal()
+        XCTAssertEqual(try listing.result().map(\.name), ["a"], "storage answered before the rename")
+        XCTAssertEqual(try lookup.result().size, 1)
+        expectError(ENOENT, try drive.stat("/a"))
+        XCTAssertEqual(try drive.list("/").map(\.name), ["c"])
+    }
+
+    // MARK: Renames, removals and mkdirs in storage don't hold the state lock (2026-11-29)
+
+    /// While a rename, a removal or a mkdir waits for storage, the rest of the drive goes on: cached reads, lookups,
+    /// new files and other renames elsewhere.
+    func testNamespaceChangesInStorageDoNotHoldTheStateLock() throws {
+        try seed("a", Data("a".utf8)); try seed("b", Data("bbbb".utf8)); try seed("gone", Data("g".utf8))
+        let gated = GatedBackend(backend), drive = try gatedEngine(gated)
+        XCTAssertEqual(try drive.read("/b", offset: 0, length: 4), Data("bbbb".utf8))
+        _ = try drive.stat("/"); _ = try drive.stat("/gone")
+        for (operation, path, change) in [(GatedBackend.Operation.move, "/a", { try drive.move("/a", to: "/a2") }),
+                                          (.remove, "/gone", { try drive.remove("/gone", directory: false) }),
+                                          (.mkdir, "/folder", { _ = try drive.create("/folder", directory: true) })] {
+            let gate = gated.hold(operation, path)
+            let held = Background { try change() }
+            XCTAssertEqual(gate.entered.wait(timeout: .now() + 5), .success)
+            let elapsed = try seconds {
+                XCTAssertEqual(try drive.read("/b", offset: 1, length: 2), Data("bb".utf8))
+                XCTAssertEqual(try drive.stat("/b").size, 4)
+                let name = "/new-" + operation.rawValue
+                _ = try drive.create(name, directory: false)
+                _ = try drive.write(name, offset: 0, data: Data("n".utf8))
+            }
+            XCTAssertLessThan(elapsed, 2, "\(operation) in storage held up the drive")
+            XCTAssertFalse(held.finished)
+            gate.release.signal()
+            try held.result()
+        }
+        XCTAssertEqual(try drive.stat("/a2").size, 1)
+        expectError(ENOENT, try drive.stat("/gone"))
+        XCTAssertEqual(try drive.stat("/folder").kind, .directory)
+    }
+
+    /// A write to a file inside a folder whose rename is in storage waits for it (here from another engine on the
+    /// drive's state, as the CLI would), then finds the file gone instead of starting a journal at the old path.
+    func testAWriteUnderAFolderBeingRenamedWaitsAndLeavesNoJournalBehind() throws {
+        try FileManager.default.createDirectory(at: remote.appendingPathComponent("d"), withIntermediateDirectories: false)
+        try seed("d/x", Data("x".utf8))
+        let gated = GatedBackend(backend), mover = try gatedEngine(gated), writer = try cloudLikeEngine()
+        XCTAssertEqual(try writer.stat("/d/x").size, 1)
+        let gate = gated.hold(.move, "/d")
+        let rename = Background { try mover.move("/d", to: "/e") }
+        XCTAssertEqual(gate.entered.wait(timeout: .now() + 5), .success)
+        let write = Background { try writer.write("/d/x", offset: 0, data: Data("late".utf8)) }
+        usleep(300_000)
+        XCTAssertFalse(write.finished, "a write under a folder being renamed didn't wait for it")
+        gate.release.signal()
+        try rename.result()
+        XCTAssertThrowsError(try write.result()) { XCTAssertEqual(($0 as? DriveError)?.code, ENOENT) }
+        XCTAssertTrue(try writer.uploads().isEmpty, "the write left a journal at the old path")
+        XCTAssertEqual(try writer.read("/e/x", offset: 0, length: 1), Data("x".utf8))
+    }
+
+    /// Fences of a process that is gone (a crash during a rename) don't hold anything up.
+    func testAFenceOfAProcessThatIsGoneIsIgnored() throws {
+        struct Fence: Codable { var id: String; var paths: [String]; var pid: Int32; var at: Int64 }
+        let finished = Process()
+        finished.executableURL = URL(fileURLWithPath: "/usr/bin/true")
+        try finished.run(); finished.waitUntilExit()
+        let drive = try cloudLikeEngine()
+        try Database(state.appendingPathComponent("state.sqlite3"))
+            .put("nsbusy", "stale", Fence(id: "stale", paths: ["/"], pid: finished.processIdentifier, at: nanoseconds()))
+        let elapsed = try seconds {
+            _ = try drive.create("/f", directory: false)
+            _ = try drive.write("/f", offset: 0, data: Data("f".utf8))
+            _ = try drive.create("/dir", directory: true)
+        }
+        XCTAssertLessThan(elapsed, 2)
+        let left: [Fence] = try Database(state.appendingPathComponent("state.sqlite3")).all("nsbusy")
+        XCTAssertTrue(left.isEmpty, "the stale fence was kept")
+    }
+
+    // MARK: Background uploads side by side (2026-11-29)
+
+    private func sideBySideEngine(lanes: Int, changesPerMinute: Int? = nil) throws -> Engine {
+        try Engine(backend: backend, stateDirectory: state, cacheLimitBytes: 65536, minFreeBytes: 0, blockSize: 4096,
+                   maxJournalBytes: 64 << 20, tuning: EngineTuning(uploadLanes: lanes, changesPerMinute: changesPerMinute))
+    }
+    /// The background pass's choice of files, without waiting for them to go idle.
+    private let backgroundNow = UploadPolicy(closedIdleNanoseconds: 0, openIdleNanoseconds: 0, pressureFraction: 1,
+                                             respectsBackoff: true, uploadsSideBySide: true)
+    /// Commits in flight at once, as storage sees them, and the most seen.
+    private final class InFlight: @unchecked Sendable {
+        private let lock = NSLock()
+        private var now = 0, most = 0
+        private(set) var whenLarge = 0
+        func enter(_ path: String) { lock.withLock { now += 1; most = max(most, now); if path == "/large" { whenLarge = now } } }
+        func leave() { lock.withLock { now -= 1 } }
+        var highest: Int { lock.withLock { most } }
+    }
+
+    /// A background pass uploads small files several at a time; a large one goes alone. An explicit flush still goes
+    /// one file at a time.
+    func testABackgroundPassUploadsSmallFilesSideBySide() throws {
+        let drive = try sideBySideEngine(lanes: 4), inFlight = InFlight()
+        backend.onCommitOf = { path in inFlight.enter(path); usleep(100_000); inFlight.leave() }
+        for index in 0..<8 {
+            _ = try drive.create("/small\(index)", directory: false)
+            _ = try drive.write("/small\(index)", offset: 0, data: Data("s\(index)".utf8))
+        }
+        _ = try drive.create("/large", directory: false)
+        _ = try drive.write("/large", offset: 0, data: Data(repeating: 7, count: 5 << 20))
+        XCTAssertTrue(try drive.flushUploads(policy: backgroundNow).isEmpty)
+        XCTAssertEqual(inFlight.highest, 4)
+        XCTAssertEqual(inFlight.whenLarge, 1, "a large file uploaded beside others")
+        XCTAssertEqual(try remoteData("small7"), Data("s7".utf8))
+        XCTAssertEqual(try remoteData("large").count, 5 << 20)
+        let explicit = InFlight()
+        backend.onCommitOf = { path in explicit.enter(path); usleep(20_000); explicit.leave() }
+        for index in 0..<4 { _ = try drive.write("/small\(index)", offset: 0, data: Data("t".utf8)) }
+        XCTAssertTrue(try drive.flushUploads().isEmpty)
+        XCTAssertEqual(explicit.highest, 1, "an explicit flush uploaded side by side")
+    }
+
+    /// A pass stops starting uploads once the minute's change budget is spent (each upload counts two); the next pass
+    /// goes on from there, and an explicit flush isn't held back.
+    func testTheChangeBudgetStopsABackgroundPass() throws {
+        let drive = try sideBySideEngine(lanes: 4, changesPerMinute: 6)
+        for index in 0..<5 {
+            _ = try drive.create("/f\(index)", directory: false)
+            _ = try drive.write("/f\(index)", offset: 0, data: Data("f".utf8))
+        }
+        XCTAssertEqual(try drive.flushUploads(policy: backgroundNow).count, 2)
+        XCTAssertEqual(backend.commits, 3)
+        XCTAssertEqual(try drive.flushUploads(policy: backgroundNow).count, 2, "the next pass in the same minute sent more")
+        XCTAssertTrue(try drive.flushUploads(policy: .immediate).isEmpty)
+        XCTAssertEqual(backend.commits, 5)
+    }
+
+    /// Storage asking this Mac to slow down (EAGAIN: rate_limited) ends the pass; the file that was refused waits for its
+    /// retry and the others go in the next pass.
+    func testStorageAskingToSlowDownEndsABackgroundPass() throws {
+        let drive = try sideBySideEngine(lanes: 1, changesPerMinute: 480)
+        for index in 0..<4 {
+            _ = try drive.create("/f\(index)", directory: false)
+            _ = try drive.write("/f\(index)", offset: 0, data: Data("f".utf8))
+        }
+        backend.failNotDispatched = EAGAIN
+        XCTAssertEqual(try drive.flushUploads(policy: backgroundNow).count, 4)
+        XCTAssertEqual(backend.commits, 1, "the pass went on after storage asked it to slow down")
+        backend.failNotDispatched = nil
+        XCTAssertEqual(try drive.flushUploads(policy: backgroundNow).map(\.path), ["/f0"], "the refused file didn't wait for its retry")
+        XCTAssertEqual(backend.commits, 4)
+    }
+
+    // MARK: Review fixes (2026-11-29)
+
+    /// A rename whose answer is lost may have happened: nothing this Mac remembered there (the destination's absence,
+    /// the source's details) answers afterwards.
+    func testARenameWhoseAnswerIsLostForgetsBothNames() throws {
+        try seed("a", Data("a".utf8))
+        let drive = try cloudLikeEngine(listings: true)
+        _ = try drive.list("/"); _ = try drive.stat("/a")
+        expectError(ENOENT, try drive.stat("/b"))
+        backend.loseMoveReply = true
+        expectError(ECONNRESET, try drive.move("/a", to: "/b"))
+        XCTAssertEqual(try drive.stat("/b").size, 1)
+        expectError(ENOENT, try drive.stat("/a"))
+        XCTAssertEqual(try drive.list("/").map(\.name), ["b"])
+    }
+
+    /// mkdir's EEXIST also ends an absence a saved listing of the folder answered.
+    func testMkdirsEEXISTDropsTheFoldersListing() throws {
+        let drive = try cloudLikeEngine(listings: true)
+        _ = try drive.list("/")
+        try FileManager.default.createDirectory(at: remote.appendingPathComponent("x"), withIntermediateDirectories: false)
+        expectError(ENOENT, try drive.stat("/x"))
+        expectError(EEXIST, try drive.create("/x", directory: true))
+        XCTAssertEqual(try drive.stat("/x").kind, .directory)
+        XCTAssertEqual(try drive.list("/").map(\.name), ["x"])
+    }
+
+    /// Another process renames a folder from start to end while this one looks a file in it up before writing: the
+    /// write asks storage again instead of starting a journal at the old path.
+    func testAWriteWhoseLookupPredatesAnotherProcesssRenameAsksAgain() throws {
+        try FileManager.default.createDirectory(at: remote.appendingPathComponent("d"), withIntermediateDirectories: false)
+        try seed("d/x", Data("x".utf8))
+        let gated = GatedBackend(backend), writer = try gatedEngine(gated, lifetime: 0), mover = try cloudLikeEngine()
+        let gate = gated.hold(.stat, "/d/x", timing: .after)
+        let write = Background { try writer.write("/d/x", offset: 0, data: Data("late".utf8)) }
+        XCTAssertEqual(gate.entered.wait(timeout: .now() + 5), .success)
+        try mover.move("/d", to: "/e")
+        gate.release.signal()
+        XCTAssertThrowsError(try write.result()) { XCTAssertEqual(($0 as? DriveError)?.code, ENOENT) }
+        XCTAssertTrue(try writer.uploads().isEmpty, "the write started a journal at the old path")
+    }
+
+    /// Upgraded databases contain cached rows written before `seq` existed; explicit Decodable defaults missing `seq`
+    /// to zero instead of failing with `keyNotFound`.
+    func testLegacyStateRecordsWithoutSeqDecodeCleanly() throws {
+        try seed("legacy.txt", Data("ok".utf8))
+        let drive = try cloudLikeEngine(listings: true)
+        _ = try drive.stat("/legacy.txt")
+        let rawDB = try Database(state.appendingPathComponent("state.sqlite3"))
+        let nowNs = Int64(Date().timeIntervalSince1970 * 1_000_000_000)
+        struct LegacyMeta: Encodable { var entry: FileEntry; var verified: Int64 }
+        struct LegacyStamp: Encodable { var verified: Int64 }
+        struct LegacyMark: Encodable { var at: Int64 }
+        let entry = FileEntry(id: 1, path: "/legacy.txt", kind: .file, size: 2, modifiedNanoseconds: nowNs, version: "v1", mode: 0o644)
+        try rawDB.put("metadata", "/legacy.txt", LegacyMeta(entry: entry, verified: nowNs))
+        try rawDB.put("absent", "/missing.txt", LegacyStamp(verified: nowNs))
+        try rawDB.put("listingat", "/", LegacyStamp(verified: nowNs))
+        try rawDB.put("feed", "invalidated", LegacyMark(at: nowNs - 1_000_000_000))
+        try rawDB.put("feed", "listings", LegacyMark(at: nowNs - 1_000_000_000))
+
+        XCTAssertEqual(try drive.stat("/legacy.txt").size, 2)
+        expectError(ENOENT, try drive.stat("/missing.txt"))
+    }
+
+    /// Two concurrent forced stats sharing a nonzero `startSeq` must not let the slower response or a delayed ENOENT
+    /// overwrite or erase metadata recorded by the faster response.
+    func testDelayedConcurrentStatSharingNonzeroStartSeqDoesNotClobberNewerMetadata() throws {
+        try seed("race.txt", Data("v1".utf8))
+        let gated = GatedBackend(backend)
+        let drive = try gatedEngine(gated, lifetime: 60_000_000_000)
+        // Advance ("feed", "seq") to a nonzero value first.
+        _ = try drive.create("/warmup", directory: true)
+
+        let slowENOENT = gated.hold(.stat, "/race.txt", timing: .before, failing: DriveError(ENOENT, "stale ENOENT"))
+        let slowStat = Background { try drive.statFromStorage("/race.txt") }
+        XCTAssertEqual(slowENOENT.entered.wait(timeout: .now() + 5), .success)
+
+        // Second stat starts at the SAME nonzero startSeq, finishes first, and records "/race.txt" ("v1", 2 bytes).
+        XCTAssertEqual(try drive.statFromStorage("/race.txt").size, 2)
+
+        // Release the delayed ENOENT from the earlier concurrent stat; it must NOT delete the recorded metadata.
+        slowENOENT.release.signal()
+        _ = try? slowStat.result()
+        // Cached metadata must still answer 2 bytes without hitting a newly seeded ENOENT.
+        XCTAssertEqual(try drive.stat("/race.txt").size, 2)
+    }
+
+    /// SQLite triggers enforce `nsbusy` inside `state.sqlite3` so an older binary bypassing `fenced()` cannot commit
+    /// a journal write under a path whose rename, removal, or mkdir is in flight.
+    func testSQLiteTriggerBlocksUnfencedLegacyWriteDuringNamespaceFence() throws {
+        try FileManager.default.createDirectory(at: remote.appendingPathComponent("src"), withIntermediateDirectories: false)
+        try seed("src/file.txt", Data("x".utf8))
+        let gated = GatedBackend(backend)
+        let drive = try gatedEngine(gated, lifetime: 0)
+        let moveGate = gated.hold(.move, "/src", timing: .before)
+        let moving = Background { try drive.move("/src", to: "/dst") }
+        XCTAssertEqual(moveGate.entered.wait(timeout: .now() + 5), .success)
+
+        let rawDB = try Database(state.appendingPathComponent("state.sqlite3"))
+        struct DummyJournal: Encodable { var path: String }
+        XCTAssertThrowsError(try rawDB.put("journal", "/src/file.txt", DummyJournal(path: "/src/file.txt"))) { err in
+            XCTAssertEqual((err as? DriveError)?.code, EBUSY)
+        }
+        // Unrelated paths remain writable even to raw SQLite callers.
+        XCTAssertNoThrow(try rawDB.put("metadata", "/unrelated", DummyJournal(path: "/unrelated")))
+        try? rawDB.delete("metadata", "/unrelated")
+
+        moveGate.release.signal()
+        XCTAssertNoThrow(try moving.result())
     }
 }
