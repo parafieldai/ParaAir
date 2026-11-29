@@ -504,7 +504,7 @@ public final class Engine {
     /// Namespace changes noted since the last pruning of old notes (noteNamespaceChange). Under the state lock.
     private var changesSincePrune = 0
     /// Storage changes this engine sent in the last minute (uptime, count), for `tuning.changesPerMinute`. Guarded by `memory`.
-    private var recentChanges: [(at: UInt64, count: Int)] = []
+    private var recentChanges: [(id: UUID, at: UInt64, count: Int)] = []
     /// Process-monotonic floor for `now()` so backward wall-clock steps cannot move local timestamps backwards. Guarded by `memory`.
     private var lastClock: Int64 = 0
     /// Where small changes upload side by side (uploadSideBySide).
@@ -675,6 +675,31 @@ public final class Engine {
     /// Under the state lock, after storage answered ENOENT for `path` to a request that began at `startSeq`: records the
     /// absence, unless something may have created it meanwhile: a change this Mac made there or above it (any process on
     /// the drive's state), a drop of every saved listing, a change the feed named, or a journal or metadata recorded since.
+    /// Under the state lock, after `backend.list(path)` succeeded for a request started at `(started, startSeq)`:
+    /// `path` and every ancestor directory existed at `startSeq`, so drop any older cached absence or older parent
+    /// listing that still omits them while preserving newer concurrent results.
+    private func clearOlderAncestorAbsences(from path: String, started: Int64, startSeq: UInt64) throws {
+        var current = path
+        while true {
+            if try !changedLocallySince(startSeq, at: current) {
+                if let absence: Absence = try db.get("absent", current),
+                   absence.seq <= startSeq && (absence.seq > 0 || absence.verified <= started) {
+                    try db.delete("absent", current)
+                }
+                if current != "/" {
+                    let up = parent(current)
+                    if let pStamp: ListingStamp = try db.get("listingat", up),
+                       pStamp.seq <= startSeq && (pStamp.seq > 0 || pStamp.verified <= started),
+                       let pSaved: [FileEntry] = try db.get("listing", up),
+                       !pSaved.contains(where: { $0.path == current }) {
+                        try dropSavedListing(up)
+                    }
+                }
+            }
+            guard current != "/" else { break }
+            current = parent(current)
+        }
+    }
     private func recordAbsence(_ path: String, started: Int64, startSeq: UInt64) throws {
         guard path != "/", !(try fenced(path)),
               try !changedLocallySince(startSeq, at: path),
@@ -790,12 +815,14 @@ public final class Engine {
             entries = try backend.list(path).filter { !Housekeeping.hides($0) }
             try lock.withLock(timeout: 10) {
                 offline = false
+                try clearOlderAncestorAbsences(from: path, started: started, startSeq: startSeq)
                 guard !(try fenced(path, beneath: true)),
                       try !listingChangedSince(startSeq, folder: path),
                       try !invalidatedSince(startSeq, started: started),
                       try !listingsDroppedSince(startSeq, started: started) else {
                     for entry in entries where try !changedLocallySince(startSeq, at: entry.path) {
-                        if let absence: Absence = try db.get("absent", entry.path), absence.seq <= startSeq {
+                        if let absence: Absence = try db.get("absent", entry.path),
+                           absence.seq <= startSeq && (absence.seq > 0 || absence.verified <= started) {
                             try db.delete("absent", entry.path)
                         }
                     }
@@ -1345,23 +1372,23 @@ public final class Engine {
             var wasAsked: Bool { lock.withLock { asked } }
         }
         let lanes = DispatchSemaphore(value: max(1, tuning.uploadLanes)), running = DispatchGroup(), slowDown = SlowDown()
-        func upload(_ path: String, _ cutoff: Int64, reserved: Bool) {
-            do { try syncOne(path, modifiedNoLaterThan: cutoff, budgeted: true, budgetReserved: reserved) }
+        func upload(_ path: String, _ cutoff: Int64, reservation: UUID) {
+            do { try syncOne(path, modifiedNoLaterThan: cutoff, budgeted: true, budgetReservation: reservation) }
             catch let error as DriveError where error.code == EAGAIN { slowDown.ask() }
             catch {}
         }
         for candidate in eligible {
             let small = candidate.length <= Self.smallUploadBytes
             if small { lanes.wait() } else { running.wait() }
-            guard !isClosed, !slowDown.wasAsked, tryConsumeChangeBudget(2) else {
+            guard !isClosed, !slowDown.wasAsked, let reservation = tryConsumeChangeBudget(2) else {
                 if small { lanes.signal() }
                 break
             }
-            guard small else { upload(candidate.path, candidate.cutoff, reserved: true); continue }
+            guard small else { upload(candidate.path, candidate.cutoff, reservation: reservation); continue }
             running.enter()
             uploadLaneQueue.async {
                 defer { lanes.signal(); running.leave() }
-                upload(candidate.path, candidate.cutoff, reserved: true)
+                upload(candidate.path, candidate.cutoff, reservation: reservation)
             }
         }
         running.wait()
@@ -1370,33 +1397,25 @@ public final class Engine {
     private func noteStorageChanges(_ count: Int) {
         guard tuning.changesPerMinute != nil else { return }
         let uptime = DispatchTime.now().uptimeNanoseconds
-        memory.withLock { recentChanges.append((uptime, count)) }
+        memory.withLock { recentChanges.append((UUID(), uptime, count)) }
     }
-    /// Atomically checks and reserves `count` changes in this minute's budget (`tuning.changesPerMinute`), so
-    /// concurrent upload lanes cannot overshoot the cap before workers reach `publisher.commit`.
-    private func tryConsumeChangeBudget(_ count: Int) -> Bool {
-        guard let limit = tuning.changesPerMinute else { return true }
+    /// Atomically checks and reserves `count` changes in this minute's budget (`tuning.changesPerMinute`) under a
+    /// unique token, so concurrent upload lanes cannot overshoot the cap and an unused reservation refunds only itself.
+    private func tryConsumeChangeBudget(_ count: Int) -> UUID? {
+        let token = UUID()
+        guard let limit = tuning.changesPerMinute else { return token }
         let uptime = DispatchTime.now().uptimeNanoseconds
         return memory.withLock {
             recentChanges.removeAll { uptime &- $0.at >= 60_000_000_000 }
-            guard recentChanges.reduce(0, { $0 + $1.count }) + count <= limit else { return false }
-            recentChanges.append((uptime, count))
-            return true
+            guard recentChanges.reduce(0, { $0 + $1.count }) + count <= limit else { return nil }
+            recentChanges.append((token, uptime, count))
+            return token
         }
     }
-    private func refundChangeBudget(_ count: Int) {
-        guard tuning.changesPerMinute != nil, count > 0 else { return }
+    private func refundChangeBudget(_ reservation: UUID) {
+        guard tuning.changesPerMinute != nil else { return }
         memory.withLock {
-            var left = count
-            while left > 0, let last = recentChanges.last {
-                recentChanges.removeLast()
-                if last.count > left {
-                    recentChanges.append((last.at, last.count - left))
-                    left = 0
-                } else {
-                    left -= last.count
-                }
-            }
+            recentChanges.removeAll { $0.id == reservation }
         }
     }
     /// Makes room in a full journal by uploading one part of the largest change (waiting first for an upload of it in
@@ -1426,10 +1445,10 @@ public final class Engine {
         return true
     }
     private func syncOne(_ path: String, modifiedNoLaterThan cutoff: Int64 = .max,
-                         budgeted: Bool = false, budgetReserved: Bool = false) throws {
+                         budgeted: Bool = false, budgetReservation: UUID? = nil) throws {
         assert(!lock.isHeldByCurrentThread, "Uploads must not run under the drive state lock")
         guard !Housekeeping.staysLocal(path) else {
-            if budgetReserved { refundChangeBudget(2) }
+            if let budgetReservation { refundChangeBudget(budgetReservation) }
             return
         }
         // Large changes upload in parts, and a tail written meanwhile becomes the next journal: keep going while what
@@ -1437,21 +1456,21 @@ public final class Engine {
         // a later pass, so a file that keeps changing never holds this call.
         let started = now()
         var limit = cutoff
-        var reserved = budgetReserved
-        while try uploadOnce(path, modifiedNoLaterThan: limit, budgetReserved: reserved) {
-            reserved = false
+        var reservation = budgetReservation
+        while try uploadOnce(path, modifiedNoLaterThan: limit, budgetReservation: reservation) {
+            reservation = nil
             if budgeted {
-                guard tryConsumeChangeBudget(2) else { break }
-                reserved = true
+                guard let nextToken = tryConsumeChangeBudget(2) else { break }
+                reservation = nextToken
             }
             limit = min(cutoff, started)
         }
     }
     /// One upload of `path`'s journal. True when it published and a tail left a newer journal behind.
-    private func uploadOnce(_ path: String, modifiedNoLaterThan cutoff: Int64, budgetReserved: Bool = false) throws -> Bool {
+    private func uploadOnce(_ path: String, modifiedNoLaterThan cutoff: Int64, budgetReservation: UUID? = nil) throws -> Bool {
         var continues = false
-        var unspentReservation = budgetReserved
-        defer { if unspentReservation { refundChangeBudget(2) } }
+        var unspentReservation = budgetReservation
+        defer { if let unspentReservation { refundChangeBudget(unspentReservation) } }
         let begun = memory.withLock { dropGeneration }
         try legacyUploadLock.withShared {
         let pathLock = try uploadLock(for: path)
@@ -1482,7 +1501,7 @@ public final class Engine {
                                 extents: pending.segments.map { WriteExtent(offset: $0.offset, length: $0.length, blobURL: journal.appendingPathComponent($0.blob)) })
         baselineTraffic(publisher)
         // A reserve and a commit.
-        if unspentReservation { unspentReservation = false } else { noteStorageChanges(2) }
+        if unspentReservation != nil { unspentReservation = nil } else { noteStorageChanges(2) }
         do {
             let published: FileEntry
             do { published = try publisher.commit(commit); recordTraffic(on: publisher) }
@@ -1550,13 +1569,25 @@ public final class Engine {
         }
         return continues
     }
-    /// The per-path upload lock: `<state>/uploads/<sha256(path)>.lock`. At most
-    /// 1,024 are cached; the cache drops paths that no longer have journals.
+    /// The per-path upload lock: `<state>/uploads/<sha256(path)>.lock` on POSIX (unlinked once idle), and a fixed
+    /// 256-stripe pool (`stripe-00.lock`..`stripe-ff.lock`) on Windows so NTFS open-handle delete-pending semantics
+    /// never fail concurrent opens while keeping `<state>/uploads/` strictly bounded to at most 256 lock files.
     private func uploadLock(for path: String) throws -> StateLock {
+        let digest = SHA256.hash(data: Data(path.utf8))
+        #if os(Windows)
+        let stripe = String(format: "stripe-%02x", digest.first ?? 0)
+        if let cached = memory.withLock({ pathLocks[stripe] }) { return cached }
+        let made = try StateLock(uploadLocks.appendingPathComponent(stripe + ".lock"), replaceable: false)
+        return memory.withLock {
+            if let cached = pathLocks[stripe] { return cached }
+            pathLocks[stripe] = made
+            return made
+        }
+        #else
         if let cached = memory.withLock({ pathLocks[path] }) { return cached }
         let live: Set<String>? = memory.withLock({ pathLocks.count >= 1024 })
             ? Set(try lock.withLock { () -> [Journal] in try db.all("journal") }.map(\.path)) : nil
-        let name = SHA256.hash(data: Data(path.utf8)).map { String(format: "%02x", $0) }.joined() + ".lock"
+        let name = digest.map { String(format: "%02x", $0) }.joined() + ".lock"
         let made = try StateLock(uploadLocks.appendingPathComponent(name), replaceable: true)
         return memory.withLock {
             if let cached = pathLocks[path] { return cached }
@@ -1564,6 +1595,7 @@ public final class Engine {
             if pathLocks.count < 1024 { pathLocks[path] = made }
             return made
         }
+        #endif
     }
     /// After a publication, while still holding the path lock: drop its lock file
     /// and idle record unless a newer write arrived.
@@ -1572,7 +1604,9 @@ public final class Engine {
         guard pending == nil else { return }
         pathLock.removeFileWhileHeld()
         memory.withLock {
+            #if !os(Windows)
             pathLocks[path] = nil
+            #endif
             if let written = lastWrite[path], written <= sealedAt { lastWrite[path] = nil }
         }
     }
