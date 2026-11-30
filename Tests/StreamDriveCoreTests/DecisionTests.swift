@@ -253,6 +253,7 @@ final class DecisionTests: XCTestCase {
         expectError(EINVAL, try drive.keepMine("/doc.txt", as: "a/b"))
         expectError(EINVAL, try drive.keepMine("/doc.txt", as: "doc.txt"))
         expectError(EINVAL, try drive.keepMine("/doc.txt", as: ".DS_Store"))
+        expectError(ENAMETOOLONG, try drive.keepMine("/doc.txt", as: String(repeating: "n", count: 252) + ".txt"))
         XCTAssertEqual(try drive.uploads().first?.state, "conflict", "nothing changed")
         // Noon UTC on 11 January 1970 is that date in every time zone.
         let day = Date(timeIntervalSince1970: 907_200)

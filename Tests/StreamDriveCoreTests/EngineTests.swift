@@ -1804,6 +1804,97 @@ final class EngineTests: XCTestCase {
         XCTAssertEqual(backend.commits, 4)
     }
 
+    /// A non-pressure `.sync` flush (FSKit `synchronize`) uploads small files across `tuning.uploadLanes` at once,
+    /// includes newly written and open files immediately, skips files still in retry backoff, and tries even when the
+    /// drive was marked offline.
+    func testSyncPolicyUploadsSmallFilesSideBySide() throws {
+        let drive = try sideBySideEngine(lanes: 4)
+        _ = try drive.create("/failing", directory: false)
+        _ = try drive.write("/failing", offset: 0, data: Data("fail".utf8))
+        backend.failNotDispatched = ENETDOWN
+        XCTAssertEqual(try drive.flushUploads(policy: .sync).map(\.lastErrno), [ENETDOWN])
+        XCTAssertTrue(try drive.status().offline)
+        backend.failNotDispatched = nil
+
+        let inFlight = InFlight()
+        backend.onCommitOf = { path in inFlight.enter(path); usleep(100_000); inFlight.leave() }
+        for index in 0..<8 {
+            _ = try drive.create("/small\(index)", directory: false)
+            _ = try drive.write("/small\(index)", offset: 0, data: Data("s\(index)".utf8))
+        }
+        _ = try drive.create("/large", directory: false)
+        _ = try drive.write("/large", offset: 0, data: Data(repeating: 7, count: 5 << 20))
+
+        // `.sync` does not wait for the 15 s offline probe, uploads open files at 0 s idle, and leaves `/failing` in backoff.
+        let remaining = try drive.flushUploads(policy: .sync) { $0 == "/small0" }
+        XCTAssertEqual(remaining.map(\.path), ["/failing"])
+        XCTAssertEqual(inFlight.highest, 4, ".sync fell back to single-lane uploads")
+        XCTAssertEqual(inFlight.whenLarge, 1, "a large file uploaded beside others")
+        XCTAssertFalse(try drive.status().offline)
+        XCTAssertEqual(try remoteData("small0"), Data("s0".utf8))
+        XCTAssertEqual(try remoteData("small7"), Data("s7".utf8))
+        XCTAssertEqual(try remoteData("large").count, 5 << 20)
+    }
+
+    /// When pending small files exceed one window's `changesPerMinute` budget, `.sync` paces across windows using all
+    /// upload lanes and drains every non-backoff upload cleanly without triggering 429 (`EAGAIN`).
+    func testSyncPolicyPacesAcrossChangeBudgetWithoutHittingRateLimits() throws {
+        let windowNs: UInt64 = 250_000_000
+        let drive = try sideBySideEngine(lanes: 4, changesPerMinute: 8)
+        drive.changeBudgetWindowNanoseconds = windowNs
+
+        final class RateLimiter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var seenAt: [UInt64] = []
+            private(set) var rateLimited = 0
+            let windowNs: UInt64
+            let maxCommitsPerWindow: Int
+            init(windowNs: UInt64, maxCommitsPerWindow: Int) {
+                self.windowNs = windowNs; self.maxCommitsPerWindow = maxCommitsPerWindow
+            }
+            func check() throws {
+                try lock.withLock {
+                    let now = DispatchTime.now().uptimeNanoseconds
+                    seenAt.removeAll { now &- $0 >= windowNs }
+                    if seenAt.count + 1 > maxCommitsPerWindow {
+                        rateLimited += 1
+                        throw DriveError(EAGAIN, "rate_limited", disposition: .attemptNotDispatched)
+                    }
+                    seenAt.append(now)
+                }
+            }
+        }
+
+        let limiter = RateLimiter(windowNs: windowNs, maxCommitsPerWindow: 4)
+        let inFlight = InFlight()
+        backend.onCommitOf = { path in
+            inFlight.enter(path)
+            usleep(40_000)
+            inFlight.leave()
+            try? limiter.check()
+        }
+        for index in 0..<10 {
+            _ = try drive.create("/p\(index)", directory: false)
+            _ = try drive.write("/p\(index)", offset: 0, data: Data("p\(index)".utf8))
+        }
+        XCTAssertTrue(try drive.flushUploads(policy: .sync).isEmpty, "non-backoff uploads were left pending after .sync")
+        XCTAssertEqual(inFlight.highest, 4)
+        XCTAssertEqual(limiter.rateLimited, 0, ".sync exceeded the per-window change budget")
+        XCTAssertEqual(backend.commits, 10)
+    }
+
+    /// Path components over 255 UTF-8 bytes fail with ENAMETOOLONG rather than EINVAL or creating a stuck local journal.
+    func testPathComponentOver255BytesThrowsNameTooLong() throws {
+        let drive = try cloudLikeEngine(listings: true)
+        _ = try drive.list("/")
+        let ok255 = "/" + String(repeating: "n", count: 251) + ".txt"
+        let bad256 = "/" + String(repeating: "n", count: 252) + ".txt"
+        _ = try drive.create(ok255, directory: false)
+        expectError(ENAMETOOLONG, try drive.create(bad256, directory: false))
+        expectError(ENAMETOOLONG, try drive.create(bad256, directory: true))
+        expectError(ENAMETOOLONG, try drive.move(ok255, to: bad256))
+    }
+
     // MARK: Review fixes (2026-11-29)
 
     /// A rename whose answer is lost may have happened: nothing this Mac remembered there (the destination's absence,

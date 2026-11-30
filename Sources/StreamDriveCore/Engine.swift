@@ -136,23 +136,28 @@ public struct UploadPolicy: Sendable, Equatable {
     /// `respectsBackoff`.
     public var waitsWhileOffline: Bool
     /// Small changes upload side by side (EngineTuning.uploadLanes at once), within the drive's change budget
-    /// (EngineTuning.changesPerMinute), unless the journal is under pressure. Only the background pass: an explicit
-    /// flush or sync goes one file at a time, as before.
+    /// (EngineTuning.changesPerMinute), unless the journal is under pressure. Explicit `.immediate` flushes still go
+    /// one file at a time without waiting on backoff or the per-minute budget.
     public var uploadsSideBySide: Bool
+    /// When `uploadsSideBySide` reaches `EngineTuning.changesPerMinute`, wait for older changes to leave the budget
+    /// window so a single call drains all eligible files instead of stopping early for a later timer pass.
+    public var waitsForChangeBudget: Bool
     public init(closedIdleNanoseconds: Int64, openIdleNanoseconds: Int64, pressureFraction: Double, respectsBackoff: Bool,
-                waitsWhileOffline: Bool? = nil, uploadsSideBySide: Bool = false) {
+                waitsWhileOffline: Bool? = nil, uploadsSideBySide: Bool = false, waitsForChangeBudget: Bool = false) {
         self.closedIdleNanoseconds = closedIdleNanoseconds; self.openIdleNanoseconds = openIdleNanoseconds
         self.pressureFraction = pressureFraction; self.respectsBackoff = respectsBackoff
         self.waitsWhileOffline = waitsWhileOffline ?? respectsBackoff
         self.uploadsSideBySide = uploadsSideBySide
+        self.waitsForChangeBudget = waitsForChangeBudget
     }
     public static let immediate = UploadPolicy(closedIdleNanoseconds: 0, openIdleNanoseconds: 0, pressureFraction: 0, respectsBackoff: false)
     public static let background = UploadPolicy(closedIdleNanoseconds: 2_000_000_000, openIdleNanoseconds: 30_000_000_000,
                                                pressureFraction: 0.5, respectsBackoff: true, uploadsSideBySide: true)
     /// For a volume sync (FSKit `synchronize`), which macOS also sends on its own every so often: a file whose uploads keep
-    /// failing waits for its retry instead of being sent again on every sync. Everything else is tried now, as before.
-    public static let sync = UploadPolicy(closedIdleNanoseconds: 0, openIdleNanoseconds: 0, pressureFraction: 0, respectsBackoff: true,
-                                          waitsWhileOffline: false)
+    /// failing waits for its retry instead of being sent again on every sync. Everything else uploads now, side by side
+    /// when not under journal pressure, pacing within the drive's change budget until drained.
+    public static let sync = UploadPolicy(closedIdleNanoseconds: 0, openIdleNanoseconds: 0, pressureFraction: 0.5, respectsBackoff: true,
+                                          waitsWhileOffline: false, uploadsSideBySide: true, waitsForChangeBudget: true)
 }
 
 /// When a drive whose index lives only on this Mac backs that index up into its own
@@ -505,6 +510,8 @@ public final class Engine {
     private var changesSincePrune = 0
     /// Storage changes this engine sent in the last minute (uptime, count), for `tuning.changesPerMinute`. Guarded by `memory`.
     private var recentChanges: [(id: UUID, at: UInt64, count: Int)] = []
+    /// Sliding window for `tuning.changesPerMinute`; shortened in unit tests.
+    var changeBudgetWindowNanoseconds: UInt64 = 60_000_000_000
     /// Process-monotonic floor for `now()` so backward wall-clock steps cannot move local timestamps backwards. Guarded by `memory`.
     private var lastClock: Int64 = 0
     /// Where small changes upload side by side (uploadSideBySide).
@@ -1062,8 +1069,14 @@ public final class Engine {
         touched(path)
         return wrote
     }
+    private func validateComponentLengths(_ canonical: String) throws {
+        for part in canonical.split(separator: "/") where part.utf8.count > 255 {
+            throw DriveError(ENAMETOOLONG, "File name exceeds 255 bytes")
+        }
+    }
     public func create(_ value: String, directory: Bool) throws -> FileEntry {
         let path = try canonicalPath(value)
+        try validateComponentLengths(path)
         try refuseIfReadOnly(path)
         if Housekeeping.isRefused(path) || (directory && Housekeeping.isLocalOnly(path)) {
             throw DriveError(EACCES, "macOS system folders are not stored on this drive")
@@ -1337,15 +1350,15 @@ public final class Engine {
             // After a restart only the persisted wall-clock modification time is known.
             let idle = writes[item.path].map { uptime > $0 ? Int64(clamping: uptime - $0) : 0 } ?? max(0, clock - item.modified)
             let threshold = isOpenForWriting(item.path) ? policy.openIdleNanoseconds : policy.closedIdleNanoseconds
-            // A write after this check moves `modified` past the cutoff and skips the file.
-            if idle >= threshold { eligible.append((item, item.modified)) }
+            // A write after this check moves `modified` past the cutoff and skips the file when an idle delay applies.
+            if idle >= threshold { eligible.append((item, threshold == 0 ? .max : item.modified)) }
         }
         if pressure { eligible.sort { $0.item.pendingLength > $1.item.pendingLength } }
         else { eligible.sort { $0.item.modified < $1.item.modified } }
         if policy.uploadsSideBySide, !pressure, tuning.uploadLanes > 1 || tuning.changesPerMinute != nil {
             uploadSideBySide(eligible.map {
                 ($0.item.path, $0.cutoff, max($0.item.size, $0.item.tail?.size ?? 0, $0.item.pendingLength))
-            })
+            }, waitsForChangeBudget: policy.waitsForChangeBudget, respectsBackoff: policy.respectsBackoff)
         } else {
             for candidate in eligible {
                 if isClosed { break }
@@ -1362,12 +1375,13 @@ public final class Engine {
         if remaining.contains(where: { $0.lastErrno == EROFS }) { _ = try? ownedElsewhere(refresh: true) }
         return remaining
     }
-    /// A background pass on storage that takes several uploads at once: changes up to `smallUploadBytes` upload up to
-    /// `tuning.uploadLanes` at a time, oldest first; a larger one goes alone once those before it are done. The pass
-    /// stops starting uploads when this Mac's change budget for the minute is spent or storage asks it to slow down
-    /// (EAGAIN: `rate_limited`, `too_many_uploads`); the next pass, a second later, goes on. Each file keeps its own
-    /// retry backoff, as before.
-    private func uploadSideBySide(_ eligible: [(path: String, cutoff: Int64, length: Int64)]) {
+    /// Uploads a pass's changes side by side: changes up to `smallUploadBytes` upload up to `tuning.uploadLanes` at a
+    /// time, oldest first; a larger one goes alone once those before it are done. Background passes stop starting uploads
+    /// when this Mac's change budget for the minute is spent; `.sync` passes (`waitsForChangeBudget`) pace across the
+    /// window so all non-backoff files drain without hitting 429s. Both stop when storage asks to slow down (EAGAIN:
+    /// `rate_limited`, `too_many_uploads`). Each file keeps its own retry backoff, as before.
+    private func uploadSideBySide(_ eligible: [(path: String, cutoff: Int64, length: Int64)],
+                                  waitsForChangeBudget: Bool = false, respectsBackoff: Bool = true) {
         final class SlowDown: @unchecked Sendable {
             private let lock = NSLock(); private var asked = false
             func ask() { lock.withLock { asked = true } }
@@ -1375,14 +1389,19 @@ public final class Engine {
         }
         let lanes = DispatchSemaphore(value: max(1, tuning.uploadLanes)), running = DispatchGroup(), slowDown = SlowDown()
         func upload(_ path: String, _ cutoff: Int64, reservation: UUID) {
-            do { try syncOne(path, modifiedNoLaterThan: cutoff, budgeted: true, budgetReservation: reservation) }
-            catch let error as DriveError where error.code == EAGAIN { slowDown.ask() }
-            catch {}
+            do {
+                try syncOne(path, modifiedNoLaterThan: cutoff, budgeted: true,
+                            waitsForChangeBudget: waitsForChangeBudget, shouldStopWaiting: { slowDown.wasAsked },
+                            budgetReservation: reservation)
+            } catch let error as DriveError where error.code == EAGAIN && respectsBackoff {
+                slowDown.ask()
+            } catch {}
         }
         for candidate in eligible {
             let small = candidate.length <= Self.smallUploadBytes
             if small { lanes.wait() } else { running.wait() }
-            guard !isClosed, !slowDown.wasAsked, let reservation = tryConsumeChangeBudget(2) else {
+            guard !isClosed, !slowDown.wasAsked,
+                  let reservation = reserveChangeBudget(2, wait: waitsForChangeBudget, shouldStop: { slowDown.wasAsked }) else {
                 if small { lanes.signal() }
                 break
             }
@@ -1396,28 +1415,63 @@ public final class Engine {
         running.wait()
     }
     /// Counts `count` changes sent to storage now against `tuning.changesPerMinute`.
-    private func noteStorageChanges(_ count: Int) {
-        guard tuning.changesPerMinute != nil else { return }
-        let uptime = DispatchTime.now().uptimeNanoseconds
-        memory.withLock { recentChanges.append((UUID(), uptime, count)) }
+    @discardableResult
+    private func noteStorageChanges(_ count: Int) -> UUID {
+        let id = UUID()
+        guard tuning.changesPerMinute != nil else { return id }
+        let uptime = DispatchTime.now().uptimeNanoseconds, window = changeBudgetWindowNanoseconds
+        memory.withLock {
+            recentChanges.removeAll { uptime &- $0.at >= window }
+            recentChanges.append((id, uptime, count))
+        }
+        return id
     }
     /// Atomically checks and reserves `count` changes in this minute's budget (`tuning.changesPerMinute`) under a
     /// unique token, so concurrent upload lanes cannot overshoot the cap and an unused reservation refunds only itself.
-    private func tryConsumeChangeBudget(_ count: Int) -> UUID? {
+    /// When `wait` is true, paces until older changes leave the window unless the engine closes or `shouldStop` fires.
+    private func reserveChangeBudget(_ count: Int, wait: Bool = false, shouldStop: () -> Bool = { false }) -> UUID? {
         let token = UUID()
         guard let limit = tuning.changesPerMinute else { return token }
-        let uptime = DispatchTime.now().uptimeNanoseconds
-        return memory.withLock {
-            recentChanges.removeAll { uptime &- $0.at >= 60_000_000_000 }
-            guard recentChanges.reduce(0, { $0 + $1.count }) + count <= limit else { return nil }
-            recentChanges.append((token, uptime, count))
-            return token
+        guard count <= limit else { return nil }
+        let window = changeBudgetWindowNanoseconds
+        while !isClosed && !shouldStop() {
+            let uptime = DispatchTime.now().uptimeNanoseconds
+            let delay: UInt64? = memory.withLock {
+                recentChanges.removeAll { uptime &- $0.at >= window }
+                let used = recentChanges.reduce(0) { $0 + $1.count }
+                if used + count <= limit {
+                    recentChanges.append((token, uptime, count))
+                    return nil
+                }
+                guard wait else { return 0 }
+                var needed = used + count - limit
+                var releaseAt = uptime
+                for entry in recentChanges.sorted(by: { $0.at < $1.at }) {
+                    releaseAt = entry.at &+ window
+                    needed -= entry.count
+                    if needed <= 0 { break }
+                }
+                return releaseAt > uptime ? releaseAt &- uptime : 1_000_000
+            }
+            guard let remaining = delay else { return token }
+            guard wait, remaining > 0 else { return nil }
+            Thread.sleep(forTimeInterval: Double(min(remaining, 50_000_000)) / 1_000_000_000)
         }
+        return nil
     }
     private func refundChangeBudget(_ reservation: UUID) {
         guard tuning.changesPerMinute != nil else { return }
         memory.withLock {
             recentChanges.removeAll { $0.id == reservation }
+        }
+    }
+    private func refreshChangeBudgetTimestamp(_ reservation: UUID) {
+        guard tuning.changesPerMinute != nil else { return }
+        let uptime = DispatchTime.now().uptimeNanoseconds
+        memory.withLock {
+            if let index = recentChanges.firstIndex(where: { $0.id == reservation }) {
+                recentChanges[index].at = uptime
+            }
         }
     }
     /// Makes room in a full journal by uploading one part of the largest change (waiting first for an upload of it in
@@ -1447,7 +1501,8 @@ public final class Engine {
         return true
     }
     private func syncOne(_ path: String, modifiedNoLaterThan cutoff: Int64 = .max,
-                         budgeted: Bool = false, budgetReservation: UUID? = nil) throws {
+                         budgeted: Bool = false, waitsForChangeBudget: Bool = false,
+                         shouldStopWaiting: () -> Bool = { false }, budgetReservation: UUID? = nil) throws {
         assert(!lock.isHeldByCurrentThread, "Uploads must not run under the drive state lock")
         guard !Housekeeping.staysLocal(path) else {
             if let budgetReservation { refundChangeBudget(budgetReservation) }
@@ -1462,7 +1517,7 @@ public final class Engine {
         while try uploadOnce(path, modifiedNoLaterThan: limit, budgetReservation: reservation) {
             reservation = nil
             if budgeted {
-                guard let nextToken = tryConsumeChangeBudget(2) else { break }
+                guard let nextToken = reserveChangeBudget(2, wait: waitsForChangeBudget, shouldStop: shouldStopWaiting) else { break }
                 reservation = nextToken
             }
             limit = min(cutoff, started)
@@ -1472,7 +1527,11 @@ public final class Engine {
     private func uploadOnce(_ path: String, modifiedNoLaterThan cutoff: Int64, budgetReservation: UUID? = nil) throws -> Bool {
         var continues = false
         var unspentReservation = budgetReservation
-        defer { if let unspentReservation { refundChangeBudget(unspentReservation) } }
+        var spentReservation: UUID?
+        defer {
+            if let unspentReservation { refundChangeBudget(unspentReservation) }
+            if let spentReservation { refreshChangeBudgetTimestamp(spentReservation) }
+        }
         let begun = memory.withLock { dropGeneration }
         try legacyUploadLock.withShared {
         let pathLock = try uploadLock(for: path)
@@ -1503,7 +1562,12 @@ public final class Engine {
                                 extents: pending.segments.map { WriteExtent(offset: $0.offset, length: $0.length, blobURL: journal.appendingPathComponent($0.blob)) })
         baselineTraffic(publisher)
         // A reserve and a commit.
-        if unspentReservation != nil { unspentReservation = nil } else { noteStorageChanges(2) }
+        if let reserved = unspentReservation {
+            unspentReservation = nil
+            spentReservation = reserved
+        } else {
+            spentReservation = noteStorageChanges(2)
+        }
         do {
             let published: FileEntry
             do { published = try publisher.commit(commit); recordTraffic(on: publisher) }
@@ -1644,6 +1708,7 @@ public final class Engine {
     }
     public func move(_ source: String, to destination: String) throws {
         let from = try canonicalPath(source), to = try canonicalPath(destination)
+        try validateComponentLengths(to)
         try refuseIfReadOnly(from)
         if Housekeeping.isRefused(from) { throw DriveError(ENOENT, "No such file") }
         if Housekeeping.isRefused(to) { throw DriveError(EACCES, "macOS system folders are not stored on this drive") }
@@ -2200,8 +2265,11 @@ public final class Engine {
     @discardableResult
     public func keepMine(_ value: String, as name: String) throws -> FileEntry {
         let path = try canonicalPath(value)
-        guard !name.isEmpty, name != ".", name != "..", !name.contains("/"), !name.contains("\0"), name.utf8.count <= 255 else {
+        guard !name.isEmpty, name != ".", name != "..", !name.contains("/"), !name.contains("\0") else {
             throw DriveError(EINVAL, "Choose a name without slashes, up to 255 bytes")
+        }
+        guard name.utf8.count <= 255 else {
+            throw DriveError(ENAMETOOLONG, "Choose a name of at most 255 bytes")
         }
         let target = try canonicalPath((parent(path) == "/" ? "" : parent(path)) + "/" + name)
         guard target != path, !Housekeeping.staysLocal(target) else { throw DriveError(EINVAL, "Choose another name for your copy") }

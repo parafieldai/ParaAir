@@ -247,8 +247,11 @@ final class StreamDriveVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWrite
     }
     private func child(_ name: FSFileName, in directory: FSItem) throws -> String {
         guard let name = name.string, !name.isEmpty, name != ".", name != "..",
-              !name.contains("/"), !name.contains("\0"), name.utf8.count <= 255 else {
+              !name.contains("/"), !name.contains("\0") else {
             throw POSIXError(.EINVAL)
+        }
+        guard name.utf8.count <= 255 else {
+            throw POSIXError(.ENAMETOOLONG)
         }
         let parent = try path(directory)
         return try canonicalPath((parent == "/" ? "" : parent) + "/" + name)
