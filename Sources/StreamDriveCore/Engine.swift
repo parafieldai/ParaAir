@@ -1419,9 +1419,10 @@ public final class Engine {
     private func noteStorageChanges(_ count: Int, inFlight: Bool = false) -> UUID {
         let id = UUID()
         guard tuning.changesPerMinute != nil else { return id }
-        let uptime = DispatchTime.now().uptimeNanoseconds, window = changeBudgetWindowNanoseconds
+        let window = changeBudgetWindowNanoseconds
         memory.withLock {
-            recentChanges.removeAll { !$0.inFlight && uptime &- $0.at >= window }
+            let uptime = DispatchTime.now().uptimeNanoseconds
+            recentChanges.removeAll { !$0.inFlight && $0.at <= uptime && uptime - $0.at >= window }
             recentChanges.append((id, uptime, count, inFlight))
         }
         return id
@@ -1436,9 +1437,9 @@ public final class Engine {
         guard count <= limit else { return nil }
         let window = changeBudgetWindowNanoseconds
         while !isClosed && !shouldStop() {
-            let uptime = DispatchTime.now().uptimeNanoseconds
             let delay: UInt64? = memory.withLock {
-                recentChanges.removeAll { !$0.inFlight && uptime &- $0.at >= window }
+                let uptime = DispatchTime.now().uptimeNanoseconds
+                recentChanges.removeAll { !$0.inFlight && $0.at <= uptime && uptime - $0.at >= window }
                 let used = recentChanges.reduce(0) { $0 + $1.count }
                 if used + count <= limit {
                     recentChanges.append((token, uptime, count, true))
@@ -1453,7 +1454,7 @@ public final class Engine {
                     if needed <= 0 { break }
                 }
                 if needed > 0 { return 10_000_000 }
-                return releaseAt > uptime ? releaseAt &- uptime : 1_000_000
+                return releaseAt > uptime ? releaseAt - uptime : 1_000_000
             }
             guard let remaining = delay else { return token }
             guard wait, remaining > 0 else { return nil }
@@ -1469,8 +1470,8 @@ public final class Engine {
     }
     private func finishChangeBudgetReservation(_ reservation: UUID, count: Int = 2) {
         guard tuning.changesPerMinute != nil else { return }
-        let uptime = DispatchTime.now().uptimeNanoseconds
         memory.withLock {
+            let uptime = DispatchTime.now().uptimeNanoseconds
             if let index = recentChanges.firstIndex(where: { $0.id == reservation }) {
                 recentChanges[index].at = uptime
                 recentChanges[index].inFlight = false
