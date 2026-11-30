@@ -509,7 +509,7 @@ public final class Engine {
     /// Namespace changes noted since the last pruning of old notes (noteNamespaceChange). Under the state lock.
     private var changesSincePrune = 0
     /// Storage changes this engine sent in the last minute (uptime, count), for `tuning.changesPerMinute`. Guarded by `memory`.
-    private var recentChanges: [(id: UUID, at: UInt64, count: Int)] = []
+    private var recentChanges: [(id: UUID, at: UInt64, count: Int, inFlight: Bool)] = []
     /// Sliding window for `tuning.changesPerMinute`; shortened in unit tests.
     var changeBudgetWindowNanoseconds: UInt64 = 60_000_000_000
     /// Process-monotonic floor for `now()` so backward wall-clock steps cannot move local timestamps backwards. Guarded by `memory`.
@@ -1416,18 +1416,19 @@ public final class Engine {
     }
     /// Counts `count` changes sent to storage now against `tuning.changesPerMinute`.
     @discardableResult
-    private func noteStorageChanges(_ count: Int) -> UUID {
+    private func noteStorageChanges(_ count: Int, inFlight: Bool = false) -> UUID {
         let id = UUID()
         guard tuning.changesPerMinute != nil else { return id }
         let uptime = DispatchTime.now().uptimeNanoseconds, window = changeBudgetWindowNanoseconds
         memory.withLock {
-            recentChanges.removeAll { uptime &- $0.at >= window }
-            recentChanges.append((id, uptime, count))
+            recentChanges.removeAll { !$0.inFlight && uptime &- $0.at >= window }
+            recentChanges.append((id, uptime, count, inFlight))
         }
         return id
     }
     /// Atomically checks and reserves `count` changes in this minute's budget (`tuning.changesPerMinute`) under a
     /// unique token, so concurrent upload lanes cannot overshoot the cap and an unused reservation refunds only itself.
+    /// In-flight reservations are never pruned until completed (`finishChangeBudgetReservation`) or refunded.
     /// When `wait` is true, paces until older changes leave the window unless the engine closes or `shouldStop` fires.
     private func reserveChangeBudget(_ count: Int, wait: Bool = false, shouldStop: () -> Bool = { false }) -> UUID? {
         let token = UUID()
@@ -1437,20 +1438,21 @@ public final class Engine {
         while !isClosed && !shouldStop() {
             let uptime = DispatchTime.now().uptimeNanoseconds
             let delay: UInt64? = memory.withLock {
-                recentChanges.removeAll { uptime &- $0.at >= window }
+                recentChanges.removeAll { !$0.inFlight && uptime &- $0.at >= window }
                 let used = recentChanges.reduce(0) { $0 + $1.count }
                 if used + count <= limit {
-                    recentChanges.append((token, uptime, count))
+                    recentChanges.append((token, uptime, count, true))
                     return nil
                 }
                 guard wait else { return 0 }
                 var needed = used + count - limit
                 var releaseAt = uptime
-                for entry in recentChanges.sorted(by: { $0.at < $1.at }) {
+                for entry in recentChanges.filter({ !$0.inFlight }).sorted(by: { $0.at < $1.at }) {
                     releaseAt = entry.at &+ window
                     needed -= entry.count
                     if needed <= 0 { break }
                 }
+                if needed > 0 { return 10_000_000 }
                 return releaseAt > uptime ? releaseAt &- uptime : 1_000_000
             }
             guard let remaining = delay else { return token }
@@ -1465,12 +1467,15 @@ public final class Engine {
             recentChanges.removeAll { $0.id == reservation }
         }
     }
-    private func refreshChangeBudgetTimestamp(_ reservation: UUID) {
+    private func finishChangeBudgetReservation(_ reservation: UUID, count: Int = 2) {
         guard tuning.changesPerMinute != nil else { return }
         let uptime = DispatchTime.now().uptimeNanoseconds
         memory.withLock {
             if let index = recentChanges.firstIndex(where: { $0.id == reservation }) {
                 recentChanges[index].at = uptime
+                recentChanges[index].inFlight = false
+            } else {
+                recentChanges.append((reservation, uptime, count, false))
             }
         }
     }
@@ -1516,11 +1521,16 @@ public final class Engine {
         var reservation = budgetReservation
         while try uploadOnce(path, modifiedNoLaterThan: limit, budgetReservation: reservation) {
             reservation = nil
+            limit = min(cutoff, started)
+            let hasEligibleTail = try lock.withLock {
+                guard let next: Journal = try db.get("journal", path) else { return false }
+                return next.state != "conflict" && (next.sealed || next.modified <= limit)
+            }
+            guard hasEligibleTail else { break }
             if budgeted {
                 guard let nextToken = reserveChangeBudget(2, wait: waitsForChangeBudget, shouldStop: shouldStopWaiting) else { break }
                 reservation = nextToken
             }
-            limit = min(cutoff, started)
         }
     }
     /// One upload of `path`'s journal. True when it published and a tail left a newer journal behind.
@@ -1530,7 +1540,7 @@ public final class Engine {
         var spentReservation: UUID?
         defer {
             if let unspentReservation { refundChangeBudget(unspentReservation) }
-            if let spentReservation { refreshChangeBudgetTimestamp(spentReservation) }
+            if let spentReservation { finishChangeBudgetReservation(spentReservation) }
         }
         let begun = memory.withLock { dropGeneration }
         try legacyUploadLock.withShared {
@@ -1566,7 +1576,7 @@ public final class Engine {
             unspentReservation = nil
             spentReservation = reserved
         } else {
-            spentReservation = noteStorageChanges(2)
+            spentReservation = noteStorageChanges(2, inFlight: true)
         }
         do {
             let published: FileEntry

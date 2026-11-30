@@ -1895,6 +1895,58 @@ final class EngineTests: XCTestCase {
         expectError(ENAMETOOLONG, try drive.move(ok255, to: bad256))
     }
 
+    /// An upload running longer than `changeBudgetWindowNanoseconds` keeps its reservation pinned while in flight and
+    /// starts its rolling expiry window only when the commit completes.
+    func testLongInFlightUploadRetainsBudgetReservationUntilCompletion() throws {
+        let drive = try sideBySideEngine(lanes: 2, changesPerMinute: 2)
+        drive.changeBudgetWindowNanoseconds = 80_000_000 // 80 ms
+        _ = try drive.create("/slow", directory: false)
+        _ = try drive.write("/slow", offset: 0, data: Data("slow".utf8))
+        _ = try drive.create("/after", directory: false)
+        _ = try drive.write("/after", offset: 0, data: Data("after".utf8))
+
+        backend.onCommitOf = { path in
+            if path == "/slow" { usleep(150_000) } // 150 ms > 80 ms window
+        }
+        // Background pass (non-waiting): `/slow` consumes the 2-change budget and runs 150 ms; `/after` stops for budget.
+        var firstOnce = true
+        let origHook = backend.onCommitOf
+        backend.onCommitOf = { path in
+            origHook?(path)
+            if path == "/slow", firstOnce { firstOnce = false }
+        }
+        let rem1 = try drive.flushUploads(policy: backgroundNow)
+        XCTAssertEqual(rem1.map(\.path), ["/after"])
+        // Immediately after `/slow` finishes, its 80 ms window has JUST started (not expired during the 150 ms upload),
+        // so an immediate second non-waiting background pass still sees the budget full!
+        let rem2 = try drive.flushUploads(policy: backgroundNow)
+        XCTAssertEqual(rem2.map(\.path), ["/after"], "in-flight reservation was pruned before completion")
+        usleep(100_000)
+        XCTAssertTrue(try drive.flushUploads(policy: backgroundNow).isEmpty)
+    }
+
+    /// When a concurrent write arrives during `.sync` after `syncOne` began, `.sync` skips that newer tail immediately
+    /// without sleeping on `reserveChangeBudget` for another budget window.
+    func testSyncPolicySkipsPostStartConcurrentTailWithoutWaitingForBudget() throws {
+        let drive = try sideBySideEngine(lanes: 1, changesPerMinute: 2)
+        drive.changeBudgetWindowNanoseconds = 5_000_000_000 // 5 s window — waiting on it would take ~5 s!
+        _ = try drive.create("/active", directory: false)
+        _ = try drive.write("/active", offset: 0, data: Data("v1".utf8))
+
+        var wroteConcurrently = false
+        backend.onCommitOf = { path in
+            if path == "/active", !wroteConcurrently {
+                wroteConcurrently = true
+                _ = try? drive.write("/active", offset: 2, data: Data("-tail".utf8))
+            }
+        }
+        let t0 = DispatchTime.now().uptimeNanoseconds
+        let rem = try drive.flushUploads(policy: .sync)
+        let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds &- t0) / 1_000_000
+        XCTAssertEqual(rem.map(\.path), ["/active"], "post-start concurrent tail remains for next pass")
+        XCTAssertLessThan(elapsedMs, 1500, ".sync unnecessarily waited on the 5 s change budget for an ineligible tail")
+    }
+
     // MARK: Review fixes (2026-11-29)
 
     /// A rename whose answer is lost may have happened: nothing this Mac remembered there (the destination's absence,
