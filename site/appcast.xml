@@ -7,6 +7,22 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <description>ParaAir updates</description>
     <language>en</language>
     <item>
+      <title>ParaAir 0.1.0 alpha 16</title>
+      <pubDate>Mon, 30 Nov 2026 01:29:57 GMT</pubDate>
+      <sparkle:version>113</sparkle:version>
+      <sparkle:shortVersionString>0.1.0</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>15.6</sparkle:minimumSystemVersion>
+      <sparkle:fullReleaseNotesLink>https://github.com/parafieldai/ParaAir/releases/tag/v0.1.0-alpha.16</sparkle:fullReleaseNotesLink>
+      <description><![CDATA[<ul>
+<li><strong>macOS 15.6 or later:</strong> ParaAir now runs on Apple Silicon Macs from macOS 15.6 Sequoia onward, in addition to macOS 26. Because the file system extension gained macOS 15 support, macOS may turn <strong>ParaAir file system</strong> off once after this update: if ParaAir asks, switch it back on in System Settings &gt; General &gt; Login Items &amp; Extensions &gt; File System Extensions.</li>
+<li><strong>Free trial during setup:</strong> Signing in with a new ParaAir Cloud account now offers your 7-day free trial right in setup instead of mounting an empty 0-byte drive first.</li>
+<li><strong>Faster creates, renames, and small-file uploads:</strong> Folder changes no longer hold the local state lock across network requests, recent lookups and listings are cached safely across processes, and small files upload up to four at a time in the background.</li>
+<li><strong>ParaAir for Windows (alpha):</strong> Adds the native Windows system tray app (<code>ParaAir.exe</code>) and WinFsp 2.2 streaming drive installer alongside the Mac app.</li>
+</ul>
+]]></description>
+      <enclosure url="https://github.com/parafieldai/ParaAir/releases/download/v0.1.0-alpha.16/ParaAir-0.1.0-alpha.16.zip" length="50622299" type="application/octet-stream" sparkle:edSignature="7ABF1rv172Cf4lxIErCCXxDaz2AYcZrRrwBPMRxG9GOCYWyjs1yU/BnmBUvLdD9TObYnDNxhcvFVZYkSILgmBw=="/>
+    </item>
+    <item>
       <title>ParaAir 0.1.0 alpha 15</title>
       <pubDate>Sun, 29 Nov 2026 07:49:36 GMT</pubDate>
       <sparkle:version>96</sparkle:version>
@@ -202,6 +218,6 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
   </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: 6MDHoyZ61FdRjsLurU0Np3hid+ZVTiu5H0V9h526b0akNt+qjd5oLGqJowdTkvosRmBdePwhNjropp7bwWrfDQ==
-length: 15999
+edSignature: dmswJaRlSG612hDA5QPMLulhJ0+BkcS3ljrsax5p4Xhwf/WeWvVJw4YM5xx+jNahisTRPiFlmb8eH8Y6M1k/Bw==
+length: 17853
 -->
