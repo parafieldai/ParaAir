@@ -1,23 +1,39 @@
 # ParaAir
 
-Last updated: 2026-11-26
+Last updated: 2026-12-01
 
-A development implementation of a CLI-first streaming drive for macOS 26+, with cloud object storage as the primary deployment and self-hosted NAS storage as an optional backend. A Swift FSKit extension presents the filesystem to Finder. A pinned JuiceFS engine supplies managed metadata and object storage. Reads fetch touched blocks, writes first enter a durable local journal, and explicit pinning downloads offline content.
+**Cloud storage as a real local drive on macOS and Windows — open 100 GB videos, project folders, and datasets in Finder or File Explorer without downloading them first.**
 
-**ParaAir now opens in Finder and appears in Favorites and Locations at `/Volumes/ParaAir` on this Mac.** The October 9 fix supplies the mandatory FSKit flags/access-time attributes; native mounting, bookmark resolution, directory listing and a real sidebar click pass with the existing R2 connection. The native API is the default on macOS 27+ with its entitlement; macOS 26 retains the helper route. Local tests, the bounded R2 backend test and earlier mounted range reads pass. This is a development alpha; other cloud/NAS backends, media applications and a notarized clean-Mac installation remain unvalidated. Remaining release gates are listed under [Acceptance matrix and remaining gates](#acceptance-matrix-and-remaining-gates).
+- **Website & downloads:** [paraair.parafield.ai](https://paraair.parafield.ai) · [Latest GitHub Release](https://github.com/parafieldai/ParaAir/releases/latest)
+- **macOS (`15.6 Sequoia` and later, Apple Silicon):** Native user-space Apple **FSKit** file system extension (no kernel extension, no macFUSE) + menu-bar app, signed with Developer ID and notarized by Apple.
+- **Windows (`Windows 10 / 11 x64`):** Native Win32 system-tray app (`ParaAir.exe`), `paraair-winfsp` / `paraair-cli` tools, and WiX MSI installer built on [WinFsp 2.2](https://github.com/winfsp/winfsp/releases/tag/v2.2).
+- **Two storage modes:**
+  1. **Bring your own bucket (Free, Apache-2.0):** Connect Cloudflare R2, Backblaze B2, Amazon S3, or any HTTPS S3-compatible NAS directly from your Mac using [JuiceFS](https://github.com/juicedata/juicefs)'s open format. Your files and credentials never pass through Parafield's servers.
+  2. **ParaAir Cloud ([cloud.parafield.ai](https://cloud.parafield.ai)):** Managed zero-setup streaming drive on macOS and Windows ($10/month or $100/year for 1 TB, starting with a 7-day free trial) with multi-device sync, WebSocket push change feeds, 30–90 day version history, conflict copies, folder permissions, and folder-scoped agent service credentials.
+- **Zero telemetry:** Neither the app nor the website includes analytics, advertising trackers, or AI content scanning. Licensed under [Apache License 2.0](LICENSE) (see [NOTICE](NOTICE) and [Windows third-party notices](windows/THIRD-PARTY-NOTICES-WINDOWS.md)).
 
-ParaAir Cloud, a hosted subscription that removes provider accounts and bucket setup, has a beta client in this repository; its service lives in a private repository and runs, invite-only, at `cloud.parafield.ai`. See [ParaAir Cloud (beta) client](#paraair-cloud-beta-client). The early-access page in [`site/`](site/) is published at [paraair.parafield.ai](https://paraair.parafield.ai/).
+---
 
-ParaAir is licensed under the [Apache License 2.0](LICENSE); see [NOTICE](NOTICE).
+## Install
 
-The canonical project directory, Swift package and generated Xcode project are named **ParaAir**. The old workspace path `streamdrive` is a compatibility symlink so existing development metadata, library paths and app registration continue to resolve. Bundle IDs, shared Keychain groups and storage formats retain their existing identities to preserve access. This directory is a standalone Git repository connected to the private [parafieldai/ParaAir](https://github.com/parafieldai/ParaAir) repository. The remote is created and configured; local source has not yet been committed or pushed.
+### macOS (Apple Silicon, macOS 15.6 or later)
+1. Download the notarized `.dmg` from [paraair.parafield.ai](https://paraair.parafield.ai) or [GitHub Releases](https://github.com/parafieldai/ParaAir/releases/latest) and open **ParaAir**.
+2. Click **Open System Settings** in ParaAir and switch on **ParaAir file system** under **System Settings → General → Login Items & Extensions → By Category → File System Extensions**.
+3. Sign in to **ParaAir Cloud** (passwordless 8-digit email code) or choose **Connections…** to link your own Cloudflare R2, Backblaze B2, or S3 bucket.
+
+### Windows 10 / 11 (x64)
+1. Install **[WinFsp 2.2](https://github.com/winfsp/winfsp/releases/tag/v2.2)** (`winfsp-2.2.26323.msi`, default options).
+2. Run the `ParaAir-<version>-windows-x64.msi` installer (or extract the portable `.zip`) from [paraair.parafield.ai](https://paraair.parafield.ai) and open **ParaAir** from the Start Menu.
+3. Click **Sign in to ParaAir Cloud**, choose your drive and drive letter (`P:`, `Q:`, …), and click **Connect Drive** to open your streaming drive in File Explorer.
+
+---
 
 ## Build and local validation
 
-Requirements: Apple Silicon Mac, macOS 26 or later (on macOS 26 the drive opens in Finder after a one-time OK for ParaAir's `/Volumes` helper in Login Items & Extensions; see `macOS/README.md`), Xcode with the macOS SDK, Swift, Go and XcodeGen. The native script pins and verifies JuiceFS source and privately obtains its required Go toolchain. No package, driver, app or filesystem extension is installed by these scripts. Builds require 100 GiB free under this workspace's disk policy.
+### macOS build
+Requirements: Apple Silicon Mac, Xcode with the macOS SDK, Swift 6+, Go 1.25+, and XcodeGen (`brew install xcodegen`). Builds require 100 GiB free disk space under this workspace's disk policy.
 
 ```sh
-cd /Users/user/Documents/Automation-agents/ParaAir
 scripts/build-juicefs.sh --test
 CLANG_MODULE_CACHE_PATH="$PWD/.build/module-cache" \
 SWIFTPM_MODULECACHE_OVERRIDE="$PWD/.build/module-cache" \
@@ -26,112 +42,35 @@ swift test --cache-path .build/pm-cache --disable-sandbox
 scripts/build-app.sh
 ```
 
-The app is `.build/xcode/Build/Products/Release/ParaAir.app`, with its CLI helper at `Contents/Helpers/paraair`. The standalone CLI path is printed by `swift build --show-bin-path`; this Xcode-backed Swift toolchain uses `.build/out/Products/Debug/paraair`. `scripts/acceptance.sh` exercises the built CLI on a disposable local-directory fixture. Swift native tests additionally exercise the **real JuiceFS library with SQLite metadata and local object storage**, not just that fixture adapter. Code modules, environment variables, native-library names and the existing `StreamDrive` state directory retain their compatibility identities.
+The built app is `.build/xcode/Build/Products/Release/ParaAir.app`, with its CLI helper at `Contents/Helpers/ParaAirCLI.app/Contents/MacOS/paraair`. On macOS 26+, ParaAir mounts directly as an FSKit `FSGenericURLResource` (or via its Login Items helper where needed); on macOS 15.6–15.x Sequoia, ParaAir attaches a lightweight 1 MiB stand-in raw disk image probed by Disk Arbitration so `StreamDriveFS.appex` serves the volume without macFUSE.
 
-## App setup and Finder
+### Windows build
+Requirements: Windows 10/11 (x64 or ARM64), Swift 6.4+ toolchain for Windows, WinFsp 2.2 SDK (`Developer` feature enabled), and optional WiX v4/v5 CLI (`dotnet tool install --global wix`) for MSI packaging:
 
-The product uses Glide, confirmed by the user on October 9: an abstract flight mark made only from polygons in charcoal, warm white and muted green, with a matching monochrome menu-bar mark. [Artwork, build pipeline and previous provenance](macOS/Resources/Branding.md).
-
-**Drive appearance…** changes the visible Finder name and chooses a local custom PNG/JPEG/HEIC/TIFF image, or restores the default polygon product icon. Names with spaces and Unicode are supported; the stable profile/storage identity is retained. The new name appears in the sidebar immediately and becomes the volume name on the next mount. The signed build's name change was verified in Finder and restored to ParaAir. The default/custom icon is visible in ParaAir, but Finder currently keeps its generic document sidebar icon on this mount; supplying an IconRef through the deprecated Favorites API did not change it. Custom image files are resized to 256 pixels and saved in local state, with no icon upload to the bucket.
-
-Open ParaAir and follow its four setup steps, one action each: turn ParaAir on in System Settings, add storage, create the drive, open it in Finder.
-
-- **Turning ParaAir on comes first.** It's the only step outside ParaAir, and nothing else depends on it.
-  - **Open System Settings** opens the File System Extensions list: FSKit's own call on macOS 27, then the `x-apple.systempreferences:com.apple.ExtensionsPreferences?extensionPointIdentifier=com.apple.fskit.fsmodule` link, which opens the list with ParaAir's switch on macOS 26 too (tested on 26.6.2). Only if that link doesn't open does it fall back to Login Items & Extensions, where the person chooses **By Category → File System Extensions**. On macOS 26 an in-app (Sparkle) update turns the switch off again, a macOS 26 FSKit issue that macOS 27 doesn't have, so after an update this is one click and the switch.
-  - The step shows a screenshot of that list with **ParaAir file system** switched on (`macOS/Resources/ExtensionSwitch.png`, taken on macOS 27).
-  - The switch under **ParaAir Extensions → FSKit Modules** records a choice but never turns the extension on (macOS 27.2, see `docs/ci-cd.md`), so both the app and the CLI warn against it by that name.
-  - Keep the extension's Info.plist unchanged between releases: a changed one makes macOS switch the extension off again, while code-only updates keep it on.
-  - After opening System Settings, ParaAir checks every 2 seconds for 5 minutes, and again whenever it comes to the front while the switch is off, and moves to the next step by itself. A drive that was waiting mounts.
-  - If the person comes back with the switch still off, or chooses **Check Again** while it is still off, it says **That switch didn’t save** and points at the By Category list.
-- **Other copies.** ParaAir forgets LaunchServices records of copies that no longer exist. Copies that still exist (a download or a backup) are listed with **Show in Finder**, because macOS can turn on the wrong copy's extension.
-- **Mounting.** The app includes the mount helper and attempts to mount the new drive. **Mount when ParaAir opens**, enabled by default, controls mounting the saved drive on later app launches. macOS requires the extension approval; creating a connection does not bypass it.
-- **For other apps.** `paraair setup-status` reports the same states, plus `extension.otherCopies`. `paraair extension-settings [--wait SECONDS]` opens the same list and can wait until ParaAir is switched on; it exits 13 `extension_disabled` if the wait runs out.
-
-**Install defaults.** Opened from the disk image or a quarantined download (which macOS runs from a translocated read-only path), ParaAir copies itself to `/Applications/ParaAir.app`, or `~/Applications` when `/Applications` isn't writable, clears the download quarantine on the copy, opens the copy and quits. This runs before renewal or the extension check. A newer copy, or the same version already open, at the destination is opened instead; an older copy is swapped out in one step (`renamex_np` with `RENAME_SWAP`, as Sparkle does) and goes to the Trash. The file system extension never disappears from disk during the swap, so macOS keeps it switched on; removing the old copy first made macOS switch it off. When that older copy is open, ParaAir asks "ParaAir <old> is open. Quit it and install <new>?" (**Install** or **Not Now**), asks it to quit and waits up to 10 seconds, never forcing it; a copy that stays open is left alone with instructions to quit it from its menu. Any other location, including developer builds under `.build`, never moves; a failed move shows an alert with **Show in Finder**. The first launch from an Applications folder registers ParaAir once as a login item (`SMAppService.mainApp`, recorded as `loginItemDefaultApplied`). **Open ParaAir at login**, beside **Connect the drive when ParaAir opens**, shows the live status, and turning it off is never undone. Decisions log to `subsystem == "dev.streamdrive.app" AND category == "install"`. Unit tests and offscreen snapshots cover the decisions and toggle; the real move and registration still need a signed DMG run.
-
-After a verified mount, ParaAir attempts to add the drive to Finder’s Favorites using a public, deprecated Apple API. Successful registration is recorded once so removing the favorite is honored on later launches. **Add to Sidebar** explicitly retries registration. The native route defaults on macOS 27+ with its provisioned entitlement; the CLI helper remains the fallback. October 9 runtime validation confirmed automatic Favorites registration, the native Locations entry and opening the real volume from its favorite. The two obsolete test shortcuts were removed. Preview and clean-Mac installation validation are still required. See [the macOS guide](macOS/README.md).
-
-Run the bounded 32 MiB local benchmark separately:
-
-```sh
-CLANG_MODULE_CACHE_PATH="$PWD/.build/module-cache" \
-SWIFTPM_MODULECACHE_OVERRIDE="$PWD/.build/module-cache" \
-STREAMDRIVE_NATIVE_LIBRARY="$PWD/native/lib/libstreamdrive.dylib" \
-STREAMDRIVE_BENCHMARK_OUTPUT="$PWD/.runtime/local-benchmark.json" \
-swift test --cache-path .build/pm-cache --disable-sandbox --filter NativeBenchmarkTests
+```powershell
+pwsh -File scripts/windows/build.ps1 -Configuration release -Test
+pwsh -File scripts/windows/package.ps1 -Version 0.1.0 -BuildMsi
 ```
 
-It compares first range, distant seek, warmed cache, sequential reads and a local file. It records object GET payload bytes independently of requested application bytes. Fresh client cache does **not** mean a cold host SSD. These timings do not predict video startup over a WAN.
+## App setup, Finder, and File Explorer
 
-One local debug-build run on October 2, 2026 (macOS 27.2, 12 CPU cores) produced:
+Open ParaAir on macOS and follow its setup steps: turn **ParaAir file system** on in System Settings, connect storage or sign in to ParaAir Cloud, and open your drive in Finder at `/Volumes/<DriveName>`.
 
-| Operation on the 32 MiB nonsparse file | Time | Object payload fetched |
-|---|---:|---:|
-| Metadata listing | 1.02 ms | 0 |
-| First 64 KiB read | 13.65 ms | 1 MiB |
-| Distant 64 KiB seek | 13.07 ms | 1 MiB |
-| Repeated 64 KiB read | 0.86 ms | 0 |
-| Sequential 32 MiB, partly warm | 420.59 ms | 30 MiB |
-| Direct local-file 64 KiB read | 0.016 ms | 0 remote bytes |
-
-These are single-run diagnostic observations, not latency percentiles or a comparison to an uncached physical SSD. Raw counters and conditions are in `.runtime/local-benchmark.json`. They demonstrate partial fetching and expose substantial adapter/cache overhead to optimize; they do not establish internal-SSD-equivalent speed.
-
-The home window and menu bar panel are pure views of a `HomePresentation` value built from app state ([HomePresentation.swift](macOS/App/HomePresentation.swift), [HomeViews.swift](macOS/App/HomeViews.swift)): a four-step setup checklist while the Mac has no drive yet, one primary action per state, and notices for sign-in or mount problems.
-
-When ParaAir knows drives in more than one state folder (the selected folder plus folders it mounts at login or remembers, such as a ParaAir Cloud drive in a folder of its own), both list every drive: its Finder name, its storage (ParaAir Cloud and the account, or the provider and bucket), its state (**Connected**, **Connecting…**, **Needs sign-in** or **Off**) and the one action that state needs (**Open in Finder**, **Sign In Again…** or **Connect**). Drives that work come first, so one that can't connect never hides them. The status line sums the drives up ("2 drives connected · R2 Test needs sign-in"); "Storage access needed" leads only when every drive needs sign-in. Every notice about one drive starts with its name ("R2 Test: Cloudflare sign-in expired…"), and the Drive section below the list is headed with the selected folder's drive. Connect on another folder's drive mounts it the way login does. **Remove from List…** (the row's … menu, or right-click) forgets another folder's drive that isn't mounted or connecting: ParaAir stops listing, renewing, mounting it at login and following its changes. Its files in storage and its state folder stay, and Choose State Folder… brings it back. The selected drive is never removed this way. Sign In Again… on another folder's drive first makes its folder the selected one, because Storage Settings shows the selected folder's connections; the folder it leaves keeps mounting at login, and a mounted drive stays mounted. Turning on ParaAir's switch still leads while it stops every drive.
-
-`scripts/render-ui-snapshots.sh` checks that state logic and renders the home window, menu panel and Storage Settings offscreen in light and dark mode. It needs an earlier `scripts/build-app.sh` for the core object file and never launches, signs or mounts the app:
-
+- **Automatic `/Applications` install & atomic swap:** Launched from a downloaded `.dmg` or quarantined folder, ParaAir copies itself to `/Applications/ParaAir.app` (or `~/Applications`) and swaps over older versions atomically (`renamex_np` `RENAME_SWAP`, matching Sparkle) so the FSKit extension never disappears from disk across updates.
+- **Drive appearance:** Rename the visible Finder volume or set a custom local icon without changing the underlying profile or bucket layout.
+- **Render UI snapshots headlessly:**
 ```sh
 bash scripts/render-ui-snapshots.sh .runtime/ui-snapshots
 ```
 
-## ParaAir Cloud (beta) client
+## ParaAir Cloud client
 
-ParaAir Cloud is invite-only storage from Parafield Inc. The Mac talks to it over HTTPS with OAuth tokens only: no bucket, provider key or database credential is stored on the Mac, and JuiceFS is not involved. Files are uploaded as 4 MiB content-addressed chunks; reads fetch only the chunks they touch, with a short-lived read token.
+ParaAir Cloud is Parafield Inc.'s hosted streaming storage service at `https://cloud.parafield.ai` (the Cloudflare Worker + Durable Object backend lives in a private repository; the complete macOS, Windows, and CLI client lives here under `Sources/StreamDriveCore/Cloud/`). Clients authenticate over HTTPS with OAuth 2.0 + PKCE tokens stored in the macOS Keychain or Windows Credential Manager: no bucket keys or database credentials ever touch the client.
 
-Uploads slow down rather than pile up when the service is slow or busy. Each chunk PUT is sent once per attempt, and it waits 75 s for its body to move, longer than the service's own 60 s. A chunk the service refuses for now waits before it goes again: for the service's Retry-After, or a wait that doubles from 5 s up to the service's 120 s chunk lease. A chunk PUT that ended without an answer waits out that lease, because the service may still hold the chunk. When the refusal is about that chunk (`chunk_busy`: another PUT holds it), the file's other chunks keep going; when it is about the service (throttled, one of its own errors, no answer), no further chunks are sent into it until the next round. Before a waiting chunk goes again, the Mac asks the service which chunks it still lacks, so one another PUT stored meanwhile is not sent again. If a chunk can't go within 10 s, or after 30 s or 8 rounds since the first refusal, that attempt ends and the file is retried with the usual backoff. A volume sync, which macOS also sends on its own, waits for a failing file's retry time like the background uploader. Deleting a new file that never finished uploading stops its upload and drops the change. Unmounting stops uploads in flight; their changes stay on the Mac for the next mount.
-
-**The service is not in this repository.** Its Worker lives in a private repository and runs, invite-only, at `cloud.parafield.ai`. The public API contract the client implements is [`contract/paraair-cloud-v1/`](contract/paraair-cloud-v1/). Unit tests use an in-memory fake of the same contract; `scripts/cloud-e2e.sh` runs the client end to end against the Worker under local `wrangler dev` (sign-in, drive attach and create, upload, range reads, partial overwrite, conflict, quota, trash restore through the CLI, token refresh, sign-out).
-
-A build shows the ParaAir Cloud section in Storage Settings only when it knows a service address (Info.plist `ParaAirCloudBaseURL`). Without one the section says ParaAir Cloud isn't available in this build and offers no buttons. With one:
-
-- **Sign In to ParaAir Cloud…** opens the browser for an email code and consent, then returns through a loopback PKCE redirect. The read-only sign-in link can be copied into another browser profile, as with Cloudflare.
-- The account record is `<state folder>/cloud-accounts/<id>.json`; tokens are in the Keychain service `dev.streamdrive.cloud`. A cloud drive gets its own state folder, `~/Library/Application Support/ParaAir/Cloud Drives/<account id>/`, unless the current folder is empty. After the drive choice the app switches to that folder and continues Finder setup. If the workspace has no storage yet and offers a free trial or plan (`ParaAirCloudStorageStep`), ParaAir opens the plan sheet right away instead of mounting an empty 0-byte drive in Finder, shows **Start your free trial** in the home window and menu bar until a trial or plan starts, and mounts the drive automatically once `/v1/me` reports storage.
-- The app renews sign-ins for every state folder it has used, not only the selected one, so a BYO drive's token keeps renewing after switching to a cloud drive. That drive also keeps connecting at login while **Connect the drive when ParaAir opens** is on.
-- **Choose State Folder…** replaces the selected folder as before, except that choosing a folder kept this way keeps the one it replaces, so going back to an R2 drive doesn't drop the cloud drive. A kept drive that doesn't connect at login stays in the home window's drive list with **Connect**.
-- A cloud drive that becomes ready while another drive is still connecting is switched to once that finishes.
-- Storage Settings and the home window show the plan size, the space used and, in Storage Settings, recovery retention and this month's transfer. A team's plan size is the team's pooled storage (Team gives 1 TB per seat), so it is labelled "Shared by the Studio team (25 seats)" rather than read as one person's. Every figure comes from the service; if it can't be reached, they are hidden behind "Plan and usage are unavailable right now." and Retry.
-- Paid plans follow the `billing` object of `GET /v1/me` ([ParaAirCloudBilling.swift](Sources/StreamDriveCore/Cloud/ParaAirCloudBilling.swift), [CloudBillingPresentation.swift](macOS/App/CloudBillingPresentation.swift)): the renewal date, the grace period after a failed payment (**Update Payment…**), the read-only period and pending deletion. A service without billing shows none of it. When the service offers checkout to the workspace owner, **Choose a Plan…** asks the service what it sells (`GET /v1/billing/offer`) and shows Personal and Team, monthly or yearly, with the service's prices and the merchant of record; the app keeps no prices of its own and offers no checkout without them. A plan the offer prices in neither period (Team under Stripe Managed Payments, which the service doesn't sell it through) reads **Not available yet** with "Team isn’t available yet.", never "try the other billing period". A team drive offers Choose a Plan… only when its own team can check out, and the sheet then starts on Team for that team; a team owner whose team can't buy one (billing is set up, but the service offers the team no checkout) is told Team plans aren't available yet and that a Personal plan covers only the personal workspace, also when their own Personal plan is already paid for; a team whose plan ended says the same instead of "Choose a plan". Team seats start at the seats the team's members use, from the Members list when it has loaded (also when it arrives after the terms, which are then asked for again with the box unticked; seats the person set stay), else one; `/v1/me` does not report the member count, and the service refuses fewer seats than members. The review step shows the service's checkout terms for that exact selection with two unticked boxes, and checkout sends the terms' `disclosureVersion` with both boxes ticked, so the consent record names the text that was shown. While a payment page is open and unpaid, the app shows **Finish Payment…** and the same page again, never a second checkout; **Start Over…** forgets it, and the next checkout makes the earlier page unpayable on the service. **Manage Plan…** opens the processor's customer portal. The app opens only the service's own `/billing/pay` page or Stripe's and Paddle's documented checkout and portal hosts; any other address is refused. The plan changes when the processor's webhook reaches the service, so the app reloads `/v1/me` with a widening delay for about 15 minutes, and whenever it becomes active again while a payment page is open; after that the sheet offers **Check Again**. Plan and billing always describe the drive's own workspace, saved in its profile when the drive is attached or created; when it cannot be determined, Storage Settings says plan and usage are unavailable instead of showing another workspace's.
-- The home window counts files waiting to upload, files blocked because the plan is full or sign-in ended, and files that changed on another device. Newly blocked or conflicting files also post one notification.
-- Uploads that keep failing (four failed attempts, or a quarter hour of failures) get their own notice instead of "waiting to upload": "Couldn’t upload 3 files: your storage refused access…", with how long the oldest has waited, and one notification per run of failures. `paraair status` prints the same line.
-- **Sign Out…** says how many files haven't uploaded yet and offers Upload First. **Sign Out Anyway** says those files stay on this Mac, and that the ones waiting, needing the sign-in or being retried resume uploading after signing in again with the same account; conflicts and files refused by a full plan, another Mac or a role are said to still need review.
-- Signing out first ejects every mounted drive of the account, in every folder the app knows, so none stays mounted under a signed-out account or keeps its `/Volumes` name from the next account's drive. A drive with files open isn't forced: the account stays signed in and Storage Settings names the drive to close files on. While it runs, none of the account's drives starts mounting, and one already connecting is waited for. Drives are matched by the state folder they were mounted from, not by mount point. The account is then marked signed out in every folder that shares its sign-in (not only the selected one, and including Cloud Drives folders the app hasn't learned yet), so `setup-status` stops reporting it signed in there; a folder that can't be updated is retried once, then named in Storage Settings. Signing in again with the same account signs those copies back in. Other folders of that account then leave the Drives list once their drives are unmounted and nothing in them waits to upload; so does the folder the app leaves when someone else signs in. Their state folders stay, and **Choose State Folder…** brings one back.
-- Legal pages: ParaAir Cloud sign-in links the ParaAir Cloud Terms and Privacy Policy, the plan sheet adds the Subscription Policy, and About ParaAir links the Terms of Service, Privacy Policy and the site's list of every legal page (`paraair.parafield.ai/legal`). The addresses live in one place, `macOS/App/LegalLinks.swift`, and the UI snapshot check confirms each one has its page under `site/`.
-- **Delete Account…** closes the ParaAir Cloud account (`GET`, `POST` and `DELETE /v1/account/deletion`). The sheet lists each workspace and what happens to it (deleted with its files when only this person is in it, otherwise left), anything that must change first (the only owner of a team with other members, or a plan that still renews), and the grace period. It says how many files on this Mac haven't uploaded yet to any of the account's drives in the state folders ParaAir knows (counted from each drive's journal when the sheet opens; if one can't be read it shows a general warning instead of a count), which can't upload once the account is deleted (wait for them, or copy them out of the drive in Finder). It asks for the account's email address typed in before it sends the request. A scheduled deletion shows its date and time with **Cancel Deletion** in Storage Settings, and as a notice in the home window, until the grace period ends. A service without these routes (404) offers nothing.
-
-- **Get Help…** opens an email to support@parafield.ai with the version, build and macOS version filled in. **Copy Diagnostics** puts on the clipboard what `paraair setup-status --json` and the selected drive's `paraair status --json` report (run through the bundled helper) and this app's recent `dev.streamdrive` log lines (its own process only, which needs no entitlement; the extension's lines need `log show`). Of the commands' JSON only the fields the CLI contract documents are kept (a failing command keeps `code` and `exitCode`, not its message), so a field added later can't leak. Tokens and keys (also percent-encoded, and AWS-style `AKIA…` and `…_secret_access_key=`), sign-in codes, file names and paths inside drives (everything after a drive's mount point, spaces and quotes included), error text, other Macs' names and every email address except this Mac's own accounts are removed first, and the home folder becomes `~` ([SupportDiagnostics.swift](Sources/StreamDriveCore/SupportDiagnostics.swift)). The helper's output is capped at 4 MB and 20 seconds per command, read without holding a thread. Log lines are copied only when `setup-status` reported every drive's mount point; otherwise they are left out, because a path inside a drive mounted outside `/Volumes` couldn't be recognized. Both are in About ParaAir and under Advanced in the ParaAir window; the menu bar panel's More menu has Get Help… and About ParaAir. ParaAir has no visible menu bar of its own (`LSUIElement`). The support address lives with the legal links in `macOS/App/LegalLinks.swift`.
-- Every request carries `X-ParaAir-Client: mac/<major>.<minor>.<build>`, the build being `CFBundleVersion` (`mac/0.1.72`), so the service's `MIN_CLIENT_VERSION` can refuse a particular build. Builds before 2026-11-26 sent `mac/0.1.0`. See the contract README, "Client version".
-
-CLI support (see `paraair help connect`): `paraair cloud-accounts`, `paraair cloud-drives --cloud-account ID`, `paraair connect NAME --cloud-account ID (--cloud-drive ID | --cloud-drive-name NAME)`, `paraair trash NAME` and `paraair restore NAME NODE_ID [--to PATH]`. For setup by another app, see "Setup by another app" below.
-
-Loopback development builds, for a local `wrangler dev` service only:
-
-| Variable | Effect |
-|---|---|
-| `PARAAIR_CLOUD_BASE_URL` | `scripts/build-app.sh` writes it as `ParaAirCloudBaseURL` into the app, CLI and extension. It must be `https://host` or `http://127.0.0.1:PORT`. |
-| `STREAMDRIVE_ALLOW_DEV_CLOUD=1` | Required to put a loopback address into a signed build; the script warns when it is used. A loopback address also sets `ParaAirCloudAllowLoopbackHTTP` and an App Transport Security exception for `127.0.0.1` only. |
-| `PARAAIR_CLOUD_ALLOW_LOOPBACK_HTTP=1` | Debug builds and `swift test` only: allows `http://127.0.0.1:PORT` without an Info.plist. |
-
-A loopback build also shows **Developer service address** in Storage Settings, which saves `<state folder>/paraair-cloud-service.json`; release builds ignore that file.
-
-```sh
-swift test --build-system native --jobs 4 --filter 'ParaAirCloud|CloudAccount|CloudDrive|CloudBilling|SupportDiagnostics'   # fake service
-PARAAIR_CLOUD_SOURCE=/path/to/service/checkout swift test --build-system native --filter testFakeCatalogMatchesTheServiceCatalog   # the fake follows the service's catalog, disclosure and what it sells
-bash scripts/cloud-e2e.sh            # needs the cloud/ checkout; starts wrangler dev locally, deploys nothing
-PARAAIR_E2E_PORT=8788 bash scripts/cloud-e2e.sh   # when 127.0.0.1:8787 is taken; the issuer follows the port
-log show --last 30m --info --predicate 'subsystem BEGINSWITH "dev.streamdrive"'   # sign-in, renewal and mount logs
-```
+Files are cut into 4 MiB content-addressed SHA-256 chunks:
+- **Streaming reads & negative/listing caches:** Reads fetch only touched 4 MiB chunks using short-lived read tokens, with sequential readahead, immutable manifest caching, and cross-process SQLite metadata/absence caching invalidated live by the drive's WebSocket change stream.
+- **Local-first durable writes & 4-lane uploads:** Writes commit to a local `F_FULLFSYNC` / `FlushFileBuffers` journal first and upload in the background — up to 4 small files in parallel (`UploadPolicy.background` and `UploadPolicy.sync`) or 4 parallel chunk PUTs for large files, with bounded retry/lease backoff and automatic quota-reservation fencing.
+- **Trial during setup & account controls:** New accounts without storage yet are offered their 7-day free trial directly during setup before mounting a 0-byte volume. Signing out cleanly ejects the account's mounted drives across all state folders on the machine unless open files are in use.
 
 ## CLI workflow
 
@@ -337,34 +276,14 @@ The current native build includes `file`, S3 and bounded `cloudflare-oauth` obje
 
 For a coherent backup, quiesce writers and capture both metadata and its referenced objects. Object-only backup cannot reconstruct names and filesystem metadata. Local tests cover metadata dump plus object-copy restoration into fresh metadata; production backup procedures must be tested against the actual provider and its versioning/retention settings.
 
-## Acceptance matrix and remaining gates
+## Limitations and what ParaAir isn't for
 
-| Area | Local evidence | Remaining validation |
-|---|---|---|
-| Streaming | Sparse and nonsparse range/seek tests with object counters | Large-video playback and distant seeking through signed FSKit |
-| Finder | Enabled FSKit mount, byte-exact range reads, working bookmark/listing and sidebar navigation; unknown capacity displays `-- available` | Actual Finder copy, previews, media applications and clean-Mac installation |
-| Quick Look | Read-range implementation and benchmark harness | JPEG, PDF and video previews with before/after object-byte counters |
-| Cache/offline | Eviction, pin retention, version refresh, offline cached reads, allocated-byte tests | Real disk-pressure soak and large folder performance |
-| Writes/recovery | Journal reopen, lost-ack replay, failed stage, conflicts, shrink/extend and multiple clients | Forced process/power interruption during live mounted app workflows |
-| Remote storage | Local objects plus live R2 Standard 32 MiB upload/range/cache/integrity pass | Larger R2/app workflows, B2, AWS S3 Standard; optional NAS + Tailscale later |
-| Packaging | Actual FSKit extension and app build; ad-hoc signature verification | Developer signing/provisioning, Keychain access, activation and distribution |
-| Speed | ParaAir Cloud measured on 2026-11-26 through the mounted drive: first byte, distant seek, video seek, sequential reads, Quick Look and uploads, with medians and spread ([docs/speed.md](docs/speed.md)) | Uploads of large files stall on the service's per-request CPU limit; a direct-route run; bring-your-own R2 (sign-in ended); Space, Helumi and LucidLink side by side (accounts needed) |
-
-Validation on October 2, 2026: the full connection suite had **119 Swift tests pass, one optional benchmark skipped, zero failures** (120 total); the subsequent focused provider suite passed all 16 tests. All **32 native Go tests** and **four Python harness checks** pass; CLI acceptance and direct FSKit callbacks pass. The live runner also passed its dry-run/six argument checks and the R2 test above. The release host/extension built and the nested ad-hoc signature verified. Native budget tests cover retries, concurrent dispatch/read bounds and counters surviving reopened handles. Provider regression tests use mock transports; native credential-rotation tests use local SQLite. Logs are in `.runtime/swift-final-connections-tests.log`, `.runtime/build-app-connections.log` and `.runtime/build-app-r2-budget.log`. Independent review findings about replacement identities, rename semantics, backend identity binding, pin version cleanup, upload lock scope and pre-dispatch download reservations were corrected. Native initialization cleanup and release-linked ASCII profile-name validation also have regression coverage.
-
-Hard links, symlinks, xattrs/resource forks, ownership changes and chmod are not implemented. Do not use this build for Photos libraries, databases, Git working copies, Time Machine or other workloads requiring full APFS/POSIX semantics without dedicated compatibility work.
-
-Stage 1's standard JuiceFS mount and rclone comparison requires those tools/mounts to be supplied. Use the same test file on already mounted paths:
-
+- **Filesystem primitives not persisted remotely:** Symbolic links, hard links, POSIX ownership (`chown`), macOS extended attributes (`._*` AppleDouble files stay local to the Mac that wrote them), and NTFS alternate data streams are not stored in the cloud.
+- **Workloads that belong on local SSD:** Do not store Apple Photos libraries, Time Machine / system backups, heavy multi-thousand-object live databases, or `node_modules`-heavy build caches directly inside a network-backed drive. Always keep an independent backup of files you cannot afford to lose.
+- **Compare mount performance locally:**
 ```sh
 python3 scripts/compare-mounts.py \
-  --candidate paraair=/path/to/paraair/video.mp4 \
-  --candidate juicefs=/path/to/juicefs/video.mp4 \
-  --candidate rclone=/path/to/rclone/video.mp4
+  --candidate paraair=/Volumes/MyDrive/video.mp4 \
+  --candidate rclone=/path/to/rclone/video.mp4 \
+  --quick-look --video-seek 120
 ```
-
-Add `--quick-look` for native thumbnail generation, `--video-seek SECONDS` for ffmpeg decoding one frame there, and `--sequential` for a whole cold-then-warm read; optional `--cli`, `--profile` and `--state-dir` capture ParaAir counters around each operation. `--rounds N --evict` repeats the measurement N times, each from an emptied ParaAir read cache and Quick Look cache, and reports the median and spread; reads bypass the macOS page cache unless `--os-cache` is given. Keep pins out of the sample. The harness does not install, mount or alter supplied files. `scripts/measure-upload.py` times uploads of freshly generated files into a mounted drive, and `scripts/measure-path.py` measures what the network route itself allows. Results, method and caveats: [docs/speed.md](docs/speed.md). No Helumi-equivalent startup-speed claim is made.
-
-Generated native caches, Swift/Xcode artifacts and local reports stay under ignored `.build-native`, `.build`, `native/lib` and `.runtime`. No simulator, Docker image, user credential or remote test volume is created by local validation.
-
-Retained build directories: approximately 1.9 GiB in `.build-native` and 1.4 GiB in `.build`, plus the native library and existing generated 32 MiB fixture, metadata and read cache. Temporary callback/icon-compilation fixtures were removed; no simulator, container or result bundle was created by the October 8 checks. Product PNG/ICNS/SVG assets add approximately 79 KiB under `macOS/Resources` with copies in the signed app; previous artwork and provenance remain in `.runtime/brand-history/20261008-ribbon/` (about 4 MiB) and `.runtime/brand-history/20261008-polygon-a/`; small candidate previews remain in `.runtime/icon-directions-20261008/`. Public Mounter-profile snapshots and small diagnostic logs/previews remain in ignored build/runtime directories. The signed app remains in the project build directory. Its enabled extension mounts the existing R2 drive natively at `/Volumes/ParaAir` with zero pending uploads; earlier mounted range reads and shared credentials pass. Finder's favorite still fails to resolve, and the app now prevents further broken insertion. See [macOS signing and credential status](macOS/README.md). No commit or push was made.

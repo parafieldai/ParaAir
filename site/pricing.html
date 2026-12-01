@@ -203,7 +203,11 @@
         </details>
         <details id="not-for">
           <summary>What isn’t ParaAir for?</summary>
-          <p><span data-os="mac">Folders that need a full Mac disk. ParaAir doesn’t keep symlinks, hard links or extended attributes, so don’t use it for Photos libraries, Git working copies, databases or Time Machine. Finder tags don’t&nbsp;sync.</span><span data-os="windows" hidden>Folders that need a full local NTFS disk. ParaAir doesn’t keep symlinks, hard links or alternate data streams, so don’t use it for Git working copies, databases or system&nbsp;backups.</span></p>
+          <p><span data-os="mac">Folders that need a full Mac disk. ParaAir doesn’t keep symlinks, hard links or extended attributes, so don’t use it for Photos libraries, heavy Git working copies, databases or Time Machine. Finder tags don’t sync.</span><span data-os="windows" hidden>Folders that need a full local NTFS disk. ParaAir doesn’t keep symlinks, hard links or alternate data streams, so don’t use it for heavy Git working copies, databases or system backups.</span> Keep your own backup of anything you cannot afford to&nbsp;lose.</p>
+        </details>
+        <details>
+          <summary>Does ParaAir collect analytics or scan my files?</summary>
+          <p>No. Neither the app nor this website includes analytics, advertising trackers or crash telemetry, and we never scan your files or use them to train AI models. On your own bucket, your files and file names go straight between your computer and your storage provider without touching our servers. On ParaAir Cloud, we store your encrypted chunks and file metadata solely to serve your drive; see the <a href="/privacy">privacy&nbsp;policy</a>.</p>
         </details>
         <details>
           <summary>What if I stop using ParaAir?</summary>
@@ -232,7 +236,7 @@
   <footer class="foot">
     <div class="foot-brand"><svg class="brand-mark foot-mark" viewBox="0 0 454 460" aria-hidden="true"><polygon class="mark-a" points="0,150 454,0 316,298 244,208"/><polygon class="mark-b" points="244,208 316,298 156,460 168,256"/></svg>ParaAir <span>by Parafield</span></div>
     <nav class="foot-legal" aria-label="Legal"><a href="/terms">Terms</a><a href="/privacy">Privacy</a><a href="/subscription-policy">Refunds</a><a href="/acceptable-use">Acceptable use</a><a href="/copyright">Copyright</a><a href="/legal">All legal</a></nav>
-    <p><a href="https://github.com/parafieldai/ParaAir">Source code</a> (Apache-2.0) · Built on <a href="https://github.com/juicedata/juicefs">JuiceFS</a> · © 2026</p>
+    <p><a href="https://github.com/parafieldai/ParaAir">Source code</a> (Apache-2.0) · Built on <a href="https://github.com/juicedata/juicefs">JuiceFS</a> and <a href="https://github.com/winfsp/winfsp">WinFsp</a> · © 2026 <a href="https://parafield.ai" rel="noopener">Parafield&nbsp;Inc.</a></p>
   </footer>
 
   <script src="home.js" defer></script>
