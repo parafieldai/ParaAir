@@ -173,13 +173,18 @@ public struct DriveError: Error, LocalizedError, Sendable {
     public let message: String
     /// Only meaningful for errors thrown by `commit`.
     public let disposition: CommitDisposition
-    /// For EAGAIN from storage that asked to slow down: how long it asked to wait (Retry-After), when it said.
+    /// EAGAIN because the service throttles this person (ParaAir Cloud's 429 `rate_limited`), not one busy chunk or a
+    /// local condition: the engine pauses background uploads of the account (ChangeBudget).
+    public let rateLimited: Bool
+    /// With `rateLimited`: how long the service asked to wait (Retry-After), when it said.
     public let retryAfterSeconds: Int?
-    public init(_ code: Int32, _ message: String, disposition: CommitDisposition = .ambiguous, retryAfterSeconds: Int? = nil) {
-        self.code = code; self.message = message; self.disposition = disposition; self.retryAfterSeconds = retryAfterSeconds
+    public init(_ code: Int32, _ message: String, disposition: CommitDisposition = .ambiguous,
+                rateLimited: Bool = false, retryAfterSeconds: Int? = nil) {
+        self.code = code; self.message = message; self.disposition = disposition
+        self.rateLimited = rateLimited; self.retryAfterSeconds = retryAfterSeconds
     }
     public func with(_ disposition: CommitDisposition) -> DriveError {
-        DriveError(code, message, disposition: disposition, retryAfterSeconds: retryAfterSeconds)
+        DriveError(code, message, disposition: disposition, rateLimited: rateLimited, retryAfterSeconds: retryAfterSeconds)
     }
     public var errorDescription: String? { message }
 }

@@ -785,15 +785,18 @@ public final class Engine {
     /// Under the state lock: whether storage is known not to have `path`, within the metadata lifetime, so a stat can
     /// answer ENOENT without asking it: a recorded absence (absent), or a fresh saved listing of its folder that
     /// doesn't name it. The caller has already found no journal or metadata for the path.
-    private func knownAbsent(_ path: String) throws -> Bool {
+    /// `fully`: within the whole metadata lifetime, for when storage can't be asked (offline).
+    private func knownAbsent(_ path: String, fully: Bool = false) throws -> Bool {
         guard path != "/" else { return false }
         let clock = now()
         // Without a live change feed nothing would tell this Mac of a file another device makes: trust an absence
-        // only briefly.
-        let trusted = try changeFeedLive(at: clock) ? metadataLifetime : min(metadataLifetime, tuning.unfollowedAbsenceLifetimeNanoseconds)
+        // only briefly. Offline, storage can't be asked anyway: what was found absent stays so (a create needs ENOENT).
+        let trusted = try fully || offline || changeFeedLive(at: clock) ? metadataLifetime
+            : min(metadataLifetime, tuning.unfollowedAbsenceLifetimeNanoseconds)
         if let absence: Absence = try db.get("absent", path) {
             if isFresh(absence.verified, within: trusted, at: clock) { return true }
-            try db.delete("absent", path)
+            // Kept for the metadata lifetime: it still answers when storage turns out to be unreachable.
+            if !isFresh(absence.verified, within: metadataLifetime, at: clock) { try db.delete("absent", path) }
         }
         let folder = parent(path), lifetime = min(tuning.listingLifetimeNanoseconds, trusted)
         guard lifetime > 0, let stamp: ListingStamp = try db.get("listingat", folder), isFresh(stamp.verified, within: lifetime, at: clock),
@@ -883,6 +886,14 @@ public final class Engine {
             return entry
         } catch {
             if isOfflineError(error), hasCache { try lock.withLock(timeout: 10) { offline = true }; return nil }
+            // Unreachable, and found absent within the metadata lifetime (asked again only because no live feed vouched
+            // for it): still absent, as before the absence was trusted briefly. A create offline needs this ENOENT.
+            if isOfflineError(error), !force, try lock.withLock(timeout: 10, { () -> Bool in
+                guard (try db.get("journal", path) as Journal?) == nil, (try db.get("metadata", path) as Metadata?) == nil,
+                      try knownAbsent(path, fully: true) else { return false }
+                offline = true
+                return true
+            }) { throw DriveError(ENOENT, "No such file") }
             if (error as? DriveError)?.code == ENOENT {
                 try lock.withLock(timeout: 10) {
                     guard !(try fenced(path)), try unchanged(path, since: startSeq), (try db.get("journal", path) as Journal?) == nil else { return }
@@ -1504,9 +1515,10 @@ public final class Engine {
         }
         if pressure { eligible.sort { $0.item.pendingLength > $1.item.pendingLength } }
         else { eligible.sort { $0.item.modified < $1.item.modified } }
-        // Storage asked every upload of this account to slow down a moment ago (pauseForSlowDown): a background pass
-        // starts none until the pause ends; a `.sync` pass waits it out (reserveChangeBudget); others go ahead.
-        if policy.respectsBackoff, !policy.waitsForChangeBudget, !eligible.isEmpty, uploadsPausedFor != nil { eligible = [] }
+        // The service throttled this account a moment ago (pauseForSlowDown): a background or `.sync` pass starts no
+        // upload until the pause ends and returns at once, as a pass that met the 429 itself did (a `synchronize` never
+        // waits out the pause); an explicit flush goes ahead.
+        if policy.respectsBackoff, !eligible.isEmpty, uploadsPausedFor != nil { eligible = [] }
         if policy.uploadsSideBySide, !pressure, tuning.uploadLanes > 1 || tuning.changesPerMinute != nil {
             uploadSideBySide(eligible.map {
                 ($0.item.path, $0.cutoff, max($0.item.size, $0.item.tail?.size ?? 0, $0.item.pendingLength))
@@ -1592,9 +1604,11 @@ public final class Engine {
         while !isClosed && !shouldStop() {
             // Without a limit only a pause holds uploads back, and nothing is counted.
             let answer = limit.map { changeBudget.reserve(count, limit: $0, window: window) }
-                ?? (changeBudget.pausedFor(window: window).map { .wait($0) } ?? .reserved(UUID()))
+                ?? (changeBudget.pausedFor(window: window).map { .paused($0) } ?? .reserved(UUID()))
             switch answer {
             case .reserved(let id): return id
+            // Throttled meanwhile: stop, waiting or not (the pass ends as on a 429 of its own).
+            case .paused: return nil
             case .wait(let remaining):
                 guard wait else { return nil }
                 Thread.sleep(forTimeInterval: Double(min(max(remaining, 1_000_000), 50_000_000)) / 1_000_000_000)
@@ -1609,10 +1623,11 @@ public final class Engine {
         guard tuning.changesPerMinute != nil else { changeBudget.refund(reservation, window: changeBudgetWindowNanoseconds); return }
         changeBudget.finish(reservation, count: count, window: changeBudgetWindowNanoseconds)
     }
-    /// Storage asked to slow down (EAGAIN: `rate_limited`, `too_many_uploads`, `chunk_busy`): no background upload starts,
-    /// in any process on the account, for as long as it said (Retry-After), or 15 s when it didn't.
+    /// The service throttles this person (429 `rate_limited`, DriveError.rateLimited): no background upload starts, in
+    /// any process on the account, for as long as it said (Retry-After), or 15 s when it didn't. Other EAGAINs (one busy
+    /// chunk, a locked keychain, a drive of another storage) end the pass as before but pause nothing.
     private func pauseForSlowDown(_ error: Error) {
-        guard let failure = error as? DriveError, failure.code == EAGAIN else { return }
+        guard let failure = error as? DriveError, failure.code == EAGAIN, failure.rateLimited else { return }
         let wait = failure.retryAfterSeconds.map { UInt64(max(1, $0)) * 1_000_000_000 } ?? ChangeBudget.defaultPause
         changeBudget.pause(wait, window: changeBudgetWindowNanoseconds)
     }
@@ -2232,7 +2247,8 @@ public final class Engine {
         var attempt = 0
         repeat {
             guard DispatchTime.now() < deadline else { throw DriveError(EBUSY, "A rename or deletion is in progress here; retry") }
-            guard !fence.paths.isEmpty else { return }
+            // Nothing fenced (a change here since the checks): a short breath, then the checks again.
+            guard !fence.paths.isEmpty else { Thread.sleep(forTimeInterval: Self.fenceWaits[0]); return }
             Thread.sleep(forTimeInterval: Self.fenceWaits[min(attempt, Self.fenceWaits.count - 1)])
             attempt += 1
         } while try lock.withLock(timeout: 10, { try fence.paths.contains { try fenced($0.path, beneath: $0.beneath) } })

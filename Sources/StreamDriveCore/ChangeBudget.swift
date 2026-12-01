@@ -27,8 +27,10 @@ final class ChangeBudget: @unchecked Sendable {
     }
     enum Answer: Equatable {
         case reserved(UUID)
-        /// Not now: the budget frees up, or the pause ends, in about this many nanoseconds.
+        /// Not now: the budget frees up in about this many nanoseconds (or the shared file is busy).
         case wait(UInt64)
+        /// Storage throttled the account: the pause ends in this many nanoseconds.
+        case paused(UInt64)
     }
 
     private let lockFile: StateLock?
@@ -38,6 +40,8 @@ final class ChangeBudget: @unchecked Sendable {
     private let local = NSLock()
     private let pid = PlatformFS.currentProcessID()
     var uptime: () -> UInt64 = { DispatchTime.now().uptimeNanoseconds }
+    /// How long to wait for another process holding the file; shortened in tests.
+    var lockTimeout: TimeInterval = 10
 
     static let staleInFlight: UInt64 = 600_000_000_000
     /// The longest pause storage can ask for that is honoured (a larger Retry-After is cut to this).
@@ -77,7 +81,9 @@ final class ChangeBudget: @unchecked Sendable {
     }
 
     /// Runs `body` on the current state under the budget's locks, with stale entries dropped, and saves what it leaves.
-    private func update<T>(window: UInt64, _ body: (inout State, UInt64) -> T) -> T {
+    /// When the file lock can't be had in `lockTimeout`, nothing is read or written and `unavailable` answers: the file is
+    /// never written without the lock, which would drop other processes' reservations.
+    private func update<T>(window: UInt64, unavailable: @autoclosure () -> T, _ body: (inout State, UInt64) -> T) -> T {
         withoutActuallyEscaping(body) { body in
             local.withLock {
                 let run = { () -> T in
@@ -91,9 +97,8 @@ final class ChangeBudget: @unchecked Sendable {
                 }
                 guard let lockFile else { return run() }
                 var answer: T?
-                do { try lockFile.withLock(timeout: 10) { answer = run() } } catch {}
-                // The file lock unavailable: this process's own view, as before the budget was shared.
-                return answer ?? run()
+                do { try lockFile.withLock(timeout: lockTimeout) { answer = run() } } catch {}
+                return answer ?? unavailable()
             }
         }
     }
@@ -120,8 +125,9 @@ final class ChangeBudget: @unchecked Sendable {
 
     /// Reserves `count` changes in the last `window` up to `limit`, unless storage asked to slow down.
     func reserve(_ count: Int, limit: Int, window: UInt64) -> Answer {
-        update(window: window) { state, now in
-            if let until = state.pausedUntil { return .wait(until - now) }
+        // A busy file: no budget for a moment (a waiting caller asks again).
+        update(window: window, unavailable: .wait(100_000_000)) { state, now in
+            if let until = state.pausedUntil { return .paused(until - now) }
             let used = state.entries.reduce(0) { $0 + $1.count }
             if used + count <= limit {
                 let id = UUID()
@@ -141,16 +147,16 @@ final class ChangeBudget: @unchecked Sendable {
     /// Counts `count` changes about to be sent, whatever the budget says, until finished or refunded.
     func begin(_ count: Int, window: UInt64) -> UUID {
         let id = UUID()
-        update(window: window) { state, now in state.entries.append(Entry(id: id, pid: pid, at: now, count: count, inFlight: true)) }
+        update(window: window, unavailable: ()) { state, now in state.entries.append(Entry(id: id, pid: pid, at: now, count: count, inFlight: true)) }
         return id
     }
     /// Counts `count` changes sent now (a rename, removal or new folder), whatever the budget says.
     func note(_ count: Int, window: UInt64) {
-        update(window: window) { state, now in state.entries.append(Entry(id: UUID(), pid: pid, at: now, count: count, inFlight: false)) }
+        update(window: window, unavailable: ()) { state, now in state.entries.append(Entry(id: UUID(), pid: pid, at: now, count: count, inFlight: false)) }
     }
     /// The reserved changes went to storage: they count from now for the window.
     func finish(_ id: UUID, count: Int, window: UInt64) {
-        update(window: window) { state, now in
+        update(window: window, unavailable: ()) { state, now in
             if let index = state.entries.firstIndex(where: { $0.id == id }) {
                 state.entries[index].at = now; state.entries[index].inFlight = false
             } else {
@@ -160,22 +166,22 @@ final class ChangeBudget: @unchecked Sendable {
     }
     /// The reserved changes were never sent.
     func refund(_ id: UUID, window: UInt64) {
-        update(window: window) { state, _ in state.entries.removeAll { $0.id == id } }
+        update(window: window, unavailable: ()) { state, _ in state.entries.removeAll { $0.id == id } }
     }
     /// Storage asked to slow down: no background upload starts for `nanoseconds` (at most `longestPause`), in any
     /// process on this account. A longer pause already set stays.
     func pause(_ nanoseconds: UInt64, window: UInt64) {
-        update(window: window) { state, now in
+        update(window: window, unavailable: ()) { state, now in
             let until = now &+ min(max(nanoseconds, 1), Self.longestPause)
             state.pausedUntil = max(state.pausedUntil ?? 0, until)
         }
     }
     /// How long uploads stay paused (nil: not paused).
     func pausedFor(window: UInt64) -> UInt64? {
-        update(window: window) { state, now in state.pausedUntil.map { $0 - now } }
+        update(window: window, unavailable: nil) { state, now in state.pausedUntil.map { $0 - now } }
     }
     /// Changes counted in the window; for tests and diagnostics.
     func used(window: UInt64) -> Int {
-        update(window: window) { state, _ in state.entries.reduce(0) { $0 + $1.count } }
+        update(window: window, unavailable: 0) { state, _ in state.entries.reduce(0) { $0 + $1.count } }
     }
 }

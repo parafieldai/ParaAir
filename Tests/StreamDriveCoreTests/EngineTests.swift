@@ -1975,6 +1975,26 @@ final class EngineTests: XCTestCase {
         XCTAssertEqual(try drive.stat("/listed").size, 1)
     }
 
+    /// Offline, what was found absent within the metadata lifetime still answers ENOENT once the brief trust has run out
+    /// (storage can't be asked), so a file can be created offline in a folder listed a while ago.
+    func testAnAbsenceStillAnswersOffline() throws {
+        let drive = try Engine(backend: backend, stateDirectory: state, cacheLimitBytes: 65536, minFreeBytes: 0, blockSize: 4096,
+                               maxJournalBytes: 1 << 20,
+                               tuning: EngineTuning(metadataLifetimeNanoseconds: 120_000_000_000, listingLifetimeNanoseconds: 120_000_000_000,
+                                                    unfollowedAbsenceLifetimeNanoseconds: 100_000_000))
+        try FileManager.default.createDirectory(at: remote.appendingPathComponent("d"), withIntermediateDirectories: true)
+        try seed("d/here", Data("h".utf8))
+        _ = try drive.list("/"); _ = try drive.list("/d")
+        XCTAssertThrowsError(try drive.stat("/d/gone"))
+        usleep(200_000)
+        backend.offline = true
+        XCTAssertThrowsError(try drive.stat("/d/gone")) { XCTAssertEqual(($0 as? DriveError)?.code, ENOENT) }
+        XCTAssertEqual(try drive.create("/d/new offline", directory: false).path, "/d/new offline")
+        _ = try drive.write("/d/new offline", offset: 0, data: Data("n".utf8))
+        backend.offline = false
+        XCTAssertTrue(try drive.flushUploads().isEmpty)
+    }
+
     /// A create after another process's lease expired asks storage, so it doesn't make a file that already exists there.
     func testACreateAsksStorageOnceTheFeedLeaseLapses() throws {
         let drive = try Engine(backend: backend, stateDirectory: state, cacheLimitBytes: 65536, minFreeBytes: 0, blockSize: 4096,
@@ -2067,7 +2087,7 @@ final class EngineTests: XCTestCase {
         XCTAssertEqual(backend.commits, 5)
     }
 
-    /// Storage asking this Mac to slow down (EAGAIN: rate_limited) ends the pass and pauses background uploads (15 s
+    /// The service throttling this person (EAGAIN, rate_limited) ends the pass and pauses background uploads (15 s
     /// when it doesn't say how long): the next pass a second later starts none. Once the pause ends, the file that was
     /// refused waits for its retry and the others go.
     func testStorageAskingToSlowDownEndsABackgroundPass() throws {
@@ -2079,10 +2099,10 @@ final class EngineTests: XCTestCase {
             _ = try drive.create("/f\(index)", directory: false)
             _ = try drive.write("/f\(index)", offset: 0, data: Data("f".utf8))
         }
-        backend.failNotDispatched = EAGAIN
+        backend.failNotDispatchedError = throttled()
         XCTAssertEqual(try drive.flushUploads(policy: backgroundNow).count, 4)
         XCTAssertEqual(backend.commits, 1, "the pass went on after storage asked it to slow down")
-        backend.failNotDispatched = nil
+        backend.failNotDispatchedError = nil
         XCTAssertEqual(drive.uploadsPausedFor ?? 0, 15, accuracy: 0.01)
         clock.advance(seconds: 1)
         XCTAssertEqual(try drive.flushUploads(policy: backgroundNow).count, 4)
@@ -2112,6 +2132,47 @@ final class EngineTests: XCTestCase {
         XCTAssertEqual(otherBackend.commits, 1)
     }
 
+    private func throttled(retryAfter: Int? = nil) -> DriveError {
+        DriveError(EAGAIN, "ParaAir Cloud is busy", disposition: .attemptNotDispatched, rateLimited: true, retryAfterSeconds: retryAfter)
+    }
+
+    /// Only the service throttling this person pauses the account: another EAGAIN (one busy chunk, a locked keychain)
+    /// ends the pass as before, and the next pass goes on.
+    func testOnlyAThrottlePausesUploads() throws {
+        let drive = try sideBySideEngine(lanes: 1, changesPerMinute: 480)
+        for index in 0..<2 {
+            _ = try drive.create("/f\(index)", directory: false)
+            _ = try drive.write("/f\(index)", offset: 0, data: Data("f".utf8))
+        }
+        backend.failNotDispatched = EAGAIN
+        XCTAssertEqual(try drive.flushUploads(policy: backgroundNow).count, 2)
+        XCTAssertEqual(backend.commits, 1)
+        backend.failNotDispatched = nil
+        XCTAssertNil(drive.uploadsPausedFor, "an EAGAIN that wasn't a throttle paused the account")
+        XCTAssertEqual(try drive.flushUploads(policy: backgroundNow).map(\.path), ["/f0"])
+        XCTAssertEqual(backend.commits, 2)
+    }
+
+    /// A `.sync` pass (FSKit `synchronize`) while the account is throttled returns at once, as one that met the 429
+    /// itself did, instead of waiting out the pause; so does one throttled midway.
+    func testASyncPassDoesNotWaitOutAThrottle() throws {
+        let drive = try sideBySideEngine(lanes: 2, changesPerMinute: 480)
+        for index in 0..<3 {
+            _ = try drive.create("/s\(index)", directory: false)
+            _ = try drive.write("/s\(index)", offset: 0, data: Data("s".utf8))
+        }
+        drive.changeBudget.pause(600_000_000_000, window: 60_000_000_000)
+        var left: [UploadRecord] = []
+        XCTAssertLessThan(try seconds { left = try drive.flushUploads(policy: .sync) }, 2, "a sync waited out the pause")
+        XCTAssertEqual(left.count, 3)
+        XCTAssertEqual(backend.commits, 0)
+        drive.useChangeBudget(ChangeBudget())
+        backend.failNotDispatchedError = throttled(retryAfter: 600)
+        XCTAssertLessThan(try seconds { left = try drive.flushUploads(policy: .sync) }, 2, "a sync throttled midway waited")
+        XCTAssertEqual(left.count, 3)
+        backend.failNotDispatchedError = nil
+    }
+
     /// The pause lasts as long as storage said (Retry-After), and an explicit flush isn't held back by it.
     func testASlowDownPausesForRetryAfterButNotAnExplicitFlush() throws {
         let drive = try sideBySideEngine(lanes: 2, changesPerMinute: 480)
@@ -2120,7 +2181,7 @@ final class EngineTests: XCTestCase {
         drive.useChangeBudget(budget)
         _ = try drive.create("/a", directory: false)
         _ = try drive.write("/a", offset: 0, data: Data("a".utf8))
-        backend.failNotDispatchedError = DriveError(EAGAIN, "busy", disposition: .attemptNotDispatched, retryAfterSeconds: 40)
+        backend.failNotDispatchedError = throttled(retryAfter: 40)
         XCTAssertEqual(try drive.flushUploads(policy: backgroundNow).count, 1)
         backend.failNotDispatchedError = nil
         XCTAssertEqual(drive.uploadsPausedFor ?? 0, 40, accuracy: 0.01)

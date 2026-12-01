@@ -477,9 +477,11 @@ public final class ParaAirCloudAPI: @unchecked Sendable {
             // Reported as not sent, a commit that applied made the engine start the file's upload over, so the user's own
             // file came back as a conflict, and deleting it left the published copy in storage.
             var outcome = maybeApplied && mapped.disposition == .attemptNotDispatched ? mapped.with(.ambiguous) : mapped
-            // Storage asked to slow down: the engine pauses background uploads for as long as it said (ChangeBudget).
-            if outcome.code == EAGAIN, let wait = failure.retryAfterSeconds {
-                outcome = DriveError(outcome.code, outcome.message, disposition: outcome.disposition, retryAfterSeconds: wait)
+            // The service throttles this person: the engine pauses background uploads of the account for as long as it
+            // said (ChangeBudget). Not chunk_busy (one chunk's contention) nor too_many_uploads (concurrent sessions).
+            if failure.code == .rateLimited {
+                outcome = DriveError(outcome.code, outcome.message, disposition: outcome.disposition,
+                                     rateLimited: true, retryAfterSeconds: failure.retryAfterSeconds)
             }
             throw ParaAirCloudCallError(drive: outcome, code: failure.code, missing: failure.missing,
                                         retryAfterSeconds: failure.retryAfterSeconds, requestID: response.requestID)

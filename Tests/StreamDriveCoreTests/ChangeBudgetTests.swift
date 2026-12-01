@@ -61,7 +61,7 @@ final class ChangeBudgetTests: XCTestCase {
     func testAPauseIsSharedAndBounded() throws {
         let (one, two, clock) = try pair()
         one.pause(40_000_000_000, window: minute)
-        XCTAssertEqual(two.reserve(1, limit: 10, window: minute), .wait(40_000_000_000))
+        XCTAssertEqual(two.reserve(1, limit: 10, window: minute), .paused(40_000_000_000))
         one.pause(1_000_000_000, window: minute)
         XCTAssertEqual(two.pausedFor(window: minute), 40_000_000_000, "a shorter pause cut a longer one")
         clock.advance(40)
@@ -70,6 +70,28 @@ final class ChangeBudgetTests: XCTestCase {
         XCTAssertEqual(two.pausedFor(window: minute), ChangeBudget.longestPause)
         clock.set(5_000_000_000)
         XCTAssertNil(two.pausedFor(window: minute), "a pause from before a restart held")
+    }
+
+    /// While another process holds the file past the lock timeout, nothing is read or written: no budget for the moment
+    /// and changes go unrecorded, rather than overwriting that process's reservations.
+    func testABusyFileIsNeverWrittenWithoutTheLock() throws {
+        let (one, _, _) = try pair()
+        one.lockTimeout = 0.05
+        guard case .reserved = one.reserve(2, limit: 6, window: minute) else { return XCTFail("nothing reserved") }
+        let file = work.appendingPathComponent("acct.json"), before = try Data(contentsOf: file)
+        let holder = try StateLock(work.appendingPathComponent("acct.lock"))
+        let held = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0), done = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            try? holder.withLock { held.signal(); _ = release.wait(timeout: .now() + 10) }
+            done.signal()
+        }
+        XCTAssertEqual(held.wait(timeout: .now() + 5), .success)
+        XCTAssertEqual(one.reserve(1, limit: 6, window: minute), .wait(100_000_000))
+        one.note(3, window: minute); one.pause(5_000_000_000, window: minute)
+        XCTAssertEqual(try Data(contentsOf: file), before, "the budget file was written without its lock")
+        release.signal(); _ = done.wait(timeout: .now() + 5)
+        XCTAssertEqual(one.used(window: minute), 2)
+        XCTAssertNil(one.pausedFor(window: minute))
     }
 
     /// Keys become safe file names; anything unusual is hashed.

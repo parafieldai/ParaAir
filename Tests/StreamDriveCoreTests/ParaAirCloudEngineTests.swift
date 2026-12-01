@@ -483,4 +483,19 @@ final class ParaAirCloudEngineTests: XCTestCase {
         try engine.remove("/zombie.bin", directory: false)
         XCTAssertNil(fake.contents(driveID: account.driveID, path: "/zombie.bin"), "a file the user deleted must not stay in storage")
     }
+
+    /// 2026-12-01 review: only the service's 429 `rate_limited` pauses the account's background uploads, for its
+    /// Retry-After; `too_many_uploads` ends the pass but pauses nothing.
+    func testOnlyRateLimitedPausesTheAccount() throws {
+        let commit = "POST /v1/drives/{d}/uploads/{u}/commit"
+        let engine = try open()
+        _ = try engine.create("/t.bin", directory: false)
+        _ = try engine.write("/t.bin", offset: 0, data: seededBytes(100, seed: 31))
+        fake.inject(route: commit, status: 429, code: "too_many_uploads", retryAfter: 60)
+        _ = try engine.flushUploads()
+        XCTAssertNil(engine.uploadsPausedFor, "too_many_uploads paused the account")
+        fake.inject(route: commit, status: 429, code: "rate_limited", retryAfter: 60)
+        _ = try engine.flushUploads()
+        XCTAssertEqual(engine.uploadsPausedFor ?? 0, 60, accuracy: 1)
+    }
 }
