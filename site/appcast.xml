@@ -7,6 +7,22 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <description>ParaAir updates</description>
     <language>en</language>
     <item>
+      <title>ParaAir 0.1.0 alpha 18</title>
+      <pubDate>Tue, 01 Dec 2026 16:15:46 GMT</pubDate>
+      <sparkle:version>121</sparkle:version>
+      <sparkle:shortVersionString>0.1.0</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>15.6</sparkle:minimumSystemVersion>
+      <sparkle:fullReleaseNotesLink>https://github.com/parafieldai/ParaAir/releases/tag/v0.1.0-alpha.18</sparkle:fullReleaseNotesLink>
+      <description><![CDATA[<ul>
+<li><strong>Faster reading through folders of small files:</strong> When an app reads a folder's files one after another, ParaAir fetches the next small files ahead of it. Reading 300 small files that weren't on this Mac yet took about 49 s in our test, against 266 s before.</li>
+<li><strong>Steadier uploads:</strong> Upload pacing is shared across your drives, and uploads pause as long as the service asks after it slows them down.</li>
+<li><strong>Offline fixes:</strong> A failed change while offline no longer forgets a folder's cached contents, so files kept available offline stay readable, and a sync while offline ends quickly instead of waiting.</li>
+<li><strong>Clearer errors:</strong> Paths over 1,024 bytes are refused right away with "File name too long" instead of failing to upload.</li>
+</ul>
+]]></description>
+      <enclosure url="https://github.com/parafieldai/ParaAir/releases/download/v0.1.0-alpha.18/ParaAir-0.1.0-alpha.18.zip" length="50801016" type="application/octet-stream" sparkle:edSignature="jq24iCblg3ZmyuAsRBsFEKudhZ8+fh6QwCha+O0855mT8tPQ0GxXYgc56Vvqzwx1UKDYl6IocS2kOnPrAdiCDA=="/>
+    </item>
+    <item>
       <title>ParaAir 0.1.0 alpha 17</title>
       <pubDate>Tue, 01 Dec 2026 06:54:29 GMT</pubDate>
       <sparkle:version>116</sparkle:version>
@@ -232,6 +248,6 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
   </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: gxzuQ9rg9iWhsIDgPIsKbqbMVxuPhIj8HotYsWtdQILRgwxhDLBNNCXCKoHN5mPwvf0BoAxP0WknavUifjk5Bw==
-length: 19130
+edSignature: 2TpUMSuilULWMXWian6nF5JG06sqjEeuln6+dkcyynURFVx72EkpT6NkhPKilheXG6ybig7uI+Y8IkUIyUOLBg==
+length: 20723
 -->
