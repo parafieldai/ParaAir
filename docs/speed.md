@@ -1,6 +1,6 @@
 # ParaAir drive speed
 
-Last updated: 2026-11-29
+Last updated: 2026-12-01
 
 How fast ParaAir drives are, measured through the mounted Finder volume on one Mac, and what limits them. This is the canonical record for speed; the README's [acceptance matrix](../README.md#acceptance-matrix-and-remaining-gates) links here. **No speed claim against Space, Helumi or LucidLink is supported yet**: their drives weren't measured (each needs an account, see [Competitors](#competitors)), and ParaAir's own numbers on this Mac are limited by the network route and, for reads and uploads alike, by the service's per-request CPU limit.
 
@@ -85,6 +85,8 @@ Measured 2026-11-28 through a mounted ParaAir Cloud drive (build 92, about 0.26 
 - the background pass uploaded one file at a time.
 
 Since 2026-11-29 (branch `perf/namespace-ops`): a 404, a fresh listing without the name, or this Mac's own delete or rename away is remembered as absent for the metadata lifetime (until this Mac creates something there or the change feed names it); a rename or delete forgets only what it touched and updates its folders' saved listings; operations on unrelated paths run at once (mkdir, rename and removal requests no longer hold the state lock); the background pass uploads small files four at a time within 480 of the service's 600 changes a minute. mkdir still claims the name on the service (EEXIST across Macs), a rename still uploads pending changes first, and deletes still go to the service at once.
+
+Since 2026-12-01 (branch `fix/engine-audit-findings`): a failed mkdir, rename or delete forgets what this Mac knows there only when it may have happened (a lost reply, a 5xx) or storage contradicted the cache (EEXIST, ENOENT and the like); one that never left the Mac (offline) or that the service refused outright keeps it, so pinned folders stay readable offline. An upload that can't connect to the service gives its two changes back and ends the side-by-side pass, and a full drive or a refused old version ends it too, so an offline `synchronize` returns at once instead of spending the minute's budget and waiting for the next. One file's 5xx or short read doesn't stop the others.
 
 Requests the service gets per operation, as FSKit makes them (a lookup first), 20 each in a folder made on the Mac, from `testNamespaceOperationsAskTheServiceOnce` against the in-memory service:
 

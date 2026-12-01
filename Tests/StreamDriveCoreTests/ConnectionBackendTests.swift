@@ -18,7 +18,10 @@ private final class FakeSession: ConnectionSession, @unchecked Sendable {
     private let lock = NSLock()
     private var calls = 0, readBytes: Int64 = 0, reads: Int64 = 0, isClosed = false
     private var gate: (entered: DispatchSemaphore, release: DispatchSemaphore)?
+    private var moveHook: (() throws -> Void)?
     init(identity: String) { self.identity = identity }
+    /// Runs inside each later `move`, instead of its usual ENOTSUP.
+    var onMove: (() throws -> Void)? { get { lock.withLock { moveHook } } set { lock.withLock { moveHook = newValue } } }
     var callCount: Int { lock.withLock { calls } }
     var closed: Bool { lock.withLock { isClosed } }
     func holdNextRead() -> (entered: DispatchSemaphore, release: DispatchSemaphore) {
@@ -53,7 +56,11 @@ private final class FakeSession: ConnectionSession, @unchecked Sendable {
         try call(); return FileEntry(id: 2, path: commit.path, kind: .file, size: commit.finalSize, modifiedNanoseconds: 0, version: "fake")
     }
     func createDirectory(_ path: String) throws -> FileEntry { try call(); throw DriveError(ENOTSUP, "Fake session") }
-    func move(_ source: String, to destination: String) throws { try call(); throw DriveError(ENOTSUP, "Fake session") }
+    func move(_ source: String, to destination: String) throws {
+        try call()
+        if let hook = onMove { try hook() }
+        throw DriveError(ENOTSUP, "Fake session")
+    }
     func remove(_ path: String, directory: Bool) throws { try call(); throw DriveError(ENOTSUP, "Fake session") }
     func transferMetrics() throws -> TransferMetrics? {
         try lock.withLock {
@@ -73,7 +80,7 @@ final class ConnectionBackendTests: XCTestCase {
         return root
     }
     /// A connection over fake sessions; `sessions` lists every session opened, in order.
-    private func fakeConnection(_ root: URL, clock: TestClock) throws
+    private func fakeConnection(_ root: URL, clock: TestClock, configure: @escaping (FakeSession, Int) -> Void = { _, _ in }) throws
         -> (ConnectionBackend, StorageConnection, ConnectionStore, TestConnectionVault, () -> [FakeSession]) {
         let connection = record(), store = ConnectionStore(root: root), vault = TestConnectionVault()
         try store.authorize(connection, secrets: secrets(connection), vault: vault)
@@ -81,7 +88,8 @@ final class ConnectionBackendTests: XCTestCase {
         let backend = try ConnectionBackend(connectionID: connection.id, store: store, vault: vault, bindVolume: { _ in },
             openSession: { _, _ in
                 let session = FakeSession(identity: "fixture-volume")
-                opened.withLock { sessions.append(session) }
+                let index = opened.withLock { sessions.append(session); return sessions.count - 1 }
+                configure(session, index)
                 return session
             }, now: clock.now)
         return (backend, connection, store, vault, { opened.withLock { sessions } })
@@ -130,6 +138,30 @@ final class ConnectionBackendTests: XCTestCase {
         XCTAssertEqual(after.objectGetRequests, 3)
         XCTAssertGreaterThanOrEqual(after.objectReadBytes, during.objectReadBytes)
         XCTAssertEqual(old.callCount, 2, "No call reached the old session after rotation")
+    }
+
+    /// A rename whose first attempt may have reached storage (its session closed under it by a credential rotation)
+    /// stays of unknown outcome when the retry on the new session fails before sending: the engine then forgets what it
+    /// knew there instead of trusting a "not sent" that only the retry can claim.
+    func testARetryThatSendsNothingKeepsTheFirstAttemptsUnknownOutcome() throws {
+        let clock = TestClock()
+        let (backend, connection, _, vault, sessions) = try fakeConnection(try workspace(), clock: clock) { session, index in
+            guard index > 0 else { return }
+            session.onMove = { throw DriveError(ENETDOWN, "Fixture offline", disposition: .attemptNotDispatched) }
+        }
+        defer { try? backend.close() }
+        XCTAssertEqual(try backend.stat("/").kind, .directory)
+        let first = try XCTUnwrap(sessions().first)
+        first.onMove = {
+            try vault.save(self.secrets(connection, suffix: "two"), id: connection.id)
+            clock.advance(16)
+            throw DriveError(EBADF, "The connection closed under the request")
+        }
+        XCTAssertThrowsError(try backend.move("/a", to: "/b")) {
+            XCTAssertEqual(($0 as? DriveError)?.code, ENETDOWN)
+            XCTAssertEqual(($0 as? DriveError)?.disposition, .ambiguous)
+        }
+        XCTAssertEqual(sessions().count, 2, "the rename wasn't retried on a new session")
     }
 
     func testDisconnectStopsNativeIOWithinOneCall() throws {
