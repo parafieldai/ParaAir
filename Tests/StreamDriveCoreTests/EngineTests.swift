@@ -11,6 +11,7 @@ private final class ObservedBackend: StorageBackend, @unchecked Sendable {
         var ranges: [(Int64, Int)] = []
         var reads: [(path: String, offset: Int64)] = []
         var offline = false
+        var offlineSendsNothing = false
         var failAfterCommit = false
         var lostReplyErrno = ECONNRESET
         var failBeforeCommit = false
@@ -40,6 +41,9 @@ private final class ObservedBackend: StorageBackend, @unchecked Sendable {
     var stats: Int { with { $0.stats } }
     var lists: Int { with { $0.lists } }
     var offline: Bool { get { with { $0.offline } } set { with { $0.offline = newValue } } }
+    /// Offline failures report that nothing was sent (`.attemptNotDispatched`), as ParaAir Cloud's transport does for
+    /// no network; otherwise they leave the outcome unknown.
+    var offlineSendsNothing: Bool { get { with { $0.offlineSendsNothing } } set { with { $0.offlineSendsNothing = newValue } } }
     var failAfterCommit: Bool { get { with { $0.failAfterCommit } } set { with { $0.failAfterCommit = newValue } } }
     /// The errno of the injected lost reply.
     var lostReplyErrno: Int32 { get { with { $0.lostReplyErrno } } set { with { $0.lostReplyErrno = newValue } } }
@@ -57,7 +61,10 @@ private final class ObservedBackend: StorageBackend, @unchecked Sendable {
     /// Runs inside list, after storage answered and before the engine records the result.
     var onList: ((String) -> Void)? { get { with { $0.onList } } set { with { $0.onList = newValue } } }
     init(_ root: URL) throws { base = try LocalDirectoryBackend(root: root) }
-    func available() throws { if offline { throw DriveError(ENETDOWN, "Fixture offline") } }
+    func available() throws {
+        let (down, unsent) = with { ($0.offline, $0.offlineSendsNothing) }
+        if down { throw DriveError(ENETDOWN, "Fixture offline", disposition: unsent ? .attemptNotDispatched : .ambiguous) }
+    }
     func stat(_ p: String) throws -> FileEntry { with { $0.stats += 1 }; try available(); return try base.stat(p) }
     func list(_ p: String) throws -> [FileEntry] {
         with { $0.lists += 1 }; try available()
@@ -2056,5 +2063,160 @@ final class EngineTests: XCTestCase {
 
         moveGate.release.signal()
         XCTAssertNoThrow(try moving.result())
+    }
+
+    // MARK: Audit fixes (2026-12-01)
+
+    /// A2: a mkdir, rename or removal that never reached storage (offline, nothing sent) changed nothing, so what this
+    /// Mac knows stays: a pinned folder is still listed, looked up and read offline.
+    func testANamespaceChangeThatNeverReachedStorageKeepsAPinnedFolderReadableOffline() throws {
+        try FileManager.default.createDirectory(at: remote.appendingPathComponent("p"), withIntermediateDirectories: false)
+        try seed("p/a", Data("pinned".utf8))
+        let drive = try cloudLikeEngine(listings: true)
+        try drive.pin("/p")
+        XCTAssertEqual(try drive.list("/p").map(\.name), ["a"])
+        expectError(ENOENT, try drive.stat("/p/new"))
+        backend.offline = true; backend.offlineSendsNothing = true
+        expectError(ENETDOWN, try drive.move("/p/a", to: "/p/b"))
+        expectError(ENETDOWN, try drive.remove("/p/a", directory: false))
+        expectError(ENETDOWN, try drive.create("/p/new", directory: true))
+        XCTAssertEqual(try drive.list("/p").map(\.name), ["a"], "a change that sent nothing dropped the pinned folder's listing")
+        XCTAssertEqual(try drive.stat("/p/a").size, 6)
+        XCTAssertEqual(try drive.read("/p/a", offset: 0, length: 6), Data("pinned".utf8))
+        expectError(ENOENT, try drive.stat("/p/b"))
+    }
+
+    /// A3: an offline `.sync` with a backlog larger than the minute's change budget ends at the first upload that sent
+    /// nothing and refunds what it reserved, instead of booking the whole budget and waiting for the next minute. A full
+    /// drive (EDQUOT) ends a pass the same way. The budget is intact for the next pass.
+    func testAnOfflineSyncEndsAtOnceAndLeavesTheChangeBudgetUnspent() throws {
+        let drive = try sideBySideEngine(lanes: 4, changesPerMinute: 8)
+        for index in 0..<20 {
+            _ = try drive.create("/f\(index)", directory: false)
+            _ = try drive.write("/f\(index)", offset: 0, data: Data("f".utf8))
+        }
+        backend.failNotDispatched = ENETDOWN
+        let elapsed = try seconds { XCTAssertEqual(try drive.flushUploads(policy: .sync).count, 20) }
+        XCTAssertLessThan(elapsed, 5, "an offline sync waited for the change budget")
+        XCTAssertLessThanOrEqual(backend.commits, 4, "the pass went on offline")
+        let offlineAttempts = backend.commits
+        backend.failNotDispatched = EDQUOT
+        XCTAssertEqual(try drive.flushUploads(policy: backgroundNow).count, 20)
+        XCTAssertLessThanOrEqual(backend.commits - offlineAttempts, 4, "the pass went on with the drive full")
+        backend.failNotDispatched = nil
+        XCTAssertEqual(try drive.flushUploads(policy: backgroundNow).count, 16)
+        XCTAssertEqual(backend.committedPaths.count, 4, "failed attempts that sent nothing spent the change budget")
+    }
+
+    /// A4: names that would reach storage are held to the service's rules where they are made: a whole path over 1,024
+    /// bytes (ENAMETOOLONG), a component starting with a combining mark (EINVAL), for new files and folders, rename
+    /// targets and kept copies. Before, such a file was accepted here and refused at every upload.
+    func testNamesTheServiceRefusesAreRefusedWhenMade() throws {
+        let drive = try engine()
+        let deep = (0..<4).map { _ in "/" + String(repeating: "d", count: 250) }.joined() // 1,004 bytes
+        expectError(ENAMETOOLONG, try drive.create(deep + "/" + String(repeating: "f", count: 20), directory: false))
+        expectError(ENAMETOOLONG, try drive.create(deep + "/" + String(repeating: "f", count: 20), directory: true))
+        expectError(EINVAL, try drive.create("/\u{0301}accent", directory: false))
+        expectError(EINVAL, try drive.create("/a/\u{0301}b", directory: true)) // one grapheme "/́" to Swift
+        try seed("a", Data("a".utf8))
+        expectError(ENAMETOOLONG, try drive.move("/a", to: deep + "/" + String(repeating: "f", count: 20)))
+        expectError(EINVAL, try drive.move("/a", to: "/\u{20DD}ring"))
+        expectError(ENAMETOOLONG, try drive.keepMine(deep + "/x", as: String(repeating: "k", count: 20)))
+        expectError(EINVAL, try drive.keepMine("/a", as: "\u{0301}copy"))
+        XCTAssertTrue(try drive.uploads().isEmpty)
+        XCTAssertNoThrow(try Engine.validateStoragePath(String(repeating: "/" + String(repeating: "x", count: 255), count: 4))) // 1,024
+        expectError(ENAMETOOLONG, try Engine.validateStoragePath("/" + String(repeating: "x", count: 1024)))
+        XCTAssertNoThrow(try Engine.validateStoragePath("/caf\u{0065}\u{0301}"), "a mark after the first character is fine")
+    }
+
+    /// A5: after the wall clock steps forward and back, metadata stamped while it was ahead expires instead of answering
+    /// until the clock catches up (a per-process clock floor kept it fresh for good).
+    func testCachedMetadataExpiresAfterTheClockStepsForwardAndBack() throws {
+        try seed("a", Data("a".utf8))
+        let drive = try cloudLikeEngine()
+        let real = nanoseconds(), day: Int64 = 86_400_000_000_000
+        drive.wallClock = { real + day }
+        XCTAssertEqual(try drive.stat("/a").size, 1)
+        drive.wallClock = { real }
+        try seed("a", Data("longer".utf8))
+        XCTAssertEqual(try drive.stat("/a").size, 6, "metadata stamped before the clock went back never expired")
+    }
+
+    /// A5: an upload's retry backoff, set while the clock was a day ahead, elapses once the clock is back, rather than
+    /// holding the file for a day.
+    func testUploadBackoffElapsesAfterTheClockStepsBack() throws {
+        let drive = try engine()
+        let policy = UploadPolicy(closedIdleNanoseconds: 0, openIdleNanoseconds: 0, pressureFraction: 1, respectsBackoff: true,
+                                  waitsWhileOffline: false)
+        let real = nanoseconds(), day: Int64 = 86_400_000_000_000
+        drive.wallClock = { real + day }
+        _ = try drive.create("/f", directory: false)
+        _ = try drive.write("/f", offset: 0, data: Data("f".utf8))
+        backend.failNotDispatched = EACCES
+        XCTAssertEqual(try drive.flushUploads(policy: policy).count, 1)
+        backend.failNotDispatched = nil
+        XCTAssertEqual(try drive.flushUploads(policy: policy).count, 1, "the backoff didn't hold")
+        drive.wallClock = { real }
+        XCTAssertTrue(try drive.flushUploads(policy: policy).isEmpty, "the backoff waited out the clock step")
+    }
+
+    /// A5: pruning keeps another process's fresh fence and change mark after this engine's clock went ahead and back,
+    /// and keeps ones stamped in the future; only those more than 10 minutes old go.
+    func testPruningKeepsFreshAndFutureFencesAndChangeMarks() throws {
+        struct Fence: Codable { var id: String; var paths: [String]; var pid: Int32; var at: Int64 }
+        struct Mark: Codable { var path: String; var at: Int64; var seq: UInt64 }
+        let drive = try cloudLikeEngine()
+        let real = nanoseconds(), hour: Int64 = 3_600_000_000_000
+        drive.wallClock = { real + 24 * hour }
+        _ = try drive.create("/ahead", directory: false)
+        drive.wallClock = { real }
+        let db = try Database(state.appendingPathComponent("state.sqlite3")), alive = getppid()
+        for (name, at) in [("fresh", real), ("future", real + hour), ("old", real - hour)] {
+            try db.put("nsbusy", name, Fence(id: name, paths: ["/elsewhere/" + name], pid: alive, at: at))
+            try db.put("nschange", "/mark-" + name, Mark(path: "/mark-" + name, at: at, seq: 1))
+        }
+        for index in 0..<256 { _ = try drive.create("/f\(index)", directory: false) }
+        let fences: [Fence] = try db.all("nsbusy"), marks: [Mark] = try db.all("nschange")
+        XCTAssertEqual(Set(fences.map(\.id)), ["fresh", "future"])
+        XCTAssertTrue(marks.contains { $0.path == "/mark-fresh" }, "another process's fresh change mark was pruned")
+        XCTAssertTrue(marks.contains { $0.path == "/mark-future" })
+        XCTAssertFalse(marks.contains { $0.path == "/mark-old" })
+    }
+
+    /// A6: a removal that happened in storage is recorded even when the payload cleanup after it fails: the file reads
+    /// as gone, not as still there.
+    func testARemovalInStorageIsRecordedEvenWhenCleanupFails() throws {
+        try seed("a", Data("a".utf8))
+        let drive = try cloudLikeEngine(listings: true)
+        XCTAssertEqual(try drive.list("/").map(\.name), ["a"])
+        try withUnremovableOrphan {
+            XCTAssertNoThrow(try drive.remove("/a", directory: false))
+        }
+        expectError(ENOENT, try drive.stat("/a"))
+        XCTAssertEqual(try drive.list("/").map(\.name), [])
+    }
+
+    /// A6: a rename that happened in storage is recorded even when the cleanup after moving its housekeeping files fails.
+    func testARenameInStorageIsRecordedEvenWhenCleanupFails() throws {
+        try FileManager.default.createDirectory(at: remote.appendingPathComponent("d"), withIntermediateDirectories: false)
+        try seed("d/x", Data("x".utf8))
+        let drive = try cloudLikeEngine(listings: true)
+        XCTAssertEqual(try drive.list("/").map(\.name), ["d"])
+        _ = try drive.create("/d/.DS_Store", directory: false)
+        _ = try drive.write("/d/.DS_Store", offset: 0, data: Data("finder".utf8))
+        try withUnremovableOrphan {
+            XCTAssertNoThrow(try drive.move("/d", to: "/e"))
+        }
+        expectError(ENOENT, try drive.stat("/d"))
+        XCTAssertEqual(try drive.stat("/e/x").size, 1)
+        XCTAssertEqual(try drive.list("/").map(\.name), ["e"])
+    }
+    /// Runs `body` while the journal folder holds a leftover payload that can't be deleted, so recoverOrphans throws.
+    private func withUnremovableOrphan(_ body: () throws -> Void) throws {
+        let folder = state.appendingPathComponent("journal")
+        try Data().write(to: folder.appendingPathComponent(".tmp-orphan"))
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: folder.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path) }
+        try body()
     }
 }

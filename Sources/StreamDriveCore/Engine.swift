@@ -512,12 +512,15 @@ public final class Engine {
     private var recentChanges: [(id: UUID, at: UInt64, count: Int, inFlight: Bool)] = []
     /// Sliding window for `tuning.changesPerMinute`; shortened in unit tests.
     var changeBudgetWindowNanoseconds: UInt64 = 60_000_000_000
-    /// Process-monotonic floor for `now()` so backward wall-clock steps cannot move local timestamps backwards. Guarded by `memory`.
-    private var lastClock: Int64 = 0
+    /// Wall-clock nanoseconds for stamps shared with other processes (`now()`); replaced in unit tests to step the clock.
+    /// In-process intervals use uptime (`DispatchTime`), which wall-clock steps don't move.
+    var wallClock: () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1_000_000_000) }
     /// Where small changes upload side by side (uploadSideBySide).
     private let uploadLaneQueue = DispatchQueue(label: "dev.streamdrive.engine.uploads", qos: .utility, attributes: .concurrent)
     /// A change up to this size uploads beside others in a background pass: one chunk of ParaAir Cloud's.
     static let smallUploadBytes: Int64 = 4 << 20
+    /// The longest retry backoff of a failing upload (uploadOnce).
+    static let longestUploadBackoff: Int64 = 900_000_000_000
     private let tuning: EngineTuning
     private var metadataLifetime: Int64 { tuning.metadataLifetimeNanoseconds }
     // Guarded by `memory`.
@@ -603,13 +606,19 @@ public final class Engine {
         try DurableIO.write(Data(wanted.utf8), to: marker)
     }
 
-    private func now() -> Int64 {
-        let raw = Int64(Date().timeIntervalSince1970 * 1_000_000_000)
-        return memory.withLock {
-            let next = raw > lastClock ? raw : (lastClock &+ 1)
-            lastClock = next
-            return next
-        }
+    /// The wall clock, as every process on this Mac reads it. No per-process floor: one stuck ahead after the clock
+    /// stepped forward and back made caches never expire, backoff never elapse and other processes' fresh fences and
+    /// change marks look old. Stamps compared with it go through `isFresh` and `isDue`, which allow for steps.
+    private func now() -> Int64 { wallClock() }
+    /// Whether a wall-clock `stamp` is younger than `lifetime` at `clock`. A stamp in the future means the clock went back
+    /// since it was taken: its age is unknown, so it counts as expired and the next lookup asks storage again.
+    private func isFresh(_ stamp: Int64, within lifetime: Int64, at clock: Int64) -> Bool {
+        stamp <= clock && clock - stamp < lifetime
+    }
+    /// Whether a persisted retry time `next`, set at most `longest` after the attempt, has come at `clock`. One further
+    /// away than `longest` was set before the clock went back, so it counts as come rather than waiting out the step.
+    private func isDue(_ next: Int64, longest: Int64, at clock: Int64) -> Bool {
+        clock >= next || next - clock > longest
     }
     private func currentSeq() throws -> UInt64 {
         (try db.get("feed", "seq") as NamespaceSequence?)?.seq ?? 0
@@ -634,6 +643,14 @@ public final class Engine {
         guard let code = (error as? DriveError)?.code else { return false }
         if code == ENOTSUP { return ParaAirCloudOutcome.of(error) == .updateRequired }
         return [EIO, ENETDOWN, ENETUNREACH, EHOSTUNREACH, ECONNRESET, ECONNREFUSED, ETIMEDOUT, ENOTCONN].contains(code)
+    }
+    /// Whether a failed commit proves the uploads after it would fail the same way without reaching storage: this Mac
+    /// is offline (or storage refuses this version) and nothing was sent, or the drive is full. Such a failure sent
+    /// nothing that counts against the change budget, and ends a side-by-side pass (uploadSideBySide).
+    private func stopsUploadPass(_ error: Error) -> Bool {
+        guard let failure = error as? DriveError else { return false }
+        if failure.code == EDQUOT { return true }
+        return failure.disposition == .attemptNotDispatched && isOfflineError(error)
     }
     /// Records metadata learned from a publication or namespace change.
     private func record(_ entry: FileEntry) throws {
@@ -670,11 +687,11 @@ public final class Engine {
         guard path != "/" else { return false }
         let clock = now()
         if let absence: Absence = try db.get("absent", path) {
-            if clock - absence.verified < metadataLifetime { return true }
+            if isFresh(absence.verified, within: metadataLifetime, at: clock) { return true }
             try db.delete("absent", path)
         }
         let folder = parent(path), lifetime = min(tuning.listingLifetimeNanoseconds, metadataLifetime)
-        guard lifetime > 0, let stamp: ListingStamp = try db.get("listingat", folder), clock - stamp.verified < lifetime,
+        guard lifetime > 0, let stamp: ListingStamp = try db.get("listingat", folder), isFresh(stamp.verified, within: lifetime, at: clock),
               try !invalidatedSince(stamp.seq, started: stamp.verified),
               try !listingsDroppedSince(stamp.seq, started: stamp.verified),
               let saved: [FileEntry] = try db.get("listing", folder) else { return false }
@@ -745,7 +762,7 @@ public final class Engine {
             let seq = try currentSeq()
             if let _: Journal = try db.get("journal", path) { return (false, true, seq) }
             let cached: Metadata? = try db.get("metadata", path)
-            if !force, let cached, now() - cached.verified < metadataLifetime { return (false, true, seq) }
+            if !force, let cached, isFresh(cached.verified, within: metadataLifetime, at: now()) { return (false, true, seq) }
             // Storage was found not to have it a moment ago (a lookup just before a create asks twice).
             if !force, cached == nil, try knownAbsent(path) { throw DriveError(ENOENT, "No such file") }
             return (true, cached != nil, seq)
@@ -810,7 +827,7 @@ public final class Engine {
             // A listing fetched within the listing lifetime, and not dropped since by a change, answers without storage.
             // A pin always enumerates storage, so it never completes on a listing older than what storage holds.
             guard exceptPin == nil, tuning.listingLifetimeNanoseconds > 0, let stamp: ListingStamp = try db.get("listingat", path),
-                  clock - stamp.verified < tuning.listingLifetimeNanoseconds,
+                  isFresh(stamp.verified, within: tuning.listingLifetimeNanoseconds, at: clock),
                   try !invalidatedSince(stamp.seq, started: stamp.verified),
                   try !listingsDroppedSince(stamp.seq, started: stamp.verified),
                   let saved: [FileEntry] = try db.get("listing", path) else { return (clock, seq, nil) }
@@ -929,7 +946,7 @@ public final class Engine {
                         if var row: Block = try db.get("block", key) {
                             cachedLength = row.length
                             // Recency for eviction; at most one update per block per second.
-                            if clock - row.accessed > 1_000_000_000 { row.accessed = clock; try db.put("block", key, row) }
+                            if !isFresh(row.accessed, within: 1_000_000_000, at: clock) { row.accessed = clock; try db.put("block", key, row) }
                         }
                         fetches.append(.init(offset: blockOffset, key: key, cachedLength: cachedLength, ranges: [at..<stop]))
                     }
@@ -1063,20 +1080,38 @@ public final class Engine {
                 try DurableIO.write(data, to: journal.appendingPathComponent(blob))
                 pending.segments.append(Segment(offset: offset, length: Int64(data.count), blob: blob))
             }
-            pending.size = max(pending.size, offset + Int64(data.count)); pending.modified = now()
+            pending.size = max(pending.size, offset + Int64(data.count))
+            // Never earlier than before, even after the clock went back: a write after a background pass chose the file
+            // must move `modified` past the pass's cutoff (flushUploads).
+            pending.modified = max(now(), pending.modified &+ 1)
             return data.count
         }
         touched(path)
         return wrote
     }
-    private func validateComponentLengths(_ canonical: String) throws {
-        for part in canonical.split(separator: "/") where part.utf8.count > 255 {
-            throw DriveError(ENAMETOOLONG, "File name exceeds 255 bytes")
+    /// The service's rules for a name that reaches storage (`contract/paraair-cloud-v1/README.md`, `paths.json`): each
+    /// component at most 255 UTF-8 bytes and the whole path at most 1,024 (ENAMETOOLONG), no component starting with a
+    /// combining mark (EINVAL). Checked here, where a name is made, because storage refusing it only at upload leaves a
+    /// file that can never upload and a `synchronize` that keeps failing. Components split at each `/` scalar:
+    /// `canonicalPath` splits by grapheme cluster, where a `/` followed by a combining mark doesn't split.
+    static func validateStoragePath(_ canonical: String) throws {
+        guard canonical.utf8.count <= 1024 else { throw DriveError(ENAMETOOLONG, "File path exceeds 1,024 bytes") }
+        for part in canonical.unicodeScalars.split(separator: "/") {
+            guard String(String.UnicodeScalarView(part)).utf8.count <= 255 else {
+                throw DriveError(ENAMETOOLONG, "File name exceeds 255 bytes")
+            }
+            if let first = part.first {
+                switch first.properties.generalCategory {
+                case .nonspacingMark, .spacingMark, .enclosingMark:
+                    throw DriveError(EINVAL, "File name starts with a combining mark")
+                default: break
+                }
+            }
         }
     }
     public func create(_ value: String, directory: Bool) throws -> FileEntry {
         let path = try canonicalPath(value)
-        try validateComponentLengths(path)
+        try Self.validateStoragePath(path)
         try refuseIfReadOnly(path)
         if Housekeeping.isRefused(path) || (directory && Housekeeping.isLocalOnly(path)) {
             throw DriveError(EACCES, "macOS system folders are not stored on this drive")
@@ -1096,7 +1131,7 @@ public final class Engine {
             try refuseIfUpdateRequired(path)
             if let _: Journal = try db.get("journal", path) { throw DriveError(EEXIST, "Path already exists") }
             // Made since the check above, by another create here or in another process.
-            if let made: Metadata = try db.get("metadata", path), now() - made.verified < metadataLifetime {
+            if let made: Metadata = try db.get("metadata", path), isFresh(made.verified, within: metadataLifetime, at: now()) {
                 throw DriveError(EEXIST, "Path already exists")
             }
             // A rename or removal here or above is in storage now, or ended since the checks (in another process, before
@@ -1118,7 +1153,7 @@ public final class Engine {
             catch {
                 // EEXIST: another device has it, so what this Mac remembered as absent there (a record, or its folder's
                 // listing) is wrong. Another failure may have made it all the same (a reply lost on the way).
-                forgetAfterFailedChange([path], releasingFence: fence); throw error
+                forgetAfterFailedChange([path], after: error, releasingFence: fence); throw error
             }
             try lock.withLock {
                 try releaseFenceInLock(fence)
@@ -1151,7 +1186,7 @@ public final class Engine {
         try withWritableJournal(path, cleansUp: true) { pending in
             guard size >= 0 else { throw DriveError(EINVAL, "Negative file size") }
             try ensureJournalSpace(0, drainable: true)
-            pending.size = size; pending.baseVisibleSize = min(pending.baseVisibleSize, size); pending.modified = now()
+            pending.size = size; pending.baseVisibleSize = min(pending.baseVisibleSize, size); pending.modified = max(now(), pending.modified &+ 1)
             pending.segments = Journal.clip(pending.segments, to: size)
         }
         touched(path)
@@ -1345,10 +1380,10 @@ public final class Engine {
         let writes = memory.withLock { lastWrite }
         var eligible: [(item: Journal, cutoff: Int64)] = []
         for item in pending where item.state != "conflict" && !Housekeeping.staysLocal(item.path) {
-            if policy.respectsBackoff, let next = item.nextAttemptAt, clock < next { continue }
+            if policy.respectsBackoff, let next = item.nextAttemptAt, !isDue(next, longest: Self.longestUploadBackoff, at: clock) { continue }
             if item.sealed || pressure { eligible.append((item, .max)); continue }
             // After a restart only the persisted wall-clock modification time is known.
-            let idle = writes[item.path].map { uptime > $0 ? Int64(clamping: uptime - $0) : 0 } ?? max(0, clock - item.modified)
+            let idle = writes[item.path].map { uptime > $0 ? Int64(clamping: uptime - $0) : 0 } ?? (clock >= item.modified ? clock - item.modified : .max)
             let threshold = isOpenForWriting(item.path) ? policy.openIdleNanoseconds : policy.closedIdleNanoseconds
             // A write after this check moves `modified` past the cutoff and skips the file when an idle delay applies.
             if idle >= threshold { eligible.append((item, threshold == 0 ? .max : item.modified)) }
@@ -1379,7 +1414,8 @@ public final class Engine {
     /// time, oldest first; a larger one goes alone once those before it are done. Background passes stop starting uploads
     /// when this Mac's change budget for the minute is spent; `.sync` passes (`waitsForChangeBudget`) pace across the
     /// window so all non-backoff files drain without hitting 429s. Both stop when storage asks to slow down (EAGAIN:
-    /// `rate_limited`, `too_many_uploads`). Each file keeps its own retry backoff, as before.
+    /// `rate_limited`, `too_many_uploads`), and when an upload fails offline or on a full drive (stopsUploadPass), which
+    /// refunds its reservation. Each file keeps its own retry backoff, as before.
     private func uploadSideBySide(_ eligible: [(path: String, cutoff: Int64, length: Int64)],
                                   waitsForChangeBudget: Bool = false, respectsBackoff: Bool = true) {
         final class SlowDown: @unchecked Sendable {
@@ -1394,6 +1430,9 @@ public final class Engine {
                             waitsForChangeBudget: waitsForChangeBudget, shouldStopWaiting: { slowDown.wasAsked },
                             budgetReservation: reservation)
             } catch let error as DriveError where error.code == EAGAIN && respectsBackoff {
+                slowDown.ask()
+            } catch where stopsUploadPass(error) {
+                // Offline or full: every upload after this one would fail the same way.
                 slowDown.ask()
             } catch {}
         }
@@ -1592,6 +1631,12 @@ public final class Engine {
             self.published(path, lock: pathLock, sealedAt: sealedAt)
             onPublished?(published)
         } catch {
+            // Nothing reached storage (offline, or refused before sending, as when the drive is full): the reservation
+            // goes back, so a pass of many such failures doesn't spend the minute's budget and then wait for it.
+            if stopsUploadPass(error), let unsent = spentReservation {
+                spentReservation = nil
+                refundChangeBudget(unsent)
+            }
             // A namespace errno from the publishing step is ambiguous. Once the commit
             // fence reports this transaction absent, it is a namespace rejection.
             var disposition = (error as? DriveError)?.disposition ?? .ambiguous
@@ -1624,7 +1669,7 @@ public final class Engine {
                 let failures = (pending.failures ?? 0) + 1, clock = now()
                 pending.failures = failures
                 if pending.failingSince == nil { pending.failingSince = clock }
-                pending.nextAttemptAt = clock + min(900_000_000_000, Int64(2_000_000_000) << Int64(min(failures - 1, 9)))
+                pending.nextAttemptAt = clock + min(Self.longestUploadBackoff, Int64(2_000_000_000) << Int64(min(failures - 1, 9)))
                 pending.lastErrno = code
                 pending.lastError = "Remote commit failed (errno \(code)); local data is retained"
             }
@@ -1719,7 +1764,7 @@ public final class Engine {
     }
     public func move(_ source: String, to destination: String) throws {
         let from = try canonicalPath(source), to = try canonicalPath(destination)
-        try validateComponentLengths(to)
+        try Self.validateStoragePath(to)
         try refuseIfReadOnly(from)
         if Housekeeping.isRefused(from) { throw DriveError(ENOENT, "No such file") }
         if Housekeeping.isRefused(to) { throw DriveError(EACCES, "macOS system folders are not stored on this drive") }
@@ -1747,14 +1792,13 @@ public final class Engine {
         noteStorageChanges(1)
         let moved: FileEntry?
         do { moved = try backend.moveReturningEntry(from, to: to) }
-        catch { forgetAfterFailedChange([from, to], releasingFence: fence); throw error }
+        catch { forgetAfterFailedChange([from, to], after: error, releasingFence: fence); throw error }
         try lock.withLock {
             try releaseFenceInLock(fence)
             noteIndexChange()
-            // Housekeeping files written meanwhile follow too.
-            let pending: [Journal] = try db.all("journal")
-            try rekeyLocalFiles(pending, from: from, to: to)
-            try rekeyConflictRecords(from: from, to: to)
+            // The rename is in storage: record it first, right after the fence's release under the same lock, before
+            // anything that may fail. Recorded later, a failure in between left the destination "absent" and the source
+            // showing, and a lookup in another process could record what it fetched before the rename.
             try db.transaction {
                 // Only what the rename touched: both names and everything beneath them, and the two folders' listings.
                 try noteNamespaceChange(from); try noteNamespaceChange(to)
@@ -1762,9 +1806,13 @@ public final class Engine {
                 // What this Mac remembered as absent at the destination is there now; the source is gone.
                 try db.deleteSubtree("absent", to); try db.put("absent", from, Absence(verified: now(), seq: try advanceSeq()))
                 if let moved, moved.path == to { try record(moved); try updateSavedListing(with: moved) } else { try dropSavedListing(parent(to)) }
+                // Cached content remains evictable; pin snapshots must be recreated.
+                try invalidatePins(under: from); try invalidatePins(under: to)
             }
-            // Cached content remains evictable; pin snapshots must be recreated.
-            try invalidatePins(under: from); try invalidatePins(under: to)
+            // Housekeeping files written meanwhile follow too.
+            let pending: [Journal] = try db.all("journal")
+            try rekeyLocalFiles(pending, from: from, to: to)
+            try rekeyConflictRecords(from: from, to: to)
         }
     }
     public func remove(_ value: String, directory: Bool) throws {
@@ -1792,6 +1840,8 @@ public final class Engine {
         } }
         defer { endFence(fence) }
         noteStorageChanges(1)
+        // Set once something beneath was removed: a later failure leaves storage changed all the same.
+        var removedLeftovers = false
         do {
             do { try backend.remove(path, directory: directory) }
             catch let error as DriveError where directory && error.code == ENOTEMPTY {
@@ -1799,26 +1849,29 @@ public final class Engine {
                 // storage still counts them, so a folder holding only those is emptied.
                 let leftovers = try backend.list(path)
                 guard !leftovers.isEmpty, leftovers.allSatisfy(Housekeeping.hides) else { throw error }
-                for entry in leftovers { try backend.remove(entry.path, directory: entry.kind == .directory) }
+                for entry in leftovers { try backend.remove(entry.path, directory: entry.kind == .directory); removedLeftovers = true }
                 try backend.remove(path, directory: true)
             }
-        } catch { forgetAfterFailedChange([path], releasingFence: fence); throw error }
+        } catch {
+            forgetAfterFailedChange([path], after: removedLeftovers ? DriveError(EIO, "Removal partly done") : error, releasingFence: fence)
+            throw error
+        }
         try lock.withLock {
             try releaseFenceInLock(fence)
             let pending: [Journal] = try db.all("journal")
             noteIndexChange()
+            // The removal is in storage: record it in one transaction, before the payload cleanup, which may fail
+            // (recoverOrphans) and is not a failed removal. Later passes reclaim what it leaves.
             try db.transaction {
                 for item in pending where Housekeeping.staysLocal(item.path) && contains(path, item.path) { try db.delete("journal", item.path) }
                 let records: [ConflictCopyRecord] = try db.all("conflictcopy")
                 for record in records where contains(path, record.path) { try db.delete("conflictcopy", record.path) }
-            }
-            try recoverOrphans()
-            try db.transaction {
                 // Only what the removal touched: the path and everything beneath it, and its folder's listing.
                 try noteNamespaceChange(path); try forgetSubtree(path); try removeFromSavedListing(path)
                 try db.put("absent", path, Absence(verified: now(), seq: try advanceSeq()))
+                try invalidatePins(under: path)
             }
-            try invalidatePins(under: path)
+            try? recoverOrphans()
         }
     }
     /// Renames a local-only file. The destination folder must exist; an existing
@@ -1849,7 +1902,8 @@ public final class Engine {
                 try db.put("journal", item.path, item)
             }
         }
-        try recoverOrphans()
+        // Payloads of replaced files; a failed cleanup is not a failed rename. Later passes reclaim them.
+        try? recoverOrphans()
     }
     /// Records of conflict copies follow a rename; those of copies a rename replaced go.
     private func rekeyConflictRecords(from: String, to: String) throws {
@@ -1936,6 +1990,8 @@ public final class Engine {
         changesSincePrune += 1
         guard changesSincePrune >= 256 else { return }
         changesSincePrune = 0
+        // Only marks stamped more than 10 minutes ago go. One stamped in the future (the clock went back since) stays: it
+        // may be another process's fresh change, and a kept mark costs only a row (marks order by `seq`, not time).
         let stale = clock - 600_000_000_000
         for kind in ["nschange", "lschange"] {
             for old in try db.all(kind, as: NamespaceChange.self) where old.at < stale { try db.delete(kind, old.path) }
@@ -1983,11 +2039,27 @@ public final class Engine {
     private func forgetSubtree(_ path: String) throws {
         try db.deleteSubtree("metadata", path); try db.deleteSubtree("listing", path); try db.deleteSubtree("listingat", path)
     }
+    /// Whether a mkdir, rename or removal that failed with `error` may have changed storage, or showed that what this
+    /// Mac remembers there is wrong. Neither when it never reached storage (offline, signed out, storage refusing this
+    /// version) or storage refused it outright (no permission, read-only, full, an invalid name): `.attemptNotDispatched`,
+    /// which ParaAir Cloud reports for transport failures and 4xx answers, and only when no earlier attempt of the call
+    /// may have applied. A refusal that contradicts this Mac's view (EEXIST, ENOENT, ...) or an unknown outcome
+    /// (a lost reply, a 5xx, a backend that doesn't say) may have.
+    private func failedChangeMayHaveAltered(_ error: Error) -> Bool {
+        guard let failure = error as? DriveError else { return true }
+        if [EEXIST, ENOENT, ENOTDIR, EISDIR, ENOTEMPTY, ESTALE].contains(failure.code) { return true }
+        return failure.disposition != .attemptNotDispatched
+    }
     /// After a mkdir, rename or removal at `paths` failed in storage, or its answer was lost (it may have happened all
     /// the same): forgets what this Mac remembers there and beneath (metadata, absences, listings) and the folders'
-    /// listings, and notes the change, so the next lookups ask storage. Takes the state lock; never throws, so the
-    /// storage error is what the caller reports.
-    private func forgetAfterFailedChange(_ paths: [String], releasingFence fence: String? = nil) {
+    /// listings, and notes the change, so the next lookups ask storage. A failure that changed nothing and contradicts
+    /// nothing (failedChangeMayHaveAltered) keeps it all, so a pinned folder stays readable offline. Takes the state
+    /// lock; never throws, so the storage error is what the caller reports.
+    private func forgetAfterFailedChange(_ paths: [String], after error: Error, releasingFence fence: String? = nil) {
+        guard failedChangeMayHaveAltered(error) else {
+            if let fence { endFence(fence) }
+            return
+        }
         try? lock.withLock {
             if let fence { try? releaseFenceInLock(fence) }
             try db.transaction {
@@ -2010,7 +2082,9 @@ public final class Engine {
         let clock = now(), me = PlatformFS.currentProcessID()
         var covered = false
         for fence in fences {
-            let live = clock - fence.at < 600_000_000_000
+            // Older than 10 minutes is a leftover. A fence stamped in the future (the clock went back since it began) is
+            // not: whether it is live is the holder's to say.
+            let live = fence.at > clock - 600_000_000_000
                 && (fence.pid == me ? Self.fenceLock.withLock { Self.heldFences.contains(fence.id) } : PlatformFS.isProcessAlive(fence.pid))
             guard live else { try db.delete("nsbusy", fence.id); continue }
             if fence.paths.contains(where: { contains($0, path) || (beneath && contains(path, $0)) }) { covered = true }
@@ -2276,13 +2350,15 @@ public final class Engine {
     @discardableResult
     public func keepMine(_ value: String, as name: String) throws -> FileEntry {
         let path = try canonicalPath(value)
-        guard !name.isEmpty, name != ".", name != "..", !name.contains("/"), !name.contains("\0") else {
+        // By scalar: a `/` followed by a combining mark is one character to Swift, so `contains("/")` misses it.
+        guard !name.isEmpty, name != ".", name != "..", !name.unicodeScalars.contains("/"), !name.unicodeScalars.contains("\0") else {
             throw DriveError(EINVAL, "Choose a name without slashes, up to 255 bytes")
         }
         guard name.utf8.count <= 255 else {
             throw DriveError(ENAMETOOLONG, "Choose a name of at most 255 bytes")
         }
         let target = try canonicalPath((parent(path) == "/" ? "" : parent(path)) + "/" + name)
+        try Self.validateStoragePath(target)
         guard target != path, !Housekeeping.staysLocal(target) else { throw DriveError(EINVAL, "Choose another name for your copy") }
         try refuseIfReadOnly(target)
         do { _ = try stat(target); throw DriveError(EEXIST, "Something named “\(name)” is already in this folder") }
@@ -2402,7 +2478,7 @@ public final class Engine {
             (try db.all("conflictcopy"), Set((try db.all("journal") as [Journal]).map(\.path)))
         }
         let expired = records.filter { $0.settled && clock - $0.createdAt > 90 * 86_400_000_000_000 }
-        let due = records.filter { !$0.settled && !pending.contains($0.path) && ($0.nextAttemptAt ?? 0) <= clock }
+        let due = records.filter { !$0.settled && !pending.contains($0.path) && isDue($0.nextAttemptAt ?? 0, longest: 3_600_000_000_000, at: clock) }
         if !expired.isEmpty {
             try lock.withLock { for record in expired { try db.delete("conflictcopy", record.path) } }
         }
@@ -2593,6 +2669,8 @@ public final class Engine {
         let path = try canonicalPath(value)
         return try lock.withLock(timeout: 10) {
             guard let request: PurgeRequest = try db.get("purge", path) else { return false }
+            // A request stamped in the future (the clock went back) still stands: until the app clears it, a removal
+            // answered here is safer than one reaching storage.
             return now() - request.at < 30_000_000_000
         }
     }
