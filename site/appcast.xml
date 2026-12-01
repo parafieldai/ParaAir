@@ -7,6 +7,20 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <description>ParaAir updates</description>
     <language>en</language>
     <item>
+      <title>ParaAir 0.1.0 alpha 17</title>
+      <pubDate>Tue, 01 Dec 2026 06:54:29 GMT</pubDate>
+      <sparkle:version>116</sparkle:version>
+      <sparkle:shortVersionString>0.1.0</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>15.6</sparkle:minimumSystemVersion>
+      <sparkle:fullReleaseNotesLink>https://github.com/parafieldai/ParaAir/releases/tag/v0.1.0-alpha.17</sparkle:fullReleaseNotesLink>
+      <description><![CDATA[<ul>
+<li><strong>Small files upload side by side when macOS flushes the drive:</strong> When Finder, an editor, or macOS asks ParaAir to sync the drive, up to four small files now upload at the same time instead of one after another, so a folder of many small files reaches your other devices sooner.</li>
+<li><strong>Clear error for over-long file names:</strong> Saving or renaming a file whose name is longer than 255 bytes now fails with "File name too long" instead of a generic error.</li>
+</ul>
+]]></description>
+      <enclosure url="https://github.com/parafieldai/ParaAir/releases/download/v0.1.0-alpha.17/ParaAir-0.1.0-alpha.17.zip" length="50660227" type="application/octet-stream" sparkle:edSignature="seuUzCJMIgy2kHmylIpPP46OGCGCXxKEuXxUkunPZhqnX5UiaiKDPjC/yAD1a/CngbTwuOjTHZhlcKb/jEzTCA=="/>
+    </item>
+    <item>
       <title>ParaAir 0.1.0 alpha 16</title>
       <pubDate>Mon, 30 Nov 2026 01:29:57 GMT</pubDate>
       <sparkle:version>113</sparkle:version>
@@ -218,6 +232,6 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
   </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: dmswJaRlSG612hDA5QPMLulhJ0+BkcS3ljrsax5p4Xhwf/WeWvVJw4YM5xx+jNahisTRPiFlmb8eH8Y6M1k/Bw==
-length: 17853
+edSignature: gxzuQ9rg9iWhsIDgPIsKbqbMVxuPhIj8HotYsWtdQILRgwxhDLBNNCXCKoHN5mPwvf0BoAxP0WknavUifjk5Bw==
+length: 19130
 -->
