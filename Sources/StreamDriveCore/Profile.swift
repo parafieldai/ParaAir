@@ -480,11 +480,16 @@ public extension Engine {
         let backend = LazyProfileBackend(makeBackend, refusedBeforeConnecting: refusedBeforeConnecting)
         // ParaAir Cloud holds no lock across network I/O, so one instance serves reads and uploads
         // and its quota cooldown and capacity cache see both (spec 6.10 step 9).
-        return try Engine(backend: backend, stateDirectory: directory,
-                          cacheLimitBytes: profile.cacheLimitBytes, minFreeBytes: profile.minFreeBytes,
-                          blockSize: profile.blockSize, maxJournalBytes: profile.maxJournalBytes,
-                          publishingBackend: profile.backend == .paraairCloud ? backend : LazyProfileBackend(makeBackend, refusedBeforeConnecting: refusedBeforeConnecting),
-                          tuning: profile.backend == .paraairCloud ? .paraairCloud : .byo, conflictCopies: profile.conflictCopies ?? false)
+        let engine = try Engine(backend: backend, stateDirectory: directory,
+                                cacheLimitBytes: profile.cacheLimitBytes, minFreeBytes: profile.minFreeBytes,
+                                blockSize: profile.blockSize, maxJournalBytes: profile.maxJournalBytes,
+                                publishingBackend: profile.backend == .paraairCloud ? backend : LazyProfileBackend(makeBackend, refusedBeforeConnecting: refusedBeforeConnecting),
+                                tuning: profile.backend == .paraairCloud ? .paraairCloud : .byo, conflictCopies: profile.conflictCopies ?? false)
+        // ParaAir Cloud counts changes per person: every drive of the account, in every process here, shares one budget.
+        if profile.backend == .paraairCloud, let account = profile.cloudAccountID {
+            engine.useChangeBudget(ChangeBudget.shared(directory: root.appendingPathComponent("budgets", isDirectory: true), key: account))
+        }
+        return engine
     }
 }
 

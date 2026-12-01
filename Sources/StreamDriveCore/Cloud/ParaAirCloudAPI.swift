@@ -476,7 +476,11 @@ public final class ParaAirCloudAPI: @unchecked Sendable {
             // lost): the call's outcome is then unknown, as for a retry that never left this Mac (unsent above).
             // Reported as not sent, a commit that applied made the engine start the file's upload over, so the user's own
             // file came back as a conflict, and deleting it left the published copy in storage.
-            let outcome = maybeApplied && mapped.disposition == .attemptNotDispatched ? mapped.with(.ambiguous) : mapped
+            var outcome = maybeApplied && mapped.disposition == .attemptNotDispatched ? mapped.with(.ambiguous) : mapped
+            // Storage asked to slow down: the engine pauses background uploads for as long as it said (ChangeBudget).
+            if outcome.code == EAGAIN, let wait = failure.retryAfterSeconds {
+                outcome = DriveError(outcome.code, outcome.message, disposition: outcome.disposition, retryAfterSeconds: wait)
+            }
             throw ParaAirCloudCallError(drive: outcome, code: failure.code, missing: failure.missing,
                                         retryAfterSeconds: failure.retryAfterSeconds, requestID: response.requestID)
         }

@@ -173,10 +173,14 @@ public struct DriveError: Error, LocalizedError, Sendable {
     public let message: String
     /// Only meaningful for errors thrown by `commit`.
     public let disposition: CommitDisposition
-    public init(_ code: Int32, _ message: String, disposition: CommitDisposition = .ambiguous) {
-        self.code = code; self.message = message; self.disposition = disposition
+    /// For EAGAIN from storage that asked to slow down: how long it asked to wait (Retry-After), when it said.
+    public let retryAfterSeconds: Int?
+    public init(_ code: Int32, _ message: String, disposition: CommitDisposition = .ambiguous, retryAfterSeconds: Int? = nil) {
+        self.code = code; self.message = message; self.disposition = disposition; self.retryAfterSeconds = retryAfterSeconds
     }
-    public func with(_ disposition: CommitDisposition) -> DriveError { DriveError(code, message, disposition: disposition) }
+    public func with(_ disposition: CommitDisposition) -> DriveError {
+        DriveError(code, message, disposition: disposition, retryAfterSeconds: retryAfterSeconds)
+    }
     public var errorDescription: String? { message }
 }
 

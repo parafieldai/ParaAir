@@ -306,6 +306,18 @@ private func runConcurrencyChecks(_ base: URL) throws {
     move.release.signal()
     try heldRename.result()
     try check((try destination.result() as? DriveItem)?.path == "/held2", "The destination's lookup didn't wait for the rename")
+
+    // A concurrent read stands unless a rename or removal touched its own path (or a folder above it, or anything
+    // beneath it) while it ran: one elsewhere on the drive doesn't send it round again.
+    let generation = volume.namespaceGenerationForTesting
+    volume.noteNamespaceChange(["/elsewhere", "/elsewhere2"])
+    try check(!volume.namespaceChanged(since: generation, touching: "/warm"), "A rename elsewhere invalidated a read")
+    try check(!volume.namespaceChanged(since: generation, touching: "/elsewhere-not"), "A look-alike name invalidated a read")
+    try check(volume.namespaceChanged(since: generation, touching: "/elsewhere/inside"), "A rename above a read's path went unnoticed")
+    try check(volume.namespaceChanged(since: generation, touching: "/"), "A rename beneath a read's folder went unnoticed")
+    for _ in 0...StreamDriveVolume.namespaceChangesKept { volume.noteNamespaceChange(["/other"]) }
+    try check(volume.namespaceChanged(since: generation, touching: "/warm"), "A read older than the changes kept was trusted")
+    try check(!volume.namespaceChanged(since: volume.namespaceGenerationForTesting, touching: "/warm"), "A read with no change since was retried")
 }
 /// A quota-style backend reports volume sizes and the profile's block size as ioSize.
 private func runCapacityChecks(_ base: URL) throws {

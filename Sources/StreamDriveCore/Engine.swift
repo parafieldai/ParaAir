@@ -115,34 +115,46 @@ public struct EngineTuning: Sendable, Equatable {
     /// How many small changes a pass that uploads side by side (UploadPolicy.uploadsSideBySide) sends at once.
     public var uploadLanes: Int
     /// The storage changes a minute (a file's upload counts two, its reserve and its commit; a mkdir, rename or removal
-    /// one) up to which such a pass starts uploads; nil: no limit. What this Mac sent in the last minute counts.
+    /// one) up to which such a pass starts uploads; nil: no limit. What every process on this computer sent in the last
+    /// minute for the same account counts (ChangeBudget: the app, the file system extension and the command-line tool,
+    /// on every drive of that account); other computers' changes can't be seen here.
     public var changesPerMinute: Int?
     /// Prefetch of the next small files of a folder read file by file.
     public var folderReadahead: FolderReadaheadPolicy
     /// Holds names made on this Mac to ParaAir Cloud's path rules (Engine.validateServicePath): a whole path of at most
     /// 1,024 bytes, and a new name that doesn't start with a combining mark. Other storage has its own rules.
     public var serviceNameRules: Bool
+    /// How long a recorded absence, or a saved listing that lacks a name, answers "no such file" without asking
+    /// storage while no change feed is known to be followed live (Engine.noteChangeFeedLive). Another device's new file
+    /// then shows up at the next lookup after this, not after the metadata lifetime. Long enough to cover a lookup just
+    /// before a create.
+    public var unfollowedAbsenceLifetimeNanoseconds: Int64
     public init(readahead: ReadaheadPolicy = .disabled, metadataLifetimeNanoseconds: Int64 = 1_000_000_000,
                 listingLifetimeNanoseconds: Int64 = 0, uploadLanes: Int = 1, changesPerMinute: Int? = nil,
-                folderReadahead: FolderReadaheadPolicy = .disabled, serviceNameRules: Bool = false) {
+                folderReadahead: FolderReadaheadPolicy = .disabled, serviceNameRules: Bool = false,
+                unfollowedAbsenceLifetimeNanoseconds: Int64 = 2_000_000_000) {
         self.readahead = readahead; self.metadataLifetimeNanoseconds = metadataLifetimeNanoseconds
         self.listingLifetimeNanoseconds = listingLifetimeNanoseconds
         self.uploadLanes = uploadLanes; self.changesPerMinute = changesPerMinute
         self.folderReadahead = folderReadahead; self.serviceNameRules = serviceNameRules
+        self.unfollowedAbsenceLifetimeNanoseconds = unfollowedAbsenceLifetimeNanoseconds
     }
     public static let byo = EngineTuning()
     /// ParaAir Cloud has a change feed the app follows (when the drive's change stream says a change committed; while the
     /// stream is down, FeedPollSchedule: every 3 s while changes arrive, up to a minute apart when quiet), and it drops
     /// what it names at once, so listings and file details are reused for 2 minutes:
     /// a folder an app keeps re-reading costs storage a request every 2 minutes, not every few seconds. The lifetime
-    /// only bounds how stale a listing can get if the feed stops (the app quit, the network is down). Both lifetimes
+    /// only bounds how stale a listing can get if the feed stops (the app quit, the network is down). Absences are
+    /// trusted that long only while the app's change stream is up (noteChangeFeedLive); otherwise for 2 s, so a file
+    /// another device made is found at the next lookup and a create here doesn't land in a conflict. Both lifetimes
     /// match: a reused listing doesn't refresh its files' details, and a shorter detail lifetime would send every stat
     /// of a walk to storage.
     ///
     /// Background uploads of small files go four at a time: one at a time, a file's reserve, chunk and commit requests
     /// left about 0.4 files a second end to end (2026-11-28). ParaAir Cloud takes 600 changes a minute from each person,
-    /// across their Macs (429 `rate_limited` past it), so background passes stop at 480 and leave the rest for what
-    /// someone does at once.
+    /// across their devices (429 `rate_limited` past it). Background passes of every drive and process of one account
+    /// on this Mac share one budget of 480 (ChangeBudget), leaving the rest for what someone does at once and for the
+    /// person's other devices, which this Mac can't count.
     ///
     /// A folder read file by file fetches up to 32 small files ahead, 6 at a time (2 of the client's 8 connections per host
     /// stay free for the reader): one at a time, 300 files of 4 KiB took
@@ -386,7 +398,13 @@ private struct NamespaceChange: Codable {
 /// before; everything else goes on. A fence whose process is gone, or older than 10 minutes, no longer counts.
 private struct NamespaceFence: Codable { var id: String; var paths: [String]; var pid: Int32; var at: Int64 }
 /// Thrown under the state lock when a fence covers the path; the caller waits outside the lock and tries again (unfenced).
-private struct Fenced: Error {}
+/// `paths` are what to watch meanwhile (with whether anything beneath counts): the caller retries once no fence covers
+/// them, checking only the state database, never storage. Empty: retry at once.
+private struct Fenced: Error {
+    var paths: [(path: String, beneath: Bool)] = []
+    init(_ paths: [(path: String, beneath: Bool)] = []) { self.paths = paths }
+    init(_ path: String, beneath: Bool = false) { paths = [(path, beneath)] }
+}
 /// When a saved folder listing ("listing") was fetched: the start of the request that returned it.
 private struct ListingStamp: Codable {
     var verified: Int64; var seq: UInt64 = 0
@@ -420,6 +438,10 @@ private struct ConflictCopyRecord: Codable {
 }
 /// Where a follower of the change feed stopped, stored as ("feed", consumer).
 private struct FeedCursor: Codable { var cursor: Int64 }
+/// A follower of the change feed hears of changes within about a second (its change stream is up and its last read of
+/// the feed succeeded), stored as ("feed", "live") from `at` (wall-clock nanoseconds) for `lifetime`, renewed while it
+/// stays so (Engine.noteChangeFeedLive). Shared by every process on the drive's state.
+private struct FeedLease: Codable { var at: Int64; var lifetime: Int64 }
 /// When changes made elsewhere were last applied (applyRemoteChanges), stored as ("feed", "invalidated"): wall-clock
 /// nanoseconds. It is shared by every process on the drive's state (the app follows the feed, the extension serves
 /// the mount), so a stat or listing any of them began earlier doesn't record what it fetched.
@@ -557,8 +579,9 @@ public final class Engine {
     private var offline = false
     /// Namespace changes noted since the last pruning of old notes (noteNamespaceChange). Under the state lock.
     private var changesSincePrune = 0
-    /// Storage changes this engine sent in the last minute (uptime, count), for `tuning.changesPerMinute`. Guarded by `memory`.
-    private var recentChanges: [(id: UUID, at: UInt64, count: Int, inFlight: Bool)] = []
+    /// The changes sent in the last minute and any pause storage asked for, shared with every process and drive of
+    /// the same account on this computer (Engine.open) or, until then, of this drive's state. Guarded by `memory`.
+    private var sharedBudget: ChangeBudget?
     /// Sliding window for `tuning.changesPerMinute`; shortened in unit tests.
     var changeBudgetWindowNanoseconds: UInt64 = 60_000_000_000
     /// Wall-clock nanoseconds for stamps shared with other processes (`now()`); replaced in unit tests to step the clock.
@@ -632,6 +655,21 @@ public final class Engine {
         reclaimIdleWindowsUploadLocks()
     }
     deinit { prefetchQueue.cancelAllOperations(); folderPrefetchQueue.cancelAllOperations() }
+
+    /// The change budget this engine draws from (ChangeBudget): the one set by useChangeBudget, else one kept in this
+    /// drive's state folder, shared by every process on the drive.
+    var changeBudget: ChangeBudget {
+        if let set = memory.withLock({ sharedBudget }) { return set }
+        // Made (a folder and a lock file) outside `memory`, which is never held across I/O.
+        let made = ChangeBudget.shared(directory: root.appendingPathComponent("budget", isDirectory: true), key: "changes")
+        return memory.withLock {
+            if let set = sharedBudget { return set }
+            sharedBudget = made
+            return made
+        }
+    }
+    /// Draws changes from `budget` (an account's, shared with its other drives). Set before uploads start.
+    func useChangeBudget(_ budget: ChangeBudget) { memory.withLock { sharedBudget = budget } }
 
     /// For a drive being unmounted: stops what is in flight in storage and refuses later storage calls. An upload stops
     /// where it is and keeps its change here, uncounted as a failure; the state on disk stays as it is for the next mount.
@@ -750,11 +788,14 @@ public final class Engine {
     private func knownAbsent(_ path: String) throws -> Bool {
         guard path != "/" else { return false }
         let clock = now()
+        // Without a live change feed nothing would tell this Mac of a file another device makes: trust an absence
+        // only briefly.
+        let trusted = try changeFeedLive(at: clock) ? metadataLifetime : min(metadataLifetime, tuning.unfollowedAbsenceLifetimeNanoseconds)
         if let absence: Absence = try db.get("absent", path) {
-            if isFresh(absence.verified, within: metadataLifetime, at: clock) { return true }
+            if isFresh(absence.verified, within: trusted, at: clock) { return true }
             try db.delete("absent", path)
         }
-        let folder = parent(path), lifetime = min(tuning.listingLifetimeNanoseconds, metadataLifetime)
+        let folder = parent(path), lifetime = min(tuning.listingLifetimeNanoseconds, trusted)
         guard lifetime > 0, let stamp: ListingStamp = try db.get("listingat", folder), isFresh(stamp.verified, within: lifetime, at: clock),
               try !invalidatedSince(stamp.seq, started: stamp.verified),
               try !listingsDroppedSince(stamp.seq, started: stamp.verified),
@@ -1208,7 +1249,8 @@ public final class Engine {
             }
             // A rename or removal here or above is in storage now, or ended since the checks (in another process, before
             // its fence showed): wait, then check again.
-            if try fenced(path, beneath: directory) || changedLocallySince(startSeq, at: path) { throw Fenced() }
+            if try fenced(path, beneath: directory) { throw Fenced(path, beneath: directory) }
+            if try changedLocallySince(startSeq, at: path) { throw Fenced() }
             if directory { return .directory(fence: try beginFence([path]), started: now()) }
             return .file(try createJournal(path))
         }
@@ -1281,7 +1323,7 @@ public final class Engine {
                 access = try lock.withLock {
                     try refuseIfUpdateRequired(path)
                     // A rename or removal of the file or a folder above it is in storage now: wait for it (unfenced).
-                    if try fenced(path) { throw Fenced() }
+                    if try fenced(path) { throw Fenced(path) }
                     let save = { (journal: Journal) in
                         try self.db.transaction { try self.db.put("journal", path, journal); try self.invalidatePins(under: path) }
                         if cleansUp { try self.recoverOrphans() }
@@ -1313,10 +1355,10 @@ public final class Engine {
                     try save(fresh)
                     return .done(result)
                 }
-            } catch is Fenced {
+            } catch let fence as Fenced {
+                // Wait for the rename or removal to end without asking storage meanwhile; then once more from the top.
                 fencedSince = fencedSince ?? DispatchTime.now()
-                guard DispatchTime.now() < fencedSince! + 120 else { throw DriveError(EBUSY, "A rename or deletion is in progress here; retry") }
-                Thread.sleep(forTimeInterval: 0.005)
+                try waitOut(fence, deadline: fencedSince! + 120)
                 continue
             } catch is JournalFull {
                 // Publishing other files can make room. No state lock is held here.
@@ -1462,6 +1504,9 @@ public final class Engine {
         }
         if pressure { eligible.sort { $0.item.pendingLength > $1.item.pendingLength } }
         else { eligible.sort { $0.item.modified < $1.item.modified } }
+        // Storage asked every upload of this account to slow down a moment ago (pauseForSlowDown): a background pass
+        // starts none until the pause ends; a `.sync` pass waits it out (reserveChangeBudget); others go ahead.
+        if policy.respectsBackoff, !policy.waitsForChangeBudget, !eligible.isEmpty, uploadsPausedFor != nil { eligible = [] }
         if policy.uploadsSideBySide, !pressure, tuning.uploadLanes > 1 || tuning.changesPerMinute != nil {
             uploadSideBySide(eligible.map {
                 ($0.item.path, $0.cutoff, max($0.item.size, $0.item.tail?.size ?? 0, $0.item.pendingLength))
@@ -1525,71 +1570,55 @@ public final class Engine {
         }
         running.wait()
     }
-    /// Counts `count` changes sent to storage now against `tuning.changesPerMinute`.
+    /// Counts `count` changes sent to storage now against `tuning.changesPerMinute`, in the shared budget (ChangeBudget).
+    /// `inFlight`: an upload about to start, counted until it finishes (finishChangeBudgetReservation).
     @discardableResult
     private func noteStorageChanges(_ count: Int, inFlight: Bool = false) -> UUID {
-        let id = UUID()
-        guard tuning.changesPerMinute != nil else { return id }
+        guard tuning.changesPerMinute != nil else { return UUID() }
         let window = changeBudgetWindowNanoseconds
-        memory.withLock {
-            let uptime = DispatchTime.now().uptimeNanoseconds
-            recentChanges.removeAll { !$0.inFlight && $0.at <= uptime && uptime - $0.at >= window }
-            recentChanges.append((id, uptime, count, inFlight))
-        }
-        return id
+        if !inFlight { changeBudget.note(count, window: window); return UUID() }
+        return changeBudget.begin(count, window: window)
     }
-    /// Atomically checks and reserves `count` changes in this minute's budget (`tuning.changesPerMinute`) under a
-    /// unique token, so concurrent upload lanes cannot overshoot the cap and an unused reservation refunds only itself.
-    /// In-flight reservations are never pruned until completed (`finishChangeBudgetReservation`) or refunded.
-    /// When `wait` is true, paces until older changes leave the window unless the engine closes or `shouldStop` fires.
+    /// Atomically checks and reserves `count` changes in this minute's budget (`tuning.changesPerMinute`), shared with
+    /// every process and drive of the account (ChangeBudget), under a unique token, so concurrent upload lanes and
+    /// processes cannot overshoot the cap and an unused reservation refunds only itself. In-flight reservations stay
+    /// until completed (`finishChangeBudgetReservation`) or refunded, or their process is gone. Nil while storage asked
+    /// to slow down (pauseForSlowDown) or the budget is spent, unless `wait`: then it paces until older changes leave the
+    /// window or the pause ends, unless the engine closes or `shouldStop` fires.
     private func reserveChangeBudget(_ count: Int, wait: Bool = false, shouldStop: () -> Bool = { false }) -> UUID? {
-        let token = UUID()
-        guard let limit = tuning.changesPerMinute else { return token }
-        guard count <= limit else { return nil }
+        let limit = tuning.changesPerMinute
+        if let limit, count > limit { return nil }
         let window = changeBudgetWindowNanoseconds
         while !isClosed && !shouldStop() {
-            let delay: UInt64? = memory.withLock {
-                let uptime = DispatchTime.now().uptimeNanoseconds
-                recentChanges.removeAll { !$0.inFlight && $0.at <= uptime && uptime - $0.at >= window }
-                let used = recentChanges.reduce(0) { $0 + $1.count }
-                if used + count <= limit {
-                    recentChanges.append((token, uptime, count, true))
-                    return nil
-                }
-                guard wait else { return 0 }
-                var needed = used + count - limit
-                var releaseAt = uptime
-                for entry in recentChanges.filter({ !$0.inFlight }).sorted(by: { $0.at < $1.at }) {
-                    releaseAt = entry.at &+ window
-                    needed -= entry.count
-                    if needed <= 0 { break }
-                }
-                if needed > 0 { return 10_000_000 }
-                return releaseAt > uptime ? releaseAt - uptime : 1_000_000
+            // Without a limit only a pause holds uploads back, and nothing is counted.
+            let answer = limit.map { changeBudget.reserve(count, limit: $0, window: window) }
+                ?? (changeBudget.pausedFor(window: window).map { .wait($0) } ?? .reserved(UUID()))
+            switch answer {
+            case .reserved(let id): return id
+            case .wait(let remaining):
+                guard wait else { return nil }
+                Thread.sleep(forTimeInterval: Double(min(max(remaining, 1_000_000), 50_000_000)) / 1_000_000_000)
             }
-            guard let remaining = delay else { return token }
-            guard wait, remaining > 0 else { return nil }
-            Thread.sleep(forTimeInterval: Double(min(remaining, 50_000_000)) / 1_000_000_000)
         }
         return nil
     }
     private func refundChangeBudget(_ reservation: UUID) {
-        guard tuning.changesPerMinute != nil else { return }
-        memory.withLock {
-            recentChanges.removeAll { $0.id == reservation }
-        }
+        changeBudget.refund(reservation, window: changeBudgetWindowNanoseconds)
     }
     private func finishChangeBudgetReservation(_ reservation: UUID, count: Int = 2) {
-        guard tuning.changesPerMinute != nil else { return }
-        memory.withLock {
-            let uptime = DispatchTime.now().uptimeNanoseconds
-            if let index = recentChanges.firstIndex(where: { $0.id == reservation }) {
-                recentChanges[index].at = uptime
-                recentChanges[index].inFlight = false
-            } else {
-                recentChanges.append((reservation, uptime, count, false))
-            }
-        }
+        guard tuning.changesPerMinute != nil else { changeBudget.refund(reservation, window: changeBudgetWindowNanoseconds); return }
+        changeBudget.finish(reservation, count: count, window: changeBudgetWindowNanoseconds)
+    }
+    /// Storage asked to slow down (EAGAIN: `rate_limited`, `too_many_uploads`, `chunk_busy`): no background upload starts,
+    /// in any process on the account, for as long as it said (Retry-After), or 15 s when it didn't.
+    private func pauseForSlowDown(_ error: Error) {
+        guard let failure = error as? DriveError, failure.code == EAGAIN else { return }
+        let wait = failure.retryAfterSeconds.map { UInt64(max(1, $0)) * 1_000_000_000 } ?? ChangeBudget.defaultPause
+        changeBudget.pause(wait, window: changeBudgetWindowNanoseconds)
+    }
+    /// How long background uploads stay paused after storage asked to slow down; nil when they aren't.
+    var uploadsPausedFor: TimeInterval? {
+        changeBudget.pausedFor(window: changeBudgetWindowNanoseconds).map { Double($0) / 1_000_000_000 }
     }
     /// Makes room in a full journal by uploading one part of the largest change (waiting first for an upload of it in
     /// flight), so a writer waits for about one part's upload rather than everything pending.
@@ -1703,6 +1732,7 @@ public final class Engine {
             self.published(path, lock: pathLock, sealedAt: sealedAt)
             onPublished?(published)
         } catch {
+            pauseForSlowDown(error)
             // This Mac couldn't connect, so the commit wasn't sent: the reservation goes back, so a pass of such failures
             // doesn't spend the minute's budget and then wait for it. (`.attemptNotDispatched` alone isn't enough: chunk
             // requests before the commit report it too. A connection lost after earlier requests of this upload went
@@ -1861,7 +1891,7 @@ public final class Engine {
                 throw DriveError(EBUSY, "File changed during rename preparation; retry after saving")
             }
             // Until the rename ends, no journal starts at either name or beneath (writers wait for the fence).
-            if try fenced(from, beneath: true) || fenced(to, beneath: true) { throw Fenced() }
+            if try fenced(from, beneath: true) || fenced(to, beneath: true) { throw Fenced([(from, true), (to, true)]) }
             return try beginFence([from, to])
         } }
         defer { endFence(fence) }
@@ -1911,7 +1941,7 @@ public final class Engine {
             guard !pending.contains(where: { !Housekeeping.staysLocal($0.path) && contains(path, $0.path) }) else {
                 throw DriveError(EBUSY, "File changed during removal preparation; retry after saving")
             }
-            if try fenced(path, beneath: true) { throw Fenced() }
+            if try fenced(path, beneath: true) { throw Fenced(path, beneath: true) }
             return try beginFence([path])
         } }
         defer { endFence(fence) }
@@ -1955,7 +1985,7 @@ public final class Engine {
     private func moveLocal(_ from: String, to: String) throws {
         _ = try stat(parent(to))
         try unfenced { try lock.withLock {
-            if try fenced(from) || fenced(to) { throw Fenced() }
+            if try fenced(from) || fenced(to) { throw Fenced([(from, false), (to, false)]) }
             guard var item: Journal = try db.get("journal", from) else { throw DriveError(ENOENT, "No such file") }
             guard from != to else { return }
             try noteNamespaceChange(from, listing: false); try noteNamespaceChange(to, listing: false)
@@ -2191,11 +2221,21 @@ public final class Engine {
     private func unfenced<T>(_ body: () throws -> T) throws -> T {
         let deadline = DispatchTime.now() + 120
         while true {
-            do { return try body() } catch is Fenced {
-                guard DispatchTime.now() < deadline else { throw DriveError(EBUSY, "A rename or deletion is in progress here; retry") }
-                Thread.sleep(forTimeInterval: 0.005)
-            }
+            do { return try body() } catch let fence as Fenced { try waitOut(fence, deadline: deadline) }
         }
+    }
+    /// The waits between checks of a fence: short at first, since most end within one storage request, then longer.
+    static let fenceWaits: [TimeInterval] = [0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2]
+    /// Waits until no fence covers what `fence` names, checking the state database only (no storage request, which
+    /// the caller's retry makes once), backing off from 2 ms to 200 ms. EBUSY at `deadline`.
+    private func waitOut(_ fence: Fenced, deadline: DispatchTime) throws {
+        var attempt = 0
+        repeat {
+            guard DispatchTime.now() < deadline else { throw DriveError(EBUSY, "A rename or deletion is in progress here; retry") }
+            guard !fence.paths.isEmpty else { return }
+            Thread.sleep(forTimeInterval: Self.fenceWaits[min(attempt, Self.fenceWaits.count - 1)])
+            attempt += 1
+        } while try lock.withLock(timeout: 10, { try fence.paths.contains { try fenced($0.path, beneath: $0.beneath) } })
     }
     /// Marks pins covering `path` incomplete. A pin in progress learns of it at completion.
     private func invalidatePins(under path: String, except pinning: String? = nil) throws {
@@ -2697,6 +2737,24 @@ public final class Engine {
         let reached = cursor
         try lock.withLock(timeout: 10) { try db.put("feed", consumer, FeedCursor(cursor: reached)) }
         return RemoteChangeBatch(changes: changes, folders: folders, reset: reset, cursor: reached, more: more)
+    }
+
+    /// Says that a follower of this drive's change feed hears of changes within about a second for the next `lifetime`
+    /// (its change stream is up and its last read of the feed succeeded): until then a recorded absence answers
+    /// "no such file" for the whole metadata lifetime, in every process on the drive (knownAbsent). Renew it before it
+    /// runs out; noteChangeFeedDown ends it at once.
+    public func noteChangeFeedLive(for lifetime: TimeInterval) throws {
+        let nanoseconds = Int64(max(0, min(lifetime, 600)) * 1_000_000_000)
+        try lock.withLock(timeout: 10) { try db.put("feed", "live", FeedLease(at: now(), lifetime: nanoseconds)) }
+    }
+    /// The follower stopped hearing of changes (its stream closed, the Mac is going to sleep, a read of the feed failed).
+    public func noteChangeFeedDown() throws {
+        try lock.withLock(timeout: 10) { try db.delete("feed", "live") }
+    }
+    /// Under the state lock: whether a follower's lease (noteChangeFeedLive) covers `clock`.
+    private func changeFeedLive(at clock: Int64) throws -> Bool {
+        guard let lease: FeedLease = try db.get("feed", "live") else { return false }
+        return clock >= lease.at && clock - lease.at < lease.lifetime
     }
 
     /// The drive's change stream (ParaAirCloudChangeStream), not started: `handler` hears the newest cursor the service

@@ -17,6 +17,7 @@ private final class ObservedBackend: StorageBackend, @unchecked Sendable {
         var failBeforeCommit = false
         var failNotDispatched: Int32?
         var failNotDispatchedPath: String?
+        var failNotDispatchedError: DriveError?
         var failAbsent: Int32?
         var statusUnknown = false
         var loseMoveReply = false
@@ -53,6 +54,8 @@ private final class ObservedBackend: StorageBackend, @unchecked Sendable {
     var failNotDispatched: Int32? { get { with { $0.failNotDispatched } } set { with { $0.failNotDispatched = newValue } } }
     /// Limits `failNotDispatched` to commits of this path.
     var failNotDispatchedPath: String? { get { with { $0.failNotDispatchedPath } } set { with { $0.failNotDispatchedPath = newValue } } }
+    /// Rejects commits with this error (not dispatched), such as EAGAIN with a Retry-After.
+    var failNotDispatchedError: DriveError? { get { with { $0.failNotDispatchedError } } set { with { $0.failNotDispatchedError = newValue } } }
     /// Rejects commits with a fenced error, like quota_exceeded or parent_not_found.
     var failAbsent: Int32? { get { with { $0.failAbsent } } set { with { $0.failAbsent = newValue } } }
     var statusUnknown: Bool { get { with { $0.statusUnknown } } set { with { $0.statusUnknown = newValue } } }
@@ -86,6 +89,7 @@ private final class ObservedBackend: StorageBackend, @unchecked Sendable {
         injected.onCommit?()
         injected.onCommitOf?(c.path)
         if let code = injected.failNotDispatched, injected.failNotDispatchedPath.map({ $0 == c.path }) ?? true { throw DriveError(code, "Injected rejection before dispatch", disposition: .attemptNotDispatched) }
+        if let error = injected.failNotDispatchedError { throw error }
         if let code = injected.failAbsent { throw DriveError(code, "Injected fenced rejection", disposition: .transactionAbsent) }
         if injected.failBeforeCommit { throw DriveError(EIO, "Injected before publication") }
         let result = try base.commit(c)
@@ -172,6 +176,14 @@ private final class GatedBackend: StorageBackend, @unchecked Sendable {
     func capacity() throws -> VolumeCapacity? { try base.capacity() }
     func createDirectory(_ path: String) throws -> FileEntry { try pass(.mkdir, path) { try base.createDirectory(path) } }
     func remove(_ path: String, directory: Bool) throws { try pass(.remove, path) { try base.remove(path, directory: directory) } }
+}
+
+/// A settable uptime for ChangeBudget.
+private final class Clock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: UInt64 = 1_000_000_000_000
+    var now: UInt64 { lock.withLock { value } }
+    func advance(seconds: Double) { lock.withLock { value += UInt64(seconds * 1e9) } }
 }
 
 /// Runs one engine call on another thread.
@@ -1931,6 +1943,73 @@ final class EngineTests: XCTestCase {
         XCTAssertTrue(left.isEmpty, "the stale fence was kept")
     }
 
+    // MARK: Absences without a live change feed, fence waits (2026-12-01 audit B1, B4)
+
+    /// Without a live change feed, a file another device makes shows at the next lookup after a short while, not after
+    /// the metadata lifetime; while a follower says the feed is live (noteChangeFeedLive), the absence holds as before.
+    func testAnAbsenceIsTrustedBrieflyUnlessTheFeedIsLive() throws {
+        let drive = try Engine(backend: backend, stateDirectory: state, cacheLimitBytes: 65536, minFreeBytes: 0, blockSize: 4096,
+                               maxJournalBytes: 1 << 20,
+                               tuning: EngineTuning(metadataLifetimeNanoseconds: 120_000_000_000, listingLifetimeNanoseconds: 120_000_000_000,
+                                                    unfollowedAbsenceLifetimeNanoseconds: 200_000_000))
+        XCTAssertThrowsError(try drive.stat("/elsewhere")) { XCTAssertEqual(($0 as? DriveError)?.code, ENOENT) }
+        try seed("elsewhere", Data("made on another device".utf8))
+        let asked = backend.stats
+        XCTAssertThrowsError(try drive.stat("/elsewhere"), "a lookup right after asked storage again")
+        XCTAssertEqual(backend.stats, asked)
+        usleep(300_000)
+        XCTAssertEqual(try drive.stat("/elsewhere").size, 22, "another device's file stayed missing without a live feed")
+
+        // With the feed live, a recorded absence and a saved listing that lacks a name hold for the metadata lifetime.
+        try drive.noteChangeFeedLive(for: 60)
+        XCTAssertThrowsError(try drive.stat("/later"))
+        _ = try drive.list("/")
+        try seed("later", Data("x".utf8)); try seed("listed", Data("y".utf8))
+        usleep(300_000)
+        let before = backend.stats
+        XCTAssertThrowsError(try drive.stat("/later")); XCTAssertThrowsError(try drive.stat("/listed"))
+        XCTAssertEqual(backend.stats, before, "a live feed's absence asked storage")
+        // The follower stops: absences are short-lived again.
+        try drive.noteChangeFeedDown()
+        XCTAssertEqual(try drive.stat("/later").size, 1)
+        XCTAssertEqual(try drive.stat("/listed").size, 1)
+    }
+
+    /// A create after another process's lease expired asks storage, so it doesn't make a file that already exists there.
+    func testACreateAsksStorageOnceTheFeedLeaseLapses() throws {
+        let drive = try Engine(backend: backend, stateDirectory: state, cacheLimitBytes: 65536, minFreeBytes: 0, blockSize: 4096,
+                               maxJournalBytes: 1 << 20,
+                               tuning: EngineTuning(metadataLifetimeNanoseconds: 120_000_000_000, listingLifetimeNanoseconds: 120_000_000_000,
+                                                    unfollowedAbsenceLifetimeNanoseconds: 100_000_000))
+        try drive.noteChangeFeedLive(for: 0.2)
+        XCTAssertThrowsError(try drive.stat("/report.txt"))
+        try seed("report.txt", Data("theirs".utf8))
+        usleep(300_000)
+        XCTAssertThrowsError(try drive.create("/report.txt", directory: false)) { XCTAssertEqual(($0 as? DriveError)?.code, EEXIST) }
+    }
+
+    /// A write waiting for a rename above it (its fence) checks the fence in the state database, not storage: a
+    /// rename held for 300 ms costs the writer a stat or two, not one every 5 ms.
+    func testAWriterWaitingOnAFenceDoesNotAskStorage() throws {
+        try FileManager.default.createDirectory(at: remote.appendingPathComponent("d"), withIntermediateDirectories: true)
+        try seed("d/x", Data("x".utf8))
+        let gated = GatedBackend(backend), drive = try gatedEngine(gated, lifetime: 0)
+        _ = try drive.stat("/d/x")
+        let gate = gated.hold(.move, "/d")
+        let rename = Background { try drive.move("/d", to: "/e") }
+        XCTAssertEqual(gate.entered.wait(timeout: .now() + 5), .success)
+        let asked = backend.stats
+        let write = Background { try drive.write("/d/x", offset: 0, data: Data("y".utf8)) }
+        usleep(300_000)
+        XCTAssertFalse(write.finished)
+        XCTAssertLessThanOrEqual(backend.stats - asked, 2, "a writer waiting on a fence asked storage over and over")
+        gate.release.signal()
+        try rename.result()
+        // The folder moved; whatever the write then found, it finished once the fence lifted.
+        _ = try? write.result()
+        XCTAssertTrue(write.finished)
+    }
+
     // MARK: Background uploads side by side (2026-11-29)
 
     private func sideBySideEngine(lanes: Int, changesPerMinute: Int? = nil) throws -> Engine {
@@ -1988,10 +2067,14 @@ final class EngineTests: XCTestCase {
         XCTAssertEqual(backend.commits, 5)
     }
 
-    /// Storage asking this Mac to slow down (EAGAIN: rate_limited) ends the pass; the file that was refused waits for its
-    /// retry and the others go in the next pass.
+    /// Storage asking this Mac to slow down (EAGAIN: rate_limited) ends the pass and pauses background uploads (15 s
+    /// when it doesn't say how long): the next pass a second later starts none. Once the pause ends, the file that was
+    /// refused waits for its retry and the others go.
     func testStorageAskingToSlowDownEndsABackgroundPass() throws {
         let drive = try sideBySideEngine(lanes: 1, changesPerMinute: 480)
+        let budget = ChangeBudget(), clock = Clock()
+        budget.uptime = { clock.now }
+        drive.useChangeBudget(budget)
         for index in 0..<4 {
             _ = try drive.create("/f\(index)", directory: false)
             _ = try drive.write("/f\(index)", offset: 0, data: Data("f".utf8))
@@ -2000,8 +2083,50 @@ final class EngineTests: XCTestCase {
         XCTAssertEqual(try drive.flushUploads(policy: backgroundNow).count, 4)
         XCTAssertEqual(backend.commits, 1, "the pass went on after storage asked it to slow down")
         backend.failNotDispatched = nil
+        XCTAssertEqual(drive.uploadsPausedFor ?? 0, 15, accuracy: 0.01)
+        clock.advance(seconds: 1)
+        XCTAssertEqual(try drive.flushUploads(policy: backgroundNow).count, 4)
+        XCTAssertEqual(backend.commits, 1, "a background pass started uploads while storage had asked to slow down")
+        clock.advance(seconds: 15)
+        XCTAssertNil(drive.uploadsPausedFor)
         XCTAssertEqual(try drive.flushUploads(policy: backgroundNow).map(\.path), ["/f0"], "the refused file didn't wait for its retry")
         XCTAssertEqual(backend.commits, 4)
+    }
+
+    /// Two drives of one account (or the app and the extension on one drive) draw from one budget: what one sent this
+    /// minute holds back the other's background pass.
+    func testDrivesOfOneAccountShareTheChangeBudget() throws {
+        let first = try sideBySideEngine(lanes: 4, changesPerMinute: 6)
+        let otherRemote = work.appendingPathComponent("remote2"), otherState = work.appendingPathComponent("state2")
+        let otherBackend = try ObservedBackend(otherRemote)
+        let second = try Engine(backend: otherBackend, stateDirectory: otherState, cacheLimitBytes: 65536, minFreeBytes: 0, blockSize: 4096,
+                                maxJournalBytes: 64 << 20, tuning: EngineTuning(uploadLanes: 4, changesPerMinute: 6))
+        let directory = work.appendingPathComponent("budgets")
+        // Separate objects on one file, as in separate processes.
+        first.useChangeBudget(try ChangeBudget(directory: directory, key: "account-1"))
+        second.useChangeBudget(try ChangeBudget(directory: directory, key: "account-1"))
+        for index in 0..<2 { _ = try first.create("/a\(index)", directory: false); _ = try first.write("/a\(index)", offset: 0, data: Data("a".utf8)) }
+        for index in 0..<3 { _ = try second.create("/b\(index)", directory: false); _ = try second.write("/b\(index)", offset: 0, data: Data("b".utf8)) }
+        XCTAssertTrue(try first.flushUploads(policy: backgroundNow).isEmpty)
+        XCTAssertEqual(try second.flushUploads(policy: backgroundNow).count, 2, "the second drive ignored the first's changes")
+        XCTAssertEqual(otherBackend.commits, 1)
+    }
+
+    /// The pause lasts as long as storage said (Retry-After), and an explicit flush isn't held back by it.
+    func testASlowDownPausesForRetryAfterButNotAnExplicitFlush() throws {
+        let drive = try sideBySideEngine(lanes: 2, changesPerMinute: 480)
+        let budget = ChangeBudget(), clock = Clock()
+        budget.uptime = { clock.now }
+        drive.useChangeBudget(budget)
+        _ = try drive.create("/a", directory: false)
+        _ = try drive.write("/a", offset: 0, data: Data("a".utf8))
+        backend.failNotDispatchedError = DriveError(EAGAIN, "busy", disposition: .attemptNotDispatched, retryAfterSeconds: 40)
+        XCTAssertEqual(try drive.flushUploads(policy: backgroundNow).count, 1)
+        backend.failNotDispatchedError = nil
+        XCTAssertEqual(drive.uploadsPausedFor ?? 0, 40, accuracy: 0.01)
+        clock.advance(seconds: 30)
+        XCTAssertEqual(try drive.flushUploads(policy: backgroundNow).count, 1, "a background pass ignored Retry-After")
+        XCTAssertTrue(try drive.flushUploads(policy: .immediate).isEmpty, "an explicit flush waited for the pause")
     }
 
     /// A non-pressure `.sync` flush (FSKit `synchronize`) uploads small files across `tuning.uploadLanes` at once,
