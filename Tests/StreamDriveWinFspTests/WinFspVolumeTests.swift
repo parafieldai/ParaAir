@@ -263,7 +263,7 @@ final class WinFspVolumeTests: XCTestCase {
         XCTAssertEqual(page2.map(\.name), ["c.txt"])
     }
 
-    // MARK: - Replacing a case variant (audit A1) and delete on last cleanup (audit A7)
+    // MARK: - Replacing a case variant (audit A1) and delete on cleanup (audit A7)
 
     private func readAll(_ windowsPath: String) -> String? {
         guard case .success(let (h, _)) = volume.open(windowsPath, createOptions: [.nonDirectoryFile], grantedAccess: 1) else { return nil }
@@ -359,50 +359,62 @@ final class WinFspVolumeTests: XCTestCase {
         XCTAssertEqual(readResult.value, "new")
     }
 
-    func testDeleteWaitsForLastCleanup() throws {
-        try seed("shared.txt", data: Data("keep".utf8))
-        guard case .success(let (a, _)) = volume.open("\\shared.txt", createOptions: [], grantedAccess: 0x0001_0000),
-              case .success(let (b, _)) = volume.open("\\shared.txt", createOptions: [.nonDirectoryFile], grantedAccess: 1) else {
+    /// With `PostCleanupWhenModifiedOnly` a read-only handle never gets a user-mode Cleanup and its Close can come late.
+    /// WinFsp's delete flag on the deleting handle's cleanup must still remove the file.
+    func testDeleteFlagRemovesFileWhileReadOnlyHandleAwaitsClose() throws {
+        try seed("shared.txt", data: Data("x".utf8))
+        guard case .success(let (reader, _)) = volume.open("\\shared.txt", createOptions: [.nonDirectoryFile], grantedAccess: 1),
+              case .success(let (deleter, _)) = volume.open("\\shared.txt", createOptions: [], grantedAccess: 0x0001_0000) else {
             return XCTFail("open failed")
         }
-        XCTAssertEqual(volume.setDelete(handle: a, windowsPath: "\\shared.txt", deleteFile: true), NTStatus.success)
-        XCTAssertEqual(volume.cleanup(handle: a, windowsPath: "\\shared.txt", flags: []), NTStatus.success)
-        volume.close(handle: a)
-        // Another handle is still open, so the file stays and that handle keeps working.
-        guard case .success(let data) = volume.read(handle: b, offset: 0, length: 64) else { return XCTFail("read after first cleanup failed") }
-        XCTAssertEqual(String(data: data, encoding: .utf8), "keep")
-        XCTAssertNotEqual(volume.getSecurityByName("\\shared.txt").status, NTStatus.objectNameNotFound)
-        // The last cleanup removes it.
-        XCTAssertEqual(volume.cleanup(handle: b, windowsPath: "\\shared.txt", flags: [.delete]), NTStatus.success)
-        volume.close(handle: b)
+        XCTAssertEqual(volume.setDelete(handle: deleter, windowsPath: "\\shared.txt", deleteFile: true), NTStatus.success)
+        XCTAssertEqual(volume.cleanup(handle: deleter, windowsPath: "\\shared.txt", flags: [.delete]), NTStatus.success)
+        volume.close(handle: deleter)
+        XCTAssertEqual(volume.getSecurityByName("\\shared.txt").status, NTStatus.objectNameNotFound)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: remote.appendingPathComponent("shared.txt").path))
+        // The reader's late Close changes nothing.
+        volume.close(handle: reader)
         XCTAssertEqual(volume.getSecurityByName("\\shared.txt").status, NTStatus.objectNameNotFound)
     }
 
-    func testDeleteOnCloseWaitsForOtherHandlesAndUndeleteClearsMark() throws {
+    /// WinFsp sends the delete flag only on the last cleanup of a file marked for deletion (SetDelete or
+    /// FILE_DELETE_ON_CLOSE); cleanups without it, including that of a delete-on-close handle, must not delete.
+    func testOnlyCleanupDeleteFlagDeletes() throws {
         try seed("temp.txt", data: Data("x".utf8))
         guard case .success(let (doc, _)) = volume.open("\\temp.txt", createOptions: [.deleteOnClose], grantedAccess: 0x0001_0000),
-              case .success(let (reader, _)) = volume.open("\\temp.txt", createOptions: [.nonDirectoryFile], grantedAccess: 1) else {
+              case .success(let (marker, _)) = volume.open("\\temp.txt", createOptions: [], grantedAccess: 0x0001_0000) else {
             return XCTFail("open failed")
         }
-        volume.cleanup(handle: doc, windowsPath: "\\temp.txt", flags: [])
-        volume.close(handle: doc)
-        XCTAssertNotEqual(volume.getSecurityByName("\\temp.txt").status, NTStatus.objectNameNotFound)
-        // Clearing the disposition through the remaining handle cancels the pending delete.
-        XCTAssertEqual(volume.setDelete(handle: reader, windowsPath: "\\temp.txt", deleteFile: false), NTStatus.success)
-        volume.cleanup(handle: reader, windowsPath: "\\temp.txt", flags: [])
-        volume.close(handle: reader)
+        XCTAssertEqual(volume.setDelete(handle: marker, windowsPath: "\\temp.txt", deleteFile: true), NTStatus.success)
+        XCTAssertEqual(volume.cleanup(handle: marker, windowsPath: "\\temp.txt", flags: []), NTStatus.success)
+        volume.close(handle: marker)
         XCTAssertEqual(readAll("\\temp.txt"), "x")
-
-        // Without the undo, the last plain cleanup carries out the delete-on-close.
-        guard case .success(let (doc2, _)) = volume.open("\\temp.txt", createOptions: [.deleteOnClose], grantedAccess: 0x0001_0000),
-              case .success(let (reader2, _)) = volume.open("\\temp.txt", createOptions: [.nonDirectoryFile], grantedAccess: 1) else {
-            return XCTFail("reopen failed")
-        }
-        volume.cleanup(handle: doc2, windowsPath: "\\temp.txt", flags: [])
-        volume.close(handle: doc2)
-        volume.cleanup(handle: reader2, windowsPath: "\\temp.txt", flags: [])
-        volume.close(handle: reader2)
+        XCTAssertEqual(volume.cleanup(handle: doc, windowsPath: "\\temp.txt", flags: [.delete]), NTStatus.success)
+        volume.close(handle: doc)
         XCTAssertEqual(volume.getSecurityByName("\\temp.txt").status, NTStatus.objectNameNotFound)
+    }
+
+    /// After a case-variant replace, a stale read-only handle on the replaced file shares the new file's path. It must
+    /// not keep the new file from being deleted.
+    func testStaleHandleOnReplacedFileDoesNotBlockDelete() throws {
+        try seed("report.txt", data: Data("old".utf8))
+        try seed("draft.txt", data: Data("new".utf8))
+        guard case .success(let (stale, _)) = volume.open("\\report.txt", createOptions: [.nonDirectoryFile], grantedAccess: 1),
+              case .success(let (source, _)) = volume.open("\\draft.txt", createOptions: [], grantedAccess: WinFspAccessMask.genericWrite) else {
+            return XCTFail("open failed")
+        }
+        XCTAssertEqual(volume.rename(handle: source, fromWindowsPath: "\\draft.txt", toWindowsPath: "\\Report.txt", replaceIfExists: true),
+                       NTStatus.success)
+        volume.cleanup(handle: source, windowsPath: "\\Report.txt", flags: [])
+        volume.close(handle: source)
+        guard case .success(let (deleter, _)) = volume.open("\\Report.txt", createOptions: [], grantedAccess: 0x0001_0000) else {
+            return XCTFail("open for delete failed")
+        }
+        XCTAssertEqual(volume.setDelete(handle: deleter, windowsPath: "\\Report.txt", deleteFile: true), NTStatus.success)
+        XCTAssertEqual(volume.cleanup(handle: deleter, windowsPath: "\\Report.txt", flags: [.delete]), NTStatus.success)
+        volume.close(handle: deleter)
+        XCTAssertEqual(try rootNames(), [])
+        volume.close(handle: stale)
     }
 
     func testFailedDeleteOnCleanupIsReportedAndExplorerRefreshed() throws {

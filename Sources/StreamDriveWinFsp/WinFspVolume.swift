@@ -148,21 +148,17 @@ public final class WinFspVolume: @unchecked Sendable {
         var isDirectory: Bool
         var openForWrite: Bool
         var dirty: Bool = false
-        /// Set once WinFsp sent `Cleanup` for this handle (the user closed it); `Close` may come later.
-        var cleanedUp: Bool = false
-        var deleteOnClose: Bool
         var cachedEntries: [WinFspDirEntry]?
         /// Client-requested timestamps preserved across handle lifetime until server supports client mtime.
         var overrideCreationTime: UInt64?
         var overrideAccessTime: UInt64?
         var overrideWriteTime: UInt64?
 
-        init(id: UInt64, canonicalPath: String, isDirectory: Bool, openForWrite: Bool, deleteOnClose: Bool) {
+        init(id: UInt64, canonicalPath: String, isDirectory: Bool, openForWrite: Bool) {
             self.id = id
             self.canonicalPath = canonicalPath
             self.isDirectory = isDirectory
             self.openForWrite = openForWrite
-            self.deleteOnClose = deleteOnClose
         }
     }
 
@@ -178,9 +174,6 @@ public final class WinFspVolume: @unchecked Sendable {
     private var nextHandleID: UInt64 = 1
     private var handles: [UInt64: OpenHandle] = [:]
     private var writeOpenCounts: [String: Int] = [:]
-    /// Canonical paths marked for deletion (`SetDelete`, `FILE_DELETE_ON_CLOSE` or the cleanup delete flag). Like NTFS's
-    /// delete-pending state this belongs to the file, not to one handle: the file goes when its last handle is cleaned up.
-    private var deletePending: Set<String> = []
     private var uploadTimer: DispatchSourceTimer?
     private var changeTimer: DispatchSourceTimer?
     private let uploadQueue = DispatchQueue(label: "dev.streamdrive.winfsp.upload", qos: .utility)
@@ -480,8 +473,7 @@ public final class WinFspVolume: @unchecked Sendable {
             }
             let wantsWrite = !isDirectory && (WinFspAccessMask.requestsWrite(grantedAccess) || true)
             let handleID = registerHandle(path: entry.path, isDirectory: isDirectory,
-                                          openForWrite: wantsWrite,
-                                          deleteOnClose: createOptions.contains(.deleteOnClose))
+                                          openForWrite: wantsWrite)
             return .success((handleID, fileInfo(for: entry, handle: handleID)))
         } catch {
             return .failure(WindowsErrorMap.ntStatus(for: error))
@@ -504,8 +496,7 @@ public final class WinFspVolume: @unchecked Sendable {
                 return .failure(NTStatus.mediaWriteProtected)
             }
             let handleID = registerHandle(path: entry.path, isDirectory: entry.kind == .directory,
-                                          openForWrite: wantsWrite,
-                                          deleteOnClose: createOptions.contains(.deleteOnClose))
+                                          openForWrite: wantsWrite)
             return .success((handleID, fileInfo(for: entry, handle: handleID)))
         } catch {
             return .failure(WindowsErrorMap.ntStatus(for: error))
@@ -710,42 +701,35 @@ public final class WinFspVolume: @unchecked Sendable {
     public func setDelete(handle: UInt64, windowsPath: String, deleteFile: Bool) -> UInt32 {
         _ = windowsPath
         if !deleteFile {
-            guard withHandlePath(handle, { _, path in locked { _ = deletePending.remove(path) } }) != nil else {
+            // WinFsp keeps the file's delete-pending state itself; nothing to undo here.
+            guard locked({ handles[handle] }) != nil else {
                 return NTStatus.invalidHandle
             }
             return NTStatus.success
         }
         guard !configuration.readOnly else { return NTStatus.mediaWriteProtected }
         guard let status = withHandlePath(handle, { open, path -> UInt32 in
-            let st = checkCanDelete(open: open, path: path)
-            if st == NTStatus.success {
-                locked { _ = deletePending.insert(path) }
-            }
-            return st
+            checkCanDelete(open: open, path: path)
         }) else {
             return NTStatus.invalidHandle
         }
         return status
     }
 
-    /// WinFsp `Cleanup`: the user closed a handle. A file marked for deletion is removed only when its last open handle
-    /// is cleaned up, as on NTFS; until then other handles keep working on it. Returns the removal's status so a failure
-    /// (a folder that gained children, storage offline) is not reported as done; on failure Explorer is told to look
-    /// again so the item shows up instead of vanishing until the next refresh.
+    /// WinFsp `Cleanup`: the user closed a handle. WinFsp tracks the file's delete-pending state (`SetDelete`,
+    /// `FILE_DELETE_ON_CLOSE`) and sets `FspCleanupDelete` only on the last cleanup of a file marked for deletion, so the
+    /// flag alone decides. The volume must not count handles itself: with `PostCleanupWhenModifiedOnly` a read-only
+    /// handle never gets a user-mode `Cleanup`, and its `Close` can come much later. Returns the removal's status so a
+    /// failure (a folder that gained children, storage offline) is not reported as done; on failure Explorer is told to
+    /// look again so the item shows up instead of vanishing until the next refresh.
     @discardableResult
     public func cleanup(handle: UInt64, windowsPath: String?, flags: WinFspCleanupFlags) -> UInt32 {
         _ = windowsPath
         guard let status = withHandlePath(handle, { open, path -> UInt32 in
-            let (isDir, shouldDelete) = locked { () -> (Bool, Bool) in
-                open.cleanedUp = true
-                if flags.contains(.delete) || open.deleteOnClose { deletePending.insert(path) }
-                let stillOpen = handles.values.contains { $0 !== open && !$0.cleanedUp && $0.canonicalPath == path }
-                guard !stillOpen, deletePending.remove(path) != nil else { return (open.isDirectory, false) }
-                return (open.isDirectory, true)
-            }
-            guard shouldDelete else { return NTStatus.success }
+            guard flags.contains(.delete) else { return NTStatus.success }
             guard !configuration.readOnly else { return NTStatus.mediaWriteProtected }
             guard path != "/" else { return NTStatus.accessDenied }
+            let isDir = locked { open.isDirectory }
             do {
                 try engine.remove(path, directory: isDir)
                 return NTStatus.success
@@ -762,10 +746,6 @@ public final class WinFspVolume: @unchecked Sendable {
     public func close(handle: UInt64) {
         let shouldWakeUploader = locked { () -> Bool in
             guard let open = handles.removeValue(forKey: handle) else { return false }
-            // A mark nobody can act on any more must not delete a later file created under the same name.
-            if !handles.values.contains(where: { $0.canonicalPath == open.canonicalPath }) {
-                deletePending.remove(open.canonicalPath)
-            }
             if open.openForWrite {
                 let remaining = max(0, (writeOpenCounts[open.canonicalPath] ?? 1) - 1)
                 if remaining == 0 { writeOpenCounts.removeValue(forKey: open.canonicalPath) }
@@ -790,8 +770,9 @@ public final class WinFspVolume: @unchecked Sendable {
             let target = try resolveCreationTarget(toWindowsPath)
             // The entry already at the target name may be stored in another spelling ("report.txt" for a typed
             // "Report.txt"). The barrier compares paths case-sensitively, so it must claim that spelling too, or a
-            // handle open on it could read or write while it is replaced. It is looked up before the barrier (no
-            // storage calls under the gate) and checked again inside; if it changed meanwhile, the rename starts over.
+            // handle open on it could read or write while it is replaced. The claim has to be known before the barrier
+            // is taken, so the entry is looked up first and checked again inside the barrier (where the rename's own
+            // storage calls run); if it changed meanwhile, the rename starts over with the new spelling claimed.
             var claimedExisting = try existingEntry(named: target)?.path
             for _ in 0..<3 {
                 let claim = [locked { open.canonicalPath }, target.canonicalPath] + (claimedExisting.map { [$0] } ?? [])
@@ -925,13 +906,13 @@ public final class WinFspVolume: @unchecked Sendable {
 
     // MARK: - Handle & wildcard helpers
 
-    private func registerHandle(path: String, isDirectory: Bool, openForWrite: Bool, deleteOnClose: Bool) -> UInt64 {
+    private func registerHandle(path: String, isDirectory: Bool, openForWrite: Bool) -> UInt64 {
         locked {
             let id = nextHandleID
             nextHandleID &+= 1
             if nextHandleID == 0 { nextHandleID = 1 }
             let h = OpenHandle(id: id, canonicalPath: path, isDirectory: isDirectory,
-                               openForWrite: openForWrite, deleteOnClose: deleteOnClose)
+                               openForWrite: openForWrite)
             handles[id] = h
             if openForWrite { writeOpenCounts[path, default: 0] += 1 }
             return id
@@ -958,11 +939,6 @@ public final class WinFspVolume: @unchecked Sendable {
                 else { updatedWrites[path, default: 0] += count }
             }
             writeOpenCounts = updatedWrites
-            deletePending = Set(deletePending.map { path -> String in
-                if path == source { return destination }
-                if path.hasPrefix(prefix) { return destination + path.dropFirst(source.count) }
-                return path
-            })
         }
     }
 
