@@ -53,10 +53,13 @@ private final class GatedBackend: StorageBackend {
     let base: LocalDirectoryBackend
     private let lock = NSLock()
     private var gates: [String: Gate] = [:]
+    private var inFlightCommits = 0, peakCommits = 0
+    var commitDelayMicroseconds: useconds_t = 0
     private var reported: VolumeCapacity?
     private var failingCapacityCalls = 0
     private var backups = 0
     init(root: URL) throws { base = try LocalDirectoryBackend(root: root) }
+    var highestConcurrentCommits: Int { lock.lock(); defer { lock.unlock() }; return peakCommits }
     func gate(_ call: String) -> Gate {
         let gate = Gate()
         lock.lock(); gates[call] = gate; lock.unlock()
@@ -80,6 +83,9 @@ private final class GatedBackend: StorageBackend {
     }
     func commit(_ commit: FileCommit) throws -> FileEntry {
         pass("commit " + commit.path)
+        let delay = { lock.lock(); inFlightCommits += 1; peakCommits = max(peakCommits, inFlightCommits); defer { lock.unlock() }; return commitDelayMicroseconds }()
+        defer { lock.lock(); inFlightCommits -= 1; lock.unlock() }
+        if delay > 0 { usleep(delay) }
         return try base.commit(commit)
     }
     func commitStatus(transactionID: String, path: String, expectedVersion: String?) throws -> CommitStatus {
@@ -184,6 +190,26 @@ private func runUploadChecks(_ base: URL) throws {
     try check(try Data(contentsOf: remote.appendingPathComponent("renamed")) == Data("queued before sync".utf8),
               "A write queued before synchronize was not published")
     try check(try engine.uploads().isEmpty, "synchronize left pending uploads")
+
+    // Kernel synchronize on a multi-lane backend uploads small files side by side instead of sequentially.
+    let multiBackend = try GatedBackend(root: fixture.appendingPathComponent("remote-lanes"))
+    multiBackend.commitDelayMicroseconds = 100_000
+    let multiEngine = try Engine(backend: multiBackend, stateDirectory: fixture.appendingPathComponent("state-lanes"),
+                                 minFreeBytes: 0, maxJournalBytes: 64 << 20, tuning: EngineTuning(uploadLanes: 4))
+    let multiVolume = StreamDriveVolume(stateRoot: fixture, mountResource: try FinderMountResource(stateRoot: fixture, requestedProfile: "uploads"),
+                                        readOnly: false, engine: multiEngine) { _ in }
+    for index in 0..<8 {
+        let item: FSItem = try response { done in
+            multiVolume.createItem(named: FSFileName(string: "s\(index)"), type: .file, inDirectory: root, attributes: FSItem.SetAttributesRequest()) { item, _, error in
+                if let error { done(.failure(error)) } else if let item { done(.success(item)) }
+                else { done(.failure(DriveError(EIO, "Create returned no item"))) }
+            }
+        }
+        try call { done in multiVolume.write(contents: Data("lane\(index)".utf8), to: item, at: 0) { _, error in done(error) } }
+    }
+    try call { multiVolume.synchronize(flags: .wait, replyHandler: $0) }
+    try check(multiBackend.highestConcurrentCommits == 4, "synchronize did not use all 4 upload lanes (peak=\(multiBackend.highestConcurrentCommits))")
+    try check(try multiEngine.uploads().isEmpty, "multi-lane synchronize left pending uploads")
 }
 /// Concurrent reads: a cold fetch blocks nothing else, a rename during a read keeps
 /// its bytes, a read under an in-flight rename waits for it, and other paths don't wait for a rename in storage.
@@ -575,6 +601,35 @@ struct VolumeCallbackTests {
         }
         try check(try attributes(created, volume: volume).size == 128, "Create ignored initial file size")
         try check(initial.wasAttributeConsumed(.size), "Create did not acknowledge initial size")
+        let name255 = String(repeating: "n", count: 251) + ".txt"
+        let name256 = String(repeating: "n", count: 252) + ".txt"
+        let maxNamed: FSItem = try response { done in
+            volume.createItem(named: FSFileName(string: name255), type: .file, inDirectory: root, attributes: FSItem.SetAttributesRequest()) { item, _, error in
+                if let error { done(.failure(error)) } else if let item { done(.success(item)) }
+                else { done(.failure(DriveError(EIO, "Create returned no item"))) }
+            }
+        }
+        do {
+            _ = try lookup(name256, directory: root, volume: volume)
+            throw DriveError(EIO, "Lookup accepted a 256-byte name")
+        } catch let error as NSError where error.domain == NSPOSIXErrorDomain && error.code == Int(ENAMETOOLONG) {}
+        do {
+            let _: FSItem = try response { done in
+                volume.createItem(named: FSFileName(string: name256), type: .file, inDirectory: root, attributes: FSItem.SetAttributesRequest()) { item, _, error in
+                    if let error { done(.failure(error)) } else if let item { done(.success(item)) }
+                    else { done(.failure(DriveError(EIO, "Create returned no item"))) }
+                }
+            }
+            throw DriveError(EIO, "Create accepted a 256-byte name")
+        } catch let error as NSError where error.domain == NSPOSIXErrorDomain && error.code == Int(ENAMETOOLONG) {}
+        do {
+            try call { done in
+                volume.renameItem(maxNamed, inDirectory: root, named: FSFileName(string: name255),
+                                  to: FSFileName(string: name256), inDirectory: root, overItem: nil) { _, error in done(error) }
+            }
+            throw DriveError(EIO, "Rename accepted a 256-byte name")
+        } catch let error as NSError where error.domain == NSPOSIXErrorDomain && error.code == Int(ENAMETOOLONG) {}
+        try call { volume.removeItem(maxNamed, named: FSFileName(string: name255), fromDirectory: root, replyHandler: $0) }
         let source = try lookup("source", directory: root, volume: volume)
         let overwritten = try lookup("destination", directory: root, volume: volume)
         let identity = try attributes(source, volume: volume).fileID
