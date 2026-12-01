@@ -1285,6 +1285,196 @@ final class EngineTests: XCTestCase {
         XCTAssertTrue(drive.readaheadWindows().isEmpty)
     }
 
+    // MARK: Folder readahead, cloud tuning only
+
+    private func folderEngine(_ gated: GatedBackend? = nil, cache: Int64 = 1 << 20, lifetime: Int64 = 60_000_000_000,
+                              policy: FolderReadaheadPolicy = FolderReadaheadPolicy(maxFiles: 8, maxConcurrent: 4, maxFileBytes: 4096)) throws -> Engine {
+        try Engine(backend: gated ?? GatedBackend(backend), stateDirectory: state, cacheLimitBytes: cache, minFreeBytes: 0, blockSize: 4096,
+                   maxJournalBytes: 1 << 20, tuning: EngineTuning(metadataLifetimeNanoseconds: lifetime, folderReadahead: policy))
+    }
+    /// `count` small files /docs/f00…, each 100 bytes of its own content.
+    private func smallFiles(_ count: Int, folder: String = "docs") throws -> [String: Data] {
+        try FileManager.default.createDirectory(at: remote.appendingPathComponent(folder), withIntermediateDirectories: true)
+        var files: [String: Data] = [:]
+        for index in 0..<count {
+            let name = String(format: "f%02d", index), content = Data(repeating: UInt8(index + 1), count: 100)
+            try seed(folder + "/" + name, content)
+            files["/" + folder + "/" + name] = content
+        }
+        return files
+    }
+    private func fetchedFiles(_ files: [String: Data]) -> Set<String> { Set(files.keys.filter { !backend.fetchedBlocks($0).isEmpty }) }
+
+    func testFolderReadInNameOrderPrefetchesNextSmallFiles() throws {
+        let files = try smallFiles(20)
+        try seed("docs/large", Data(repeating: 7, count: 8192))
+        let drive = try folderEngine()
+        XCTAssertEqual(try drive.list("/docs").count, 21)
+        let names = files.keys.sorted()
+        XCTAssertEqual(try drive.read(names[0], offset: 0, length: 100), files[names[0]])
+        drive.waitForFolderReadahead()
+        XCTAssertEqual(fetchedFiles(files), [names[0]], "One read fetched ahead")
+        XCTAssertEqual(try drive.read(names[1], offset: 0, length: 100), files[names[1]])
+        drive.waitForFolderReadahead()
+        XCTAssertEqual(fetchedFiles(files), Set(names[0...5]), "The second read in name order did not fetch the next four files")
+        XCTAssertEqual(drive.folderReadaheadWindows()["/docs"], 4)
+        for name in names[2...] {
+            XCTAssertEqual(try drive.read(name, offset: 0, length: 100), files[name])
+            drive.waitForFolderReadahead()
+        }
+        XCTAssertEqual(fetchedFiles(files), Set(names))
+        for name in names { XCTAssertEqual(backend.fetchedBlocks(name).count, 1, "\(name) was fetched twice") }
+        XCTAssertTrue(backend.fetchedBlocks("/docs/large").isEmpty, "A file over the size limit was fetched ahead")
+        XCTAssertLessThanOrEqual(drive.folderReadaheadWindows()["/docs"] ?? 0, 8)
+    }
+
+    func testFolderReadaheadWaitsForASecondForwardRead() throws {
+        let files = try smallFiles(12)
+        let drive = try folderEngine()
+        _ = try drive.list("/docs")
+        let names = files.keys.sorted()
+        // Browsing, one read, rereading it, and a read further back fetch nothing ahead.
+        for name in [names[6], names[6], names[2]] {
+            XCTAssertEqual(try drive.read(name, offset: 0, length: 100), files[name])
+            XCTAssertEqual(try drive.read(name, offset: 10, length: 10), files[name]?.subdata(in: 10..<20))
+            drive.waitForFolderReadahead()
+        }
+        XCTAssertEqual(fetchedFiles(files), [names[6], names[2]])
+        XCTAssertTrue(drive.folderReadaheadWindows().isEmpty)
+    }
+
+    func testFolderReadaheadSkipsEditedAndStaleFiles() throws {
+        let files = try smallFiles(8)
+        let names = files.keys.sorted()
+        let drive = try folderEngine()
+        _ = try drive.list("/docs")
+        XCTAssertEqual(try drive.write(names[3], offset: 0, data: Data("edit".utf8)), 4)
+        XCTAssertEqual(try drive.read(names[0], offset: 0, length: 100), files[names[0]])
+        XCTAssertEqual(try drive.read(names[1], offset: 0, length: 100), files[names[1]])
+        drive.waitForFolderReadahead()
+        XCTAssertEqual(fetchedFiles(files), Set([names[0], names[1], names[2], names[4], names[5]]),
+                       "A file with local edits was fetched ahead, or the window didn't count it")
+    }
+
+    func testFolderReadaheadNeedsFreshMetadata() throws {
+        let files = try smallFiles(8)
+        let names = files.keys.sorted()
+        // Metadata older than its lifetime may name a version storage no longer has: nothing is fetched ahead.
+        let drive = try folderEngine(lifetime: 0)
+        _ = try drive.list("/docs")
+        for name in names[0..<3] {
+            XCTAssertEqual(try drive.read(name, offset: 0, length: 100), files[name])
+            drive.waitForFolderReadahead()
+        }
+        XCTAssertEqual(fetchedFiles(files), Set(names[0..<3]))
+    }
+
+    func testReaderJoinsFolderPrefetchInFlight() throws {
+        let files = try smallFiles(8)
+        let names = files.keys.sorted()
+        let gated = GatedBackend(backend), drive = try folderEngine(gated, policy: FolderReadaheadPolicy(maxFiles: 4, maxConcurrent: 1, maxFileBytes: 4096))
+        _ = try drive.list("/docs")
+        let gate = gated.hold(.readSnapshot, names[2])
+        XCTAssertEqual(try drive.read(names[0], offset: 0, length: 100), files[names[0]])
+        XCTAssertEqual(try drive.read(names[1], offset: 0, length: 100), files[names[1]])
+        XCTAssertEqual(gate.entered.wait(timeout: .now() + 5), .success)
+        let reader = Background { try drive.read(names[2], offset: 0, length: 100) }
+        Thread.sleep(forTimeInterval: 0.2)
+        XCTAssertFalse(reader.finished, "The reader did not wait for the fetch in flight")
+        gate.release.signal()
+        XCTAssertEqual(try reader.result(), files[names[2]])
+        drive.waitForFolderReadahead()
+        XCTAssertEqual(backend.fetchedBlocks(names[2]).count, 1, "The reader fetched a file a prefetch was already fetching")
+    }
+
+    func testFailedFolderPrefetchPausesReadaheadWithoutMarkingOffline() throws {
+        let files = try smallFiles(10)
+        let names = files.keys.sorted()
+        let gated = GatedBackend(backend), drive = try folderEngine(gated, policy: FolderReadaheadPolicy(maxFiles: 4, maxConcurrent: 1, maxFileBytes: 4096))
+        _ = try drive.list("/docs")
+        let gate = gated.hold(.readSnapshot, names[3], failing: DriveError(ENETDOWN, "Injected offline prefetch failure"))
+        XCTAssertEqual(try drive.read(names[0], offset: 0, length: 100), files[names[0]])
+        XCTAssertEqual(try drive.read(names[1], offset: 0, length: 100), files[names[1]])
+        XCTAssertEqual(gate.entered.wait(timeout: .now() + 5), .success)
+        gate.release.signal()
+        drive.waitForFolderReadahead()
+        // No reader fetched anything since the failure, so nothing else could have cleared the flag.
+        XCTAssertFalse(try drive.status().offline, "A failed folder prefetch marked the drive offline")
+        XCTAssertEqual(fetchedFiles(files), Set(names[0...2]), "Queued fetches continued after a failure")
+        XCTAssertNil(drive.folderReadaheadWindows()["/docs"])
+        // Paused: further neighbouring reads fetch only what they read.
+        for name in names[2...5] {
+            XCTAssertEqual(try drive.read(name, offset: 0, length: 100), files[name])
+            drive.waitForFolderReadahead()
+        }
+        XCTAssertEqual(fetchedFiles(files), Set(names[0...5]), "Readahead resumed while paused")
+    }
+
+    func testFolderReadaheadNeedsNeighbouringReads() throws {
+        // Unrelated files opened in rising name order fetch nothing ahead.
+        let files = try smallFiles(20)
+        let names = files.keys.sorted()
+        let drive = try folderEngine()
+        _ = try drive.list("/docs")
+        for name in [names[0], names[5], names[10], names[15]] {
+            XCTAssertEqual(try drive.read(name, offset: 0, length: 100), files[name])
+            drive.waitForFolderReadahead()
+        }
+        XCTAssertEqual(fetchedFiles(files), [names[0], names[5], names[10], names[15]])
+        XCTAssertTrue(drive.folderReadaheadWindows().isEmpty)
+    }
+
+    func testFolderReadaheadIgnoresNaturalOrderReaders() throws {
+        // page1, page10…page19, page2, page20…page29, page3… in name order; a viewer opens page1, page2, page3.
+        try FileManager.default.createDirectory(at: remote.appendingPathComponent("scan"), withIntermediateDirectories: true)
+        for index in 1...40 { try seed("scan/page\(index)", Data(repeating: UInt8(index), count: 100)) }
+        let drive = try folderEngine()
+        _ = try drive.list("/scan")
+        for index in 1...3 {
+            XCTAssertEqual(try drive.read("/scan/page\(index)", offset: 0, length: 100), Data(repeating: UInt8(index), count: 100))
+            drive.waitForFolderReadahead()
+        }
+        for index in 4...40 { XCTAssertTrue(backend.fetchedBlocks("/scan/page\(index)").isEmpty, "page\(index) was fetched ahead") }
+    }
+
+    func testFolderReadaheadStaysWithinCacheBudget() throws {
+        let files = try smallFiles(30)
+        let names = files.keys.sorted()
+        // A 32 KiB cache of 4 KiB blocks allows 32 KiB / 4 / 4 KiB = 2 files ahead.
+        let drive = try folderEngine(cache: 32768, policy: FolderReadaheadPolicy(maxFiles: 32, maxConcurrent: 4, maxFileBytes: 4096))
+        _ = try drive.list("/docs")
+        for name in names[0..<6] { _ = try drive.read(name, offset: 0, length: 100); drive.waitForFolderReadahead() }
+        XCTAssertEqual(drive.folderReadaheadWindows()["/docs"], 2)
+        XCTAssertEqual(fetchedFiles(files), Set(names[0..<8]), "Readahead didn't run, or ran past its cache budget")
+    }
+
+    func testFolderReadaheadSharesOneBudgetAcrossFolders() throws {
+        let first = try smallFiles(12, folder: "a"), second = try smallFiles(12, folder: "b")
+        let a = first.keys.sorted(), b = second.keys.sorted()
+        // A 128 KiB cache allows 128 KiB / 4 / 4 KiB = 8 files ahead across all folders.
+        let drive = try folderEngine(cache: 131072, policy: FolderReadaheadPolicy(maxFiles: 8, maxConcurrent: 4, maxFileBytes: 4096))
+        _ = try drive.list("/a"); _ = try drive.list("/b")
+        for name in a[0..<3] { _ = try drive.read(name, offset: 0, length: 100); drive.waitForFolderReadahead() }
+        XCTAssertEqual(drive.folderReadaheadWindows()["/a"], 8)
+        for name in b[0..<3] { _ = try drive.read(name, offset: 0, length: 100); drive.waitForFolderReadahead() }
+        let windows = drive.folderReadaheadWindows()
+        XCTAssertLessThanOrEqual(windows.values.reduce(0, +), 8, "Folder readahead windows exceed the budget: \(windows)")
+        XCTAssertEqual(fetchedFiles(second), Set(b[0..<3]), "A second folder fetched ahead past the shared budget")
+    }
+
+    func testFolderReadaheadOffForBYOTuning() throws {
+        let files = try smallFiles(12)
+        let names = files.keys.sorted()
+        let drive = try engine(cache: 1 << 20)
+        _ = try drive.list("/docs")
+        for name in names[0..<6] { _ = try drive.read(name, offset: 0, length: 100) }
+        drive.waitForFolderReadahead()
+        XCTAssertEqual(EngineTuning.byo.folderReadahead, .disabled)
+        XCTAssertEqual(EngineTuning.paraairCloud.folderReadahead, .standard)
+        XCTAssertEqual(fetchedFiles(files), Set(names[0..<6]), "BYO tuning fetched ahead")
+        XCTAssertTrue(drive.folderReadaheadWindows().isEmpty)
+    }
+
     // MARK: Review fixes (2026-10-12)
 
     /// Another device publishes a second version; while this engine refreshes it, an
