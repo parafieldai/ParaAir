@@ -12,6 +12,12 @@ private final class CountingBackend: StorageBackend, @unchecked Sendable {
     private var _readBytes: Int64 = 0
     private var _readCalls: Int = 0
     private var _seenPaths: [String] = []
+    /// Failure injection: a move whose source is listed throws ENETDOWN; a remove of a listed path throws its errno.
+    var failMovesFrom: Set<String> = []
+    var failRemoves: [String: Int32] = [:]
+    /// When set, `move` signals `moveEntered` and waits on `moveGate` before moving.
+    var moveEntered: DispatchSemaphore?
+    var moveGate: DispatchSemaphore?
 
     init(_ root: URL) throws { base = try LocalDirectoryBackend(root: root) }
     var readBytes: Int64 { lock.lock(); defer { lock.unlock() }; return _readBytes }
@@ -33,9 +39,27 @@ private final class CountingBackend: StorageBackend, @unchecked Sendable {
         record(path); return try base.commitStatus(transactionID: transactionID, path: path, expectedVersion: expectedVersion)
     }
     func createDirectory(_ path: String) throws -> FileEntry { record(path); return try base.createDirectory(path) }
-    func move(_ source: String, to destination: String) throws { record(source, destination); try base.move(source, to: destination) }
-    func remove(_ path: String, directory: Bool) throws { record(path); try base.remove(path, directory: directory) }
+    func move(_ source: String, to destination: String) throws {
+        record(source, destination)
+        if failMovesFrom.contains(source) { throw DriveError(ENETDOWN, "Injected move failure") }
+        if let gate = moveGate { moveEntered?.signal(); gate.wait() }
+        try base.move(source, to: destination)
+    }
+    func remove(_ path: String, directory: Bool) throws {
+        record(path)
+        if let code = failRemoves[path] { throw DriveError(code, "Injected remove failure") }
+        try base.remove(path, directory: directory)
+    }
     func capacity() throws -> VolumeCapacity? { VolumeCapacity(totalBytes: 100_000_000, availableBytes: 42_000_000) }
+}
+
+/// Thread-safe holder for values a test collects from callbacks on other threads.
+private final class Collected<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _value: Value
+    init(_ value: Value) { _value = value }
+    var value: Value { lock.lock(); defer { lock.unlock() }; return _value }
+    func update(_ body: (inout Value) -> Void) { lock.lock(); body(&_value); lock.unlock() }
 }
 
 final class WinFspVolumeTests: XCTestCase {
@@ -237,6 +261,178 @@ final class WinFspVolumeTests: XCTestCase {
             return XCTFail("readDirectory page2 failed")
         }
         XCTAssertEqual(page2.map(\.name), ["c.txt"])
+    }
+
+    // MARK: - Replacing a case variant (audit A1) and delete on cleanup (audit A7)
+
+    private func readAll(_ windowsPath: String) -> String? {
+        guard case .success(let (h, _)) = volume.open(windowsPath, createOptions: [.nonDirectoryFile], grantedAccess: 1) else { return nil }
+        defer { volume.close(handle: h) }
+        guard case .success(let data) = volume.read(handle: h, offset: 0, length: 4096) else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    private func rootNames() throws -> [String] {
+        try engine.list("/").map(\.name).sorted()
+    }
+
+    func testReplacingCaseVariantKeepsTargetWhenMoveFails() throws {
+        try seed("report.txt", data: Data("old".utf8))
+        try seed("draft.txt", data: Data("new".utf8))
+        guard case .success(let (h, _)) = volume.open("\\draft.txt", createOptions: [], grantedAccess: WinFspAccessMask.genericWrite) else {
+            return XCTFail("open failed")
+        }
+        defer { volume.close(handle: h) }
+        backend.failMovesFrom = ["/draft.txt"]
+        let status = volume.rename(handle: h, fromWindowsPath: "\\draft.txt", toWindowsPath: "\\Report.txt", replaceIfExists: true)
+        XCTAssertNotEqual(status, NTStatus.success)
+        // The failed rename changed nothing: the file it would have replaced is still there with its content.
+        XCTAssertEqual(readAll("\\report.txt"), "old")
+        XCTAssertEqual(readAll("\\draft.txt"), "new")
+        XCTAssertEqual(String(data: try Data(contentsOf: remote.appendingPathComponent("report.txt")), encoding: .utf8), "old")
+    }
+
+    func testReplacingCaseVariantTakesTypedSpelling() throws {
+        try seed("report.txt", data: Data("old".utf8))
+        try seed("draft.txt", data: Data("new".utf8))
+        guard case .success(let (h, _)) = volume.open("\\draft.txt", createOptions: [], grantedAccess: WinFspAccessMask.genericWrite) else {
+            return XCTFail("open failed")
+        }
+        defer { volume.close(handle: h) }
+        XCTAssertEqual(volume.rename(handle: h, fromWindowsPath: "\\draft.txt", toWindowsPath: "\\Report.txt", replaceIfExists: true),
+                       NTStatus.success)
+        XCTAssertEqual(try rootNames(), ["Report.txt"])
+        XCTAssertEqual(readAll("\\Report.txt"), "new")
+        guard case .success(let data) = volume.read(handle: h, offset: 0, length: 64) else { return XCTFail("read via moved handle failed") }
+        XCTAssertEqual(String(data: data, encoding: .utf8), "new")
+    }
+
+    func testReplacingCaseVariantReportsDoneWhenOnlyRespellingFails() throws {
+        try seed("report.txt", data: Data("old".utf8))
+        try seed("draft.txt", data: Data("new".utf8))
+        guard case .success(let (h, _)) = volume.open("\\draft.txt", createOptions: [], grantedAccess: WinFspAccessMask.genericWrite) else {
+            return XCTFail("open failed")
+        }
+        defer { volume.close(handle: h) }
+        backend.failMovesFrom = ["/report.txt"]
+        XCTAssertEqual(volume.rename(handle: h, fromWindowsPath: "\\draft.txt", toWindowsPath: "\\Report.txt", replaceIfExists: true),
+                       NTStatus.success)
+        // The replace happened; the name differs from the typed one only in case, which Windows treats as the same name.
+        XCTAssertEqual(try rootNames(), ["report.txt"])
+        XCTAssertEqual(readAll("\\Report.txt"), "new")
+        guard case .success(let data) = volume.read(handle: h, offset: 0, length: 64) else { return XCTFail("read via moved handle failed") }
+        XCTAssertEqual(String(data: data, encoding: .utf8), "new")
+    }
+
+    func testRenameBarrierCoversStoredSpellingOfReplacedFile() throws {
+        try seed("report.txt", data: Data("old".utf8))
+        try seed("draft.txt", data: Data("new".utf8))
+        guard case .success(let (source, _)) = volume.open("\\draft.txt", createOptions: [], grantedAccess: WinFspAccessMask.genericWrite),
+              case .success(let (other, _)) = volume.open("\\REPORT.TXT", createOptions: [.nonDirectoryFile], grantedAccess: 1) else {
+            return XCTFail("open failed")
+        }
+        defer { volume.close(handle: source); volume.close(handle: other) }
+        let entered = DispatchSemaphore(value: 0), gate = DispatchSemaphore(value: 0)
+        backend.moveEntered = entered
+        backend.moveGate = gate
+        let renamed = expectation(description: "rename finished")
+        DispatchQueue.global().async {
+            XCTAssertEqual(self.volume.rename(handle: source, fromWindowsPath: "\\draft.txt", toWindowsPath: "\\Report.txt",
+                                              replaceIfExists: true), NTStatus.success)
+            renamed.fulfill()
+        }
+        XCTAssertEqual(entered.wait(timeout: .now() + 10), .success, "rename never reached storage")
+        // While storage replaces "report.txt", an operation on a handle open under that spelling must wait.
+        let readDone = DispatchSemaphore(value: 0)
+        let readResult = Collected<String?>(nil)
+        DispatchQueue.global().async {
+            if case .success(let data) = self.volume.read(handle: other, offset: 0, length: 64) {
+                readResult.update { $0 = String(data: data, encoding: .utf8) }
+            }
+            readDone.signal()
+        }
+        XCTAssertEqual(readDone.wait(timeout: .now() + 0.3), .timedOut, "read ran during the replace")
+        backend.moveGate = nil
+        gate.signal(); gate.signal()
+        wait(for: [renamed], timeout: 10)
+        XCTAssertEqual(readDone.wait(timeout: .now() + 10), .success)
+        XCTAssertEqual(readResult.value, "new")
+    }
+
+    /// With `PostCleanupWhenModifiedOnly` a read-only handle never gets a user-mode Cleanup and its Close can come late.
+    /// WinFsp's delete flag on the deleting handle's cleanup must still remove the file.
+    func testDeleteFlagRemovesFileWhileReadOnlyHandleAwaitsClose() throws {
+        try seed("shared.txt", data: Data("x".utf8))
+        guard case .success(let (reader, _)) = volume.open("\\shared.txt", createOptions: [.nonDirectoryFile], grantedAccess: 1),
+              case .success(let (deleter, _)) = volume.open("\\shared.txt", createOptions: [], grantedAccess: 0x0001_0000) else {
+            return XCTFail("open failed")
+        }
+        XCTAssertEqual(volume.setDelete(handle: deleter, windowsPath: "\\shared.txt", deleteFile: true), NTStatus.success)
+        XCTAssertEqual(volume.cleanup(handle: deleter, windowsPath: "\\shared.txt", flags: [.delete]), NTStatus.success)
+        volume.close(handle: deleter)
+        XCTAssertEqual(volume.getSecurityByName("\\shared.txt").status, NTStatus.objectNameNotFound)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: remote.appendingPathComponent("shared.txt").path))
+        // The reader's late Close changes nothing.
+        volume.close(handle: reader)
+        XCTAssertEqual(volume.getSecurityByName("\\shared.txt").status, NTStatus.objectNameNotFound)
+    }
+
+    /// WinFsp sends the delete flag only on the last cleanup of a file marked for deletion (SetDelete or
+    /// FILE_DELETE_ON_CLOSE); cleanups without it, including that of a delete-on-close handle, must not delete.
+    func testOnlyCleanupDeleteFlagDeletes() throws {
+        try seed("temp.txt", data: Data("x".utf8))
+        guard case .success(let (doc, _)) = volume.open("\\temp.txt", createOptions: [.deleteOnClose], grantedAccess: 0x0001_0000),
+              case .success(let (marker, _)) = volume.open("\\temp.txt", createOptions: [], grantedAccess: 0x0001_0000) else {
+            return XCTFail("open failed")
+        }
+        XCTAssertEqual(volume.setDelete(handle: marker, windowsPath: "\\temp.txt", deleteFile: true), NTStatus.success)
+        XCTAssertEqual(volume.cleanup(handle: marker, windowsPath: "\\temp.txt", flags: []), NTStatus.success)
+        volume.close(handle: marker)
+        XCTAssertEqual(readAll("\\temp.txt"), "x")
+        XCTAssertEqual(volume.cleanup(handle: doc, windowsPath: "\\temp.txt", flags: [.delete]), NTStatus.success)
+        volume.close(handle: doc)
+        XCTAssertEqual(volume.getSecurityByName("\\temp.txt").status, NTStatus.objectNameNotFound)
+    }
+
+    /// After a case-variant replace, a stale read-only handle on the replaced file shares the new file's path. It must
+    /// not keep the new file from being deleted.
+    func testStaleHandleOnReplacedFileDoesNotBlockDelete() throws {
+        try seed("report.txt", data: Data("old".utf8))
+        try seed("draft.txt", data: Data("new".utf8))
+        guard case .success(let (stale, _)) = volume.open("\\report.txt", createOptions: [.nonDirectoryFile], grantedAccess: 1),
+              case .success(let (source, _)) = volume.open("\\draft.txt", createOptions: [], grantedAccess: WinFspAccessMask.genericWrite) else {
+            return XCTFail("open failed")
+        }
+        XCTAssertEqual(volume.rename(handle: source, fromWindowsPath: "\\draft.txt", toWindowsPath: "\\Report.txt", replaceIfExists: true),
+                       NTStatus.success)
+        volume.cleanup(handle: source, windowsPath: "\\Report.txt", flags: [])
+        volume.close(handle: source)
+        guard case .success(let (deleter, _)) = volume.open("\\Report.txt", createOptions: [], grantedAccess: 0x0001_0000) else {
+            return XCTFail("open for delete failed")
+        }
+        XCTAssertEqual(volume.setDelete(handle: deleter, windowsPath: "\\Report.txt", deleteFile: true), NTStatus.success)
+        XCTAssertEqual(volume.cleanup(handle: deleter, windowsPath: "\\Report.txt", flags: [.delete]), NTStatus.success)
+        volume.close(handle: deleter)
+        XCTAssertEqual(try rootNames(), [])
+        volume.close(handle: stale)
+    }
+
+    func testFailedDeleteOnCleanupIsReportedAndExplorerRefreshed() throws {
+        try seed("dir/sub.txt", data: Data("still here".utf8))
+        guard case .success(let (h, _)) = volume.open("\\dir\\sub.txt", createOptions: [], grantedAccess: 0x0001_0000) else {
+            return XCTFail("open failed")
+        }
+        XCTAssertEqual(volume.setDelete(handle: h, windowsPath: "\\dir\\sub.txt", deleteFile: true), NTStatus.success)
+        backend.failRemoves = ["/dir/sub.txt": ENETDOWN]
+        let notified = Collected<[String]>([])
+        volume.onRemoteChange = { path, _ in notified.update { $0.append(path) } }
+        let status = volume.cleanup(handle: h, windowsPath: "\\dir\\sub.txt", flags: [.delete])
+        volume.close(handle: h)
+        volume.onRemoteChange = nil
+        XCTAssertNotEqual(status, NTStatus.success)
+        XCTAssertEqual(notified.value, ["\\dir\\sub.txt"])
+        backend.failRemoves = [:]
+        XCTAssertEqual(readAll("\\dir\\sub.txt"), "still here")
     }
 
     // MARK: - Windows illegal characters, housekeeping, and read-only volume

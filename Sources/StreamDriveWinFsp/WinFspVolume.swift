@@ -148,20 +148,17 @@ public final class WinFspVolume: @unchecked Sendable {
         var isDirectory: Bool
         var openForWrite: Bool
         var dirty: Bool = false
-        var pendingDelete: Bool = false
-        var deleteOnClose: Bool
         var cachedEntries: [WinFspDirEntry]?
         /// Client-requested timestamps preserved across handle lifetime until server supports client mtime.
         var overrideCreationTime: UInt64?
         var overrideAccessTime: UInt64?
         var overrideWriteTime: UInt64?
 
-        init(id: UInt64, canonicalPath: String, isDirectory: Bool, openForWrite: Bool, deleteOnClose: Bool) {
+        init(id: UInt64, canonicalPath: String, isDirectory: Bool, openForWrite: Bool) {
             self.id = id
             self.canonicalPath = canonicalPath
             self.isDirectory = isDirectory
             self.openForWrite = openForWrite
-            self.deleteOnClose = deleteOnClose
         }
     }
 
@@ -476,8 +473,7 @@ public final class WinFspVolume: @unchecked Sendable {
             }
             let wantsWrite = !isDirectory && (WinFspAccessMask.requestsWrite(grantedAccess) || true)
             let handleID = registerHandle(path: entry.path, isDirectory: isDirectory,
-                                          openForWrite: wantsWrite,
-                                          deleteOnClose: createOptions.contains(.deleteOnClose))
+                                          openForWrite: wantsWrite)
             return .success((handleID, fileInfo(for: entry, handle: handleID)))
         } catch {
             return .failure(WindowsErrorMap.ntStatus(for: error))
@@ -500,8 +496,7 @@ public final class WinFspVolume: @unchecked Sendable {
                 return .failure(NTStatus.mediaWriteProtected)
             }
             let handleID = registerHandle(path: entry.path, isDirectory: entry.kind == .directory,
-                                          openForWrite: wantsWrite,
-                                          deleteOnClose: createOptions.contains(.deleteOnClose))
+                                          openForWrite: wantsWrite)
             return .success((handleID, fileInfo(for: entry, handle: handleID)))
         } catch {
             return .failure(WindowsErrorMap.ntStatus(for: error))
@@ -706,35 +701,46 @@ public final class WinFspVolume: @unchecked Sendable {
     public func setDelete(handle: UInt64, windowsPath: String, deleteFile: Bool) -> UInt32 {
         _ = windowsPath
         if !deleteFile {
-            guard withHandlePath(handle, { open, _ in locked { open.pendingDelete = false } }) != nil else {
+            // WinFsp keeps the file's delete-pending state itself; nothing to undo here.
+            guard locked({ handles[handle] }) != nil else {
                 return NTStatus.invalidHandle
             }
             return NTStatus.success
         }
         guard !configuration.readOnly else { return NTStatus.mediaWriteProtected }
         guard let status = withHandlePath(handle, { open, path -> UInt32 in
-            let st = checkCanDelete(open: open, path: path)
-            if st == NTStatus.success {
-                locked { open.pendingDelete = true }
-            }
-            return st
+            checkCanDelete(open: open, path: path)
         }) else {
             return NTStatus.invalidHandle
         }
         return status
     }
 
-    public func cleanup(handle: UInt64, windowsPath: String?, flags: WinFspCleanupFlags) {
+    /// WinFsp `Cleanup`: the user closed a handle. WinFsp tracks the file's delete-pending state (`SetDelete`,
+    /// `FILE_DELETE_ON_CLOSE`) and sets `FspCleanupDelete` only on the last cleanup of a file marked for deletion, so the
+    /// flag alone decides. The volume must not count handles itself: with `PostCleanupWhenModifiedOnly` a read-only
+    /// handle never gets a user-mode `Cleanup`, and its `Close` can come much later. Returns the removal's status so a
+    /// failure (a folder that gained children, storage offline) is not reported as done; on failure Explorer is told to
+    /// look again so the item shows up instead of vanishing until the next refresh.
+    @discardableResult
+    public func cleanup(handle: UInt64, windowsPath: String?, flags: WinFspCleanupFlags) -> UInt32 {
         _ = windowsPath
-        _ = withHandlePath(handle) { open, path in
-            let (isDir, shouldDelete) = locked { () -> (Bool, Bool) in
-                let del = flags.contains(.delete) || open.pendingDelete || open.deleteOnClose
-                open.pendingDelete = false
-                return (open.isDirectory, del)
+        guard let status = withHandlePath(handle, { open, path -> UInt32 in
+            guard flags.contains(.delete) else { return NTStatus.success }
+            guard !configuration.readOnly else { return NTStatus.mediaWriteProtected }
+            guard path != "/" else { return NTStatus.accessDenied }
+            let isDir = locked { open.isDirectory }
+            do {
+                try engine.remove(path, directory: isDir)
+                return NTStatus.success
+            } catch {
+                onRemoteChange?(WindowsNameMapping.drivePathToWindowsPath(path), isDir)
+                return WindowsErrorMap.ntStatus(for: error)
             }
-            guard shouldDelete, !configuration.readOnly, path != "/" else { return }
-            _ = try? engine.remove(path, directory: isDir)
+        }) else {
+            return NTStatus.invalidHandle
         }
+        return status
     }
 
     public func close(handle: UInt64) {
@@ -762,43 +768,83 @@ public final class WinFspVolume: @unchecked Sendable {
         guard locked({ open.canonicalPath }) != "/" else { return NTStatus.accessDenied }
         do {
             let target = try resolveCreationTarget(toWindowsPath)
-            return try withRenameBarrier({ [locked { open.canonicalPath }, target.canonicalPath] }) { _ in
-                let currentSource = locked { open.canonicalPath }
-                guard currentSource != "/" else { return NTStatus.accessDenied }
-                if currentSource == target.canonicalPath { return NTStatus.success }
+            // The entry already at the target name may be stored in another spelling ("report.txt" for a typed
+            // "Report.txt"). The barrier compares paths case-sensitively, so it must claim that spelling too, or a
+            // handle open on it could read or write while it is replaced. The claim has to be known before the barrier
+            // is taken, so the entry is looked up first and checked again inside the barrier (where the rename's own
+            // storage calls run); if it changed meanwhile, the rename starts over with the new spelling claimed.
+            var claimedExisting = try existingEntry(named: target)?.path
+            for _ in 0..<3 {
+                let claim = [locked { open.canonicalPath }, target.canonicalPath] + (claimedExisting.map { [$0] } ?? [])
+                let status = try withRenameBarrier({ claim }) { claimed -> UInt32? in
+                    let currentSource = locked { open.canonicalPath }
+                    guard claimed.contains(currentSource) else { return nil }
+                    guard currentSource != "/" else { return NTStatus.accessDenied }
+                    if currentSource == target.canonicalPath { return NTStatus.success }
 
-                let sourceParent: String = {
-                    guard let slash = currentSource.lastIndex(of: "/"), slash > currentSource.startIndex else { return "/" }
-                    return String(currentSource[..<slash])
-                }()
-                let sourceName: String = {
-                    guard let slash = currentSource.lastIndex(of: "/") else { return currentSource }
-                    return String(currentSource[currentSource.index(after: slash)...])
-                }()
-                let isCaseOnlyRename = (sourceParent == target.parentPath)
-                    && (WindowsDirectoryMap.fold(sourceName) == WindowsDirectoryMap.fold(target.childName))
+                    let sourceParent: String = {
+                        guard let slash = currentSource.lastIndex(of: "/"), slash > currentSource.startIndex else { return "/" }
+                        return String(currentSource[..<slash])
+                    }()
+                    let sourceName: String = {
+                        guard let slash = currentSource.lastIndex(of: "/") else { return currentSource }
+                        return String(currentSource[currentSource.index(after: slash)...])
+                    }()
+                    let isCaseOnlyRename = (sourceParent == target.parentPath)
+                        && (WindowsDirectoryMap.fold(sourceName) == WindowsDirectoryMap.fold(target.childName))
 
-                if !isCaseOnlyRename {
-                    // Check for existing target (case-insensitively).
-                    let siblings = try engine.list(target.parentPath)
-                    let dirMap = WindowsDirectoryMap(entries: siblings)
-                    if let existing = dirMap.resolve(WindowsNameMapping.encodeComponent(target.childName)) {
+                    if !isCaseOnlyRename, let existing = try existingEntry(named: target) {
+                        guard claimed.contains(existing.path) else {
+                            claimedExisting = existing.path
+                            return nil
+                        }
                         guard replaceIfExists else { return NTStatus.objectNameCollision }
                         if existing.kind == .directory { return NTStatus.accessDenied }
                         if existing.path != target.canonicalPath {
-                            // Replace case-variant target first so Engine.move lands cleanly at target spelling.
-                            try engine.remove(existing.path, directory: false)
+                            return replaceCaseVariant(source: currentSource, existing: existing, target: target)
                         }
                     }
-                }
 
-                try engine.move(currentSource, to: target.canonicalPath)
-                updateHandlesAfterMove(from: currentSource, to: target.canonicalPath)
-                return NTStatus.success
+                    try engine.move(currentSource, to: target.canonicalPath)
+                    updateHandlesAfterMove(from: currentSource, to: target.canonicalPath)
+                    return NTStatus.success
+                }
+                if let status { return status }
             }
+            return NTStatus.sharingViolation
         } catch {
             return WindowsErrorMap.ntStatus(for: error)
         }
+    }
+
+    /// The entry a rename to `target` would replace, matched the way Windows sees names (case-insensitive, NFC, aliases).
+    private func existingEntry(named target: (parentPath: String, childName: String, canonicalPath: String)) throws -> FileEntry? {
+        let siblings = try engine.list(target.parentPath)
+        return WindowsDirectoryMap(entries: siblings).resolve(WindowsNameMapping.encodeComponent(target.childName))
+    }
+
+    /// Replaces a file stored under another spelling of the target name without ever leaving the name empty: the
+    /// source first moves onto the stored spelling, which storage replaces in one step (the old file goes to the trash),
+    /// and only then takes the typed spelling. If the first move fails nothing has changed and the error is returned.
+    /// If only the respelling fails, the replace has happened and the file answers to the typed name (Windows names
+    /// are case-insensitive), so the rename is reported done rather than failed.
+    private func replaceCaseVariant(source: String,
+                                    existing: FileEntry,
+                                    target: (parentPath: String, childName: String, canonicalPath: String)) -> UInt32 {
+        do {
+            try engine.move(source, to: existing.path)
+        } catch {
+            return WindowsErrorMap.ntStatus(for: error)
+        }
+        updateHandlesAfterMove(from: source, to: existing.path)
+        // Only respell a case or normalization variant; an alias such as "name (Case Conflict 2).txt" stays as stored.
+        guard WindowsDirectoryMap.fold(existing.name) == WindowsDirectoryMap.fold(target.childName) else {
+            return NTStatus.success
+        }
+        if (try? engine.move(existing.path, to: target.canonicalPath)) != nil {
+            updateHandlesAfterMove(from: existing.path, to: target.canonicalPath)
+        }
+        return NTStatus.success
     }
 
     public func readDirectory(handle: UInt64,
@@ -860,13 +906,13 @@ public final class WinFspVolume: @unchecked Sendable {
 
     // MARK: - Handle & wildcard helpers
 
-    private func registerHandle(path: String, isDirectory: Bool, openForWrite: Bool, deleteOnClose: Bool) -> UInt64 {
+    private func registerHandle(path: String, isDirectory: Bool, openForWrite: Bool) -> UInt64 {
         locked {
             let id = nextHandleID
             nextHandleID &+= 1
             if nextHandleID == 0 { nextHandleID = 1 }
             let h = OpenHandle(id: id, canonicalPath: path, isDirectory: isDirectory,
-                               openForWrite: openForWrite, deleteOnClose: deleteOnClose)
+                               openForWrite: openForWrite)
             handles[id] = h
             if openForWrite { writeOpenCounts[path, default: 0] += 1 }
             return id
