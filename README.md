@@ -42,7 +42,7 @@ swift test --cache-path .build/pm-cache --disable-sandbox
 scripts/build-app.sh
 ```
 
-The built app is `.build/xcode/Build/Products/Release/ParaAir.app`, with its CLI helper at `Contents/Helpers/ParaAirCLI.app/Contents/MacOS/paraair`. On macOS 26+, ParaAir mounts directly as an FSKit `FSGenericURLResource` (or via its Login Items helper where needed); on macOS 15.6–15.x Sequoia, ParaAir attaches a lightweight 1 MiB stand-in raw disk image probed by Disk Arbitration so `StreamDriveFS.appex` serves the volume without macFUSE.
+The built app is `.build/xcode/Build/Products/Release/ParaAir.app`, with its CLI helper at `Contents/Helpers/ParaAirCLI.app/Contents/MacOS/paraair`. On macOS 27+ (when provisioned with the native mount entitlement), ParaAir mounts directly via `FSPathURLResource`; on macOS 26 it mounts through its Login Items `/Volumes` helper (`mount -F`); and on macOS 15.6–15.x Sequoia it attaches a lightweight 1 MiB stand-in raw disk image probed by Disk Arbitration so `StreamDriveFS.appex` serves the volume without macFUSE.
 
 ### Windows build
 Requirements: Windows 10/11 (x64 or ARM64), Swift 6.4+ toolchain for Windows, WinFsp 2.2 SDK (`Developer` feature enabled), and optional WiX v4/v5 CLI (`dotnet tool install --global wix`) for MSI packaging:
