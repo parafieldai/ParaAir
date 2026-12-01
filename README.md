@@ -70,7 +70,7 @@ ParaAir Cloud is Parafield Inc.'s hosted streaming storage service at `https://c
 Files are cut into 4 MiB content-addressed SHA-256 chunks:
 - **Streaming reads & negative/listing caches:** Reads fetch only touched 4 MiB chunks using short-lived read tokens, with sequential readahead, immutable manifest caching, and cross-process SQLite metadata/absence caching invalidated live by the drive's WebSocket change stream.
 - **Local-first durable writes & 4-lane uploads:** Writes commit to a local `F_FULLFSYNC` / `FlushFileBuffers` journal first and upload in the background — up to 4 small files in parallel (`UploadPolicy.background` and `UploadPolicy.sync`) or 4 parallel chunk PUTs for large files, with bounded retry/lease backoff and automatic quota-reservation fencing.
-- **Trial during setup & account controls:** New accounts without storage yet are offered their 7-day free trial directly during setup before mounting a 0-byte volume. Signing out cleanly ejects the account's mounted drives across all state folders on the machine unless open files are in use.
+- **Trial during setup & account controls:** New accounts without storage yet are offered their 7-day free trial directly during setup before mounting a 0-byte volume. On Mac, signing out cleanly ejects the account's mounted drives across all state folders on the machine unless open files are in use. On Windows, signing out disconnects the drive immediately without checking for open files, so save and close your files first.
 
 ## CLI workflow
 
