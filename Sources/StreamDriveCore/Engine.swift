@@ -85,6 +85,24 @@ public struct ReadaheadPolicy: Sendable, Equatable {
     public static let standard = ReadaheadPolicy(maxBlocks: 8, maxConcurrent: 2)
 }
 
+/// Prefetch of the next small files of a folder that an app reads file by file in name order (grep -r, cp -r, an agent
+/// reading a project): each cold small file otherwise costs two round trips one after the other (its manifest, then its
+/// chunk). Browsing or listing a folder fetches nothing; only reading two neighbouring files of its listing one after the
+/// other, in name order, starts it. `maxFiles == 0` disables it.
+public struct FolderReadaheadPolicy: Sendable, Equatable {
+    /// The most files fetched ahead of the reader.
+    public var maxFiles: Int
+    /// Fetches at once.
+    public var maxConcurrent: Int
+    /// Only files at most this size (and at most one block) are fetched ahead.
+    public var maxFileBytes: Int64
+    public init(maxFiles: Int, maxConcurrent: Int, maxFileBytes: Int64) {
+        self.maxFiles = maxFiles; self.maxConcurrent = maxConcurrent; self.maxFileBytes = maxFileBytes
+    }
+    public static let disabled = FolderReadaheadPolicy(maxFiles: 0, maxConcurrent: 0, maxFileBytes: 0)
+    public static let standard = FolderReadaheadPolicy(maxFiles: 32, maxConcurrent: 6, maxFileBytes: 1_048_576)
+}
+
 /// Per-backend engine behaviour. `.byo` matches the engine's historical defaults.
 public struct EngineTuning: Sendable, Equatable {
     public var readahead: ReadaheadPolicy
@@ -99,11 +117,15 @@ public struct EngineTuning: Sendable, Equatable {
     /// The storage changes a minute (a file's upload counts two, its reserve and its commit; a mkdir, rename or removal
     /// one) up to which such a pass starts uploads; nil: no limit. What this Mac sent in the last minute counts.
     public var changesPerMinute: Int?
+    /// Prefetch of the next small files of a folder read file by file.
+    public var folderReadahead: FolderReadaheadPolicy
     public init(readahead: ReadaheadPolicy = .disabled, metadataLifetimeNanoseconds: Int64 = 1_000_000_000,
-                listingLifetimeNanoseconds: Int64 = 0, uploadLanes: Int = 1, changesPerMinute: Int? = nil) {
+                listingLifetimeNanoseconds: Int64 = 0, uploadLanes: Int = 1, changesPerMinute: Int? = nil,
+                folderReadahead: FolderReadaheadPolicy = .disabled) {
         self.readahead = readahead; self.metadataLifetimeNanoseconds = metadataLifetimeNanoseconds
         self.listingLifetimeNanoseconds = listingLifetimeNanoseconds
         self.uploadLanes = uploadLanes; self.changesPerMinute = changesPerMinute
+        self.folderReadahead = folderReadahead
     }
     public static let byo = EngineTuning()
     /// ParaAir Cloud has a change feed the app follows (when the drive's change stream says a change committed; while the
@@ -118,8 +140,13 @@ public struct EngineTuning: Sendable, Equatable {
     /// left about 0.4 files a second end to end (2026-11-28). ParaAir Cloud takes 600 changes a minute from each person,
     /// across their Macs (429 `rate_limited` past it), so background passes stop at 480 and leave the rest for what
     /// someone does at once.
+    ///
+    /// A folder read file by file fetches up to 32 small files ahead, 6 at a time (2 of the client's 8 connections per host
+    /// stay free for the reader): one at a time, 300 files of 4 KiB took
+    /// 266 s on a second Mac (two requests each, 2026-12-01), against 160 s for FlashDrive.
     public static let paraairCloud = EngineTuning(readahead: .standard, metadataLifetimeNanoseconds: 120_000_000_000,
-                                                  listingLifetimeNanoseconds: 120_000_000_000, uploadLanes: 4, changesPerMinute: 480)
+                                                  listingLifetimeNanoseconds: 120_000_000_000, uploadLanes: 4, changesPerMinute: 480,
+                                                  folderReadahead: .standard)
 }
 
 /// Which pending files one flush may publish. `.background` uploads only files that
@@ -458,6 +485,25 @@ private struct ReadStream {
     var lastUse: UInt64
 }
 
+/// File-by-file reading of one folder, in name order.
+private struct FolderStream {
+    /// The name of the file last read from its start, and the one before it.
+    var last: String
+    var previous: String?
+    /// Files fetched ahead of the reader; zero until two neighbouring files are read in name order.
+    var window = 0
+    /// Fetches are queued up to this name (inclusive).
+    var scheduled: String
+    /// Queued fetches of an older generation skip their fetch.
+    var generation: UInt64
+    var lastUse: UInt64
+    /// The folder's file names in name order, loaded once from its saved listing, and that listing's stamp.
+    var names: [String]? = nil
+    var listingVerified: Int64 = 0
+    /// After a failed fetch, nothing is fetched ahead in this folder until then (uptime).
+    var pausedUntil: UInt64 = 0
+}
+
 /// What one read needs after the state lock is released: the overlay is already
 /// filled in; `fetches` lists base blocks to copy from, cached or not.
 private struct ReadPlan {
@@ -526,6 +572,9 @@ public final class Engine {
     private var unrecordedTraffic = TransferMetrics()
     private var streams: [String: ReadStream] = [:]
     private var streamGenerations: UInt64 = 0
+    /// Folder readahead by folder path; guarded by `memory`.
+    private var folderStreams: [String: FolderStream] = [:]
+    private var folderGenerations: UInt64 = 0
     /// Conflicts whose automatic copy failed: when to try again (uptime) and how many attempts failed. Guarded by `memory`.
     private var copyRetries: [String: (at: UInt64, failures: Int)] = [:]
     /// Files whose never-published change a delete is dropping (discardNewFile): no upload of them starts. Guarded by `memory`.
@@ -541,6 +590,8 @@ public final class Engine {
     public let conflictCopies: Bool
     /// Sequential readahead; idle unless `tuning.readahead.maxBlocks > 0`.
     private let prefetchQueue = OperationQueue()
+    /// Folder readahead; idle unless `tuning.folderReadahead.maxFiles > 0`.
+    private let folderPrefetchQueue = OperationQueue()
 
     public init(backend: StorageBackend, stateDirectory: URL,
                 cacheLimitBytes: Int64 = 1_073_741_824, minFreeBytes: Int64 = 5_368_709_120,
@@ -550,12 +601,16 @@ public final class Engine {
               blockSize >= 4096, blockSize <= 8 * 1024 * 1024,
               maxJournalBytes >= 0 else { throw DriveError(EINVAL, "Invalid drive cache or journal configuration") }
         guard tuning.metadataLifetimeNanoseconds >= 0, tuning.readahead.maxBlocks >= 0,
-              tuning.readahead.maxConcurrent >= 0 else { throw DriveError(EINVAL, "Invalid drive engine tuning") }
+              tuning.readahead.maxConcurrent >= 0, tuning.folderReadahead.maxFiles >= 0, tuning.folderReadahead.maxConcurrent >= 0,
+              tuning.folderReadahead.maxFileBytes >= 0 else { throw DriveError(EINVAL, "Invalid drive engine tuning") }
         self.backend = backend; publisher = publishingBackend ?? backend; root = stateDirectory; self.tuning = tuning
         self.conflictCopies = conflictCopies
         prefetchQueue.name = "dev.streamdrive.engine.readahead"
         prefetchQueue.qualityOfService = .utility
         prefetchQueue.maxConcurrentOperationCount = max(1, tuning.readahead.maxConcurrent)
+        folderPrefetchQueue.name = "dev.streamdrive.engine.folder-readahead"
+        folderPrefetchQueue.qualityOfService = .utility
+        folderPrefetchQueue.maxConcurrentOperationCount = max(1, tuning.folderReadahead.maxConcurrent)
         cache = root.appendingPathComponent("cache", isDirectory: true)
         journal = root.appendingPathComponent("journal", isDirectory: true)
         cacheLimit = cacheLimitBytes; reserve = minFreeBytes; self.blockSize = blockSize; journalLimit = maxJournalBytes
@@ -570,13 +625,14 @@ public final class Engine {
         try lock.withLock { try reconcileBlockSize(); try recoverOrphans(); try trimCache(to: cacheLimit) }
         reclaimIdleWindowsUploadLocks()
     }
-    deinit { prefetchQueue.cancelAllOperations() }
+    deinit { prefetchQueue.cancelAllOperations(); folderPrefetchQueue.cancelAllOperations() }
 
     /// For a drive being unmounted: stops what is in flight in storage and refuses later storage calls. An upload stops
     /// where it is and keeps its change here, uncounted as a failure; the state on disk stays as it is for the next mount.
     public func close() {
         memory.withLock { closed = true }
         prefetchQueue.cancelAllOperations()
+        folderPrefetchQueue.cancelAllOperations()
         try? publisher.close()
         if publisher !== backend { try? backend.close() }
     }
@@ -881,7 +937,10 @@ public final class Engine {
                 if attempt < 3 { continue }
                 throw DriveError(EBUSY, "The drive namespace is changing; retry")
             }
-            if let base = plan.base { readahead(path, entry: base, offset: offset, end: plan.end, hasJournal: plan.hasJournal) }
+            if let base = plan.base {
+                readahead(path, entry: base, offset: offset, end: plan.end, hasJournal: plan.hasJournal)
+                if offset == 0 { folderReadahead(path) }
+            }
             do { return try assemble(plan, offset: offset) }
             catch where (error as? DriveError)?.code == ESTALE && attempt < 3 {}
         }
@@ -2798,6 +2857,130 @@ public final class Engine {
               }), eligible else { return }
         do { _ = try block(entry, offset: offset, key: key, cachedLength: nil, isPrefetch: true) }
         catch { memory.withLock { if streams[path]?.generation == generation { streams[path] = nil } } }
+    }
+
+    // MARK: Folder readahead (cloud tuning only)
+
+    /// The folder readahead windows of active folders, in files. For tests.
+    func folderReadaheadWindows() -> [String: Int] { memory.withLock { folderStreams.compactMapValues { $0.window > 0 ? $0.window : nil } } }
+    /// Waits until queued folder prefetches finish. For tests.
+    func waitForFolderReadahead() { folderPrefetchQueue.waitUntilAllOperationsAreFinished() }
+    /// Called when `path` is read from its start. A read of a file further along in name order than the folder's last one
+    /// may continue the folder's stream; planning (`planFolderPrefetch`) then checks that the two files are neighbours in
+    /// the folder's listing, so unrelated files opened in rising name order fetch nothing. The window starts at four files
+    /// and doubles up to `maxFiles`; all folders' windows together stay within a quarter of the cache. Rereading the last
+    /// file changes nothing; a read further back restarts detection and drops queued fetches.
+    private func folderReadahead(_ path: String) {
+        let policy = tuning.folderReadahead
+        let fileBytes = min(policy.maxFileBytes, Int64(blockSize))
+        guard policy.maxFiles > 0, fileBytes > 0, path != "/" else { return }
+        let budget = Int(cacheLimit / 4 / fileBytes), cap = min(policy.maxFiles, budget)
+        let folder = parent(path), name = String(path[path.index(after: path.lastIndex(of: "/")!)...])
+        let uptime = DispatchTime.now().uptimeNanoseconds
+        let queued = memory.withLock { () -> FolderPlan? in
+            folderStreams = folderStreams.filter { uptime &- $0.value.lastUse < 30_000_000_000 }
+            if var stream = folderStreams[folder], stream.last == name {
+                stream.lastUse = uptime; folderStreams[folder] = stream; return nil
+            }
+            guard var stream = folderStreams[folder], name > stream.last, cap > 0 else {
+                folderGenerations &+= 1
+                folderStreams[folder] = FolderStream(last: name, scheduled: name, generation: folderGenerations, lastUse: uptime)
+                if folderStreams.count > 64, let oldest = folderStreams.min(by: { $0.value.lastUse < $1.value.lastUse })?.key {
+                    folderStreams[oldest] = nil
+                }
+                return nil
+            }
+            let previous = stream.last
+            stream.previous = previous; stream.last = name; stream.lastUse = uptime
+            defer { folderStreams[folder] = stream }
+            guard uptime >= stream.pausedUntil else { stream.window = 0; return nil }
+            let others = folderStreams.reduce(0) { $0 + ($1.key == folder ? 0 : $1.value.window) }
+            stream.window = min(max(4, stream.window * 2), cap, max(0, budget - others))
+            guard stream.window > 0 else { return nil }
+            return FolderPlan(generation: stream.generation, window: stream.window, previous: previous, name: name,
+                              after: max(name, stream.scheduled), names: stream.names, listingVerified: stream.listingVerified)
+        }
+        guard let queued else { return }
+        folderPrefetchQueue.addOperation { [weak self] in self?.planFolderPrefetch(folder, queued, fileBytes: fileBytes) }
+    }
+    private struct FolderPlan {
+        var generation: UInt64, window: Int, previous: String, name: String, after: String
+        var names: [String]?, listingVerified: Int64
+    }
+    /// The first index in `names` (sorted) whose name is not below `name`.
+    private static func lowerBound(_ names: [String], _ name: String) -> Int {
+        var low = 0, high = names.count
+        while low < high { let mid = (low + high) / 2; if names[mid] < name { low = mid + 1 } else { high = mid } }
+        return low
+    }
+    /// Under the state lock, cheaply: loads the folder's file names once per saved listing, checks that the reader moved
+    /// to a neighbouring file (at most one file skipped), then looks at only the next files: those of at most
+    /// `fileBytes` at a fresh version, with no local edits and not cached, after `after`, are queued. Nothing while offline.
+    private func planFolderPrefetch(_ folder: String, _ plan: FolderPlan, fileBytes: Int64) {
+        guard memory.withLock({ folderStreams[folder]?.generation == plan.generation }) else { return }
+        typealias Outcome = (names: [String], verified: Int64, adjacent: Bool, files: [(entry: FileEntry, key: String)])
+        let outcome = try? lock.withLock(timeout: 10) { () -> Outcome? in
+            guard !offline, let stamp: ListingStamp = try db.get("listingat", folder) else { return nil }
+            var names = plan.names ?? []
+            if plan.names == nil || stamp.verified != plan.listingVerified {
+                guard let saved: [FileEntry] = try db.get("listing", folder) else { return nil }
+                names = saved.filter { $0.kind == .file }.map(\.name).sorted()
+            }
+            let at = Self.lowerBound(names, plan.name), before = Self.lowerBound(names, plan.previous)
+            guard at < names.count, names[at] == plan.name, before < names.count, names[before] == plan.previous,
+                  at > before, at - before <= 2 else { return (names, stamp.verified, false, []) }
+            let clock = now(), prefix = folder == "/" ? "/" : folder + "/"
+            var files: [(entry: FileEntry, key: String)] = [], counted = 0, index = at + 1
+            let scanLimit = min(names.count, at + 1 + plan.window * 4 + 16)
+            while index < scanLimit && counted < plan.window {
+                let name = names[index], path = prefix + name; index += 1
+                guard !Housekeeping.staysLocal(path), let stored: Metadata = try db.get("metadata", path),
+                      stored.entry.kind == .file, stored.entry.size > 0, stored.entry.size <= fileBytes else { continue }
+                counted += 1
+                guard name > plan.after, clock - stored.verified < metadataLifetime,
+                      (try db.get("journal", path) as Journal?) == nil else { continue }
+                let key = blockKey(stored.entry, offset: 0)
+                if (try db.get("block", key) as Block?) != nil { continue }
+                files.append((stored.entry, key))
+            }
+            return (names, stamp.verified, true, files)
+        }
+        guard let found = outcome ?? nil else { return }
+        let proceed = memory.withLock { () -> Bool in
+            guard var stream = folderStreams[folder], stream.generation == plan.generation else { return false }
+            defer { folderStreams[folder] = stream }
+            stream.names = found.names; stream.listingVerified = found.verified
+            guard found.adjacent else { stream.window = 0; return false }
+            if let furthest = found.files.last?.entry.name { stream.scheduled = max(stream.scheduled, furthest) }
+            return true
+        }
+        guard proceed else { return }
+        for (entry, key) in found.files {
+            folderPrefetchQueue.addOperation { [weak self] in
+                self?.folderPrefetch(folder, entry: entry, key: key, generation: plan.generation)
+            }
+        }
+    }
+    /// One queued fetch of a small file. Skips a superseded stream, a file already cached or in flight, and a file with
+    /// local edits. A failure pauses the folder's readahead for 30 s and drops its queued fetches; the reader fetches the
+    /// file itself.
+    private func folderPrefetch(_ folder: String, entry: FileEntry, key: String, generation: UInt64) {
+        let current = memory.withLock { folderStreams[folder]?.generation == generation && flights[key] == nil }
+        guard current, cachedBlock(key, length: Int(entry.size)) == nil,
+              let eligible = try? lock.withLock(timeout: 10, { () -> Bool in
+                  let pending: Journal? = try db.get("journal", entry.path), row: Block? = try db.get("block", key)
+                  return pending == nil && row == nil && !offline
+              }), eligible else { return }
+        do { _ = try block(entry, offset: 0, key: key, cachedLength: nil, isPrefetch: true) }
+        catch {
+            let uptime = DispatchTime.now().uptimeNanoseconds
+            memory.withLock {
+                guard var stream = folderStreams[folder], stream.generation == generation else { return }
+                folderGenerations &+= 1
+                stream.generation = folderGenerations; stream.window = 0; stream.pausedUntil = uptime &+ 30_000_000_000
+                folderStreams[folder] = stream
+            }
+        }
     }
     /// Thrown from a writer under the state lock when the journal is full but the
     /// write would fit once other files publish. Caught where no lock is held.
