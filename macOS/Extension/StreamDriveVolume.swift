@@ -36,7 +36,8 @@ extension FSMutableFileDataBuffer: ReadDestination {
 /// those on related paths (PathOrderedQueue), so a request one of them makes to storage doesn't hold up the others:
 /// FSItem identity, directory cookies and path changes stay in step with journal operations for each path. The storage
 /// engine fetches bounded ranges only. Uploads run on `uploadQueue`, never on `operations`. Reads and attribute
-/// requests run concurrently on `reads`, and fall back to `operations` when a rename or removal touches their path.
+/// requests run concurrently on `reads`, and fall back to `operations` when a rename or removal touches their path
+/// (only theirs: one elsewhere on the drive finishing meanwhile doesn't retry them).
 final class StreamDriveVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWriteOperations,
                                FSVolume.OpenCloseOperations {
     typealias EngineOpener = (DriveProfile, URL) throws -> Engine
@@ -64,9 +65,29 @@ final class StreamDriveVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWrite
     private var uploader: DispatchSourceTimer?
     /// Renames and removals between their storage call and their node bookkeeping.
     private var inFlightChanges: [UUID: (from: String, to: String?)] = [:]
-    /// Bumped only in the node bookkeeping of rename and remove. A concurrent read
-    /// is accepted only if it did not change while the read ran.
+    /// Bumped only in the node bookkeeping of rename and remove, which records the paths it moved or removed in
+    /// `namespaceChanges`. A concurrent read is accepted unless one of them touched its path while it ran.
     private var namespaceGeneration: UInt64 = 0
+    /// The latest renames and removals: the generation each made and the paths it moved or removed (with everything
+    /// beneath them). The oldest go once there are more than `namespaceChangesKept`; a read older than all of them
+    /// can't tell what changed meanwhile and is tried again.
+    private var namespaceChanges: [(generation: UInt64, paths: [String])] = []
+    static let namespaceChangesKept = 64
+    /// The current namespace generation; for the callback harness.
+    var namespaceGenerationForTesting: UInt64 { locked { namespaceGeneration } }
+    /// Under `stateLock`: a rename or removal of `paths` finished its node bookkeeping.
+    func noteNamespaceChange(_ paths: [String]) {
+        namespaceGeneration &+= 1
+        namespaceChanges.append((namespaceGeneration, paths))
+        if namespaceChanges.count > Self.namespaceChangesKept { namespaceChanges.removeFirst(namespaceChanges.count - Self.namespaceChangesKept) }
+    }
+    /// Under `stateLock`: whether a rename or removal finished since `generation` that moved or removed `path`, a
+    /// folder above it or anything beneath it.
+    func namespaceChanged(since generation: UInt64, touching path: String) -> Bool {
+        guard generation != namespaceGeneration else { return false }
+        guard let oldest = namespaceChanges.first?.generation, oldest <= generation &+ 1 else { return true }
+        return namespaceChanges.contains { $0.generation > generation && $0.paths.contains { related($0, path) } }
+    }
     /// Quota-style capacity, for backends that report one (ParaAir Cloud).
     private var reportsCapacity = false
     /// The capacity call failed at activation (offline): retried until the backend answers.
@@ -237,7 +258,9 @@ final class StreamDriveVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWrite
                     snapshot = value
                 } catch { reply(.failure(error)); return }
                 let result = Result { try body(snapshot.path, snapshot.engine) }
-                let (unchanged, changing) = locked { (namespaceGeneration == snapshot.generation, !inFlightChanges.isEmpty) }
+                let (unchanged, changing) = locked {
+                    (!namespaceChanged(since: snapshot.generation, touching: snapshot.path), !inFlightChanges.isEmpty)
+                }
                 guard unchanged else { continue }
                 if case .failure(let error) = result, (error as? DriveError)?.code == ENOENT, changing { continue }
                 reply(result); return
@@ -356,7 +379,7 @@ final class StreamDriveVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWrite
                 for (key, stale) in removed { stale.deleted = true; nodes.removeValue(forKey: key) }
                 moveOpenModes(from: path, to: nil)
                 changed(at: [path])
-                namespaceGeneration &+= 1
+                noteNamespaceChange([path])
             }
             Self.cacheLog.notice("forgot folder gone from storage id=\(((item as? DriveItem)?.identifier.rawValue) ?? 0, privacy: .public)")
             return true
@@ -643,7 +666,7 @@ final class StreamDriveVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWrite
     func createItem(named name: FSFileName, type: FSItem.ItemType, inDirectory directory: FSItem,
                     attributes: FSItem.SetAttributesRequest,
                     replyHandler: @escaping (FSItem?, FSFileName?, Error?) -> Void) {
-        ordered(.change, { self.claim(name, in: directory) }) {
+        ordered(.changeItem, { self.claim(name, in: directory) }) {
             do {
                 try self.writable()
                 guard type == .file || type == .directory else { throw POSIXError(.ENOTSUP) }
@@ -705,7 +728,7 @@ final class StreamDriveVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWrite
                     self.moveOpenModes(from: destination, to: nil)
                     self.moveOpenModes(from: source, to: destination)
                     self.changed(at: [source, destination])
-                    self.namespaceGeneration &+= 1; self.inFlightChanges[change] = nil
+                    self.noteNamespaceChange([source, destination]); self.inFlightChanges[change] = nil
                 }
                 replyHandler(destinationName, nil)
             } catch { replyHandler(nil, filesystemError(error)) }
@@ -726,7 +749,7 @@ final class StreamDriveVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWrite
                     for (key, stale) in removed { stale.deleted = true; self.nodes.removeValue(forKey: key) }
                     self.moveOpenModes(from: path, to: nil)
                     self.changed(at: [path])
-                    self.namespaceGeneration &+= 1; self.inFlightChanges[change] = nil
+                    self.noteNamespaceChange([path]); self.inFlightChanges[change] = nil
                 }
                 replyHandler(nil)
             } catch { replyHandler(filesystemError(error)) }
@@ -746,7 +769,7 @@ final class StreamDriveVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWrite
     }
     func setAttributes(_ newAttributes: FSItem.SetAttributesRequest, on item: FSItem,
                        replyHandler: @escaping (FSItem.Attributes?, Error?) -> Void) {
-        ordered(.change, { self.claim(item) }) {
+        ordered(.changeItem, { self.claim(item) }) {
             do {
                 try self.writable()
                 let path = try self.path(item)
@@ -827,8 +850,9 @@ final class StreamDriveVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWrite
     func closeItem(_ item: FSItem, modes: FSVolume.OpenModes, replyHandler: @escaping (Error?) -> Void) {
         // FSKit passes the modes still open after this close. Every write already has
         // a durable journal record; the uploader publishes the file once it is closed
-        // and idle. fsync/synchronize are the explicit remote durability boundary.
-        ordered(.change, { self.claim(item) }) {
+        // and idle. fsync/synchronize are the explicit remote durability boundary. Closing a folder changes nothing
+        // beneath it, so it waits only for what touches the folder itself or the names directly in it.
+        ordered(.changeItem, { self.claim(item) }) {
             var revoke = false
             if let path = try? self.path(item) {
                 self.locked {
@@ -884,7 +908,7 @@ final class StreamDriveVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWrite
     }
     func write(contents: Data, to item: FSItem, at offset: off_t,
                replyHandler: @escaping (Int, Error?) -> Void) {
-        ordered(.change, { self.claim(item) }) {
+        ordered(.changeItem, { self.claim(item) }) {
             var completed = 0
             var written: String?
             defer { if completed > 0, let written { self.changed(at: [written]) } }

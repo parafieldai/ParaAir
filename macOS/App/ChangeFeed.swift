@@ -43,7 +43,14 @@ final class ChangeFeedMonitor {
         /// Which stream `stream` is; events from earlier ones are ignored.
         var streamID = 0
         var streamProfile: DriveProfile?
+        /// When the drive was last told the feed is followed live (Engine.noteChangeFeedLive); nil: told it isn't.
+        var leaseRenewedAt: TimeInterval?
+        /// The last read of the feed succeeded and reached its end (no more pages).
+        var caughtUp = false
     }
+    /// How long a drive is told the feed is followed live, and how often that is renewed while it stays so.
+    private static let leaseLifetime: TimeInterval = 30
+    private static let leaseRenewal: TimeInterval = 10
 
     private let log = Logger(subsystem: "dev.streamdrive.app", category: "changes")
     private let interval: TimeInterval
@@ -138,6 +145,27 @@ final class ChangeFeedMonitor {
         if state.stream == nil, !state.push.isDown { state.push.closed(.other, now: now) }
     }
 
+    /// Tells the drive whether its feed is followed live: the stream is up, the last read of the feed succeeded and
+    /// read to the end, and the stream has told of nothing newer than what that read reached. Then every process on the drive trusts what it found absent for the metadata lifetime instead of
+    /// 2 s (EngineTuning.unfollowedAbsenceLifetimeNanoseconds). Renewed every 10 s for 30 s; ended at once when not,
+    /// or left to lapse within 30 s when the drive's engine was dropped after a failed read.
+    private func updateLease(_ state: inout DriveState, key: String, now: TimeInterval) async {
+        guard let box = engines[key] else { state.leaseRenewedAt = nil; return }
+        // Told of a change not read yet: a read is due within a second; the lease is neither renewed nor ended meanwhile.
+        let behind = state.push.heard.map { heard in state.push.reached.map { heard > $0 } ?? true } ?? false
+        let healthy = state.push.isUp && state.stream != nil && now >= state.failureUntil && state.push.reached != nil && state.caughtUp
+        if healthy {
+            guard !behind else { return }
+            if let renewed = state.leaseRenewedAt, now - renewed < Self.leaseRenewal { return }
+            let lifetime = Self.leaseLifetime
+            let ok = await Task.detached(priority: .utility) { (try? box.engine.noteChangeFeedLive(for: lifetime)) != nil }.value
+            state.leaseRenewedAt = ok ? now : nil
+        } else if state.leaseRenewedAt != nil {
+            state.leaseRenewedAt = nil
+            _ = await Task.detached(priority: .utility) { try? box.engine.noteChangeFeedDown() }.value
+        }
+    }
+
     private func closeStream(_ state: inout DriveState) {
         state.stream?.close()
         state.stream = nil; state.streamID = 0; state.streamProfile = nil
@@ -191,7 +219,7 @@ final class ChangeFeedMonitor {
 
             // A failed read's backoff holds whether or not the stream is up.
             let pull = start >= state.failureUntil && (state.push.isUp ? state.push.pullDue(now: start) : start >= state.due)
-            guard pull else { states[key] = state; continue }
+            guard pull else { await updateLease(&state, key: key, now: start); states[key] = state; continue }
             let existing = engines[key].flatMap { $0.profile == profile ? $0 : nil }
             state.push.pulling()
             let result: Result<(EngineBox, Int, Int, Int64, Bool), Error> = await Task.detached(priority: .utility) {
@@ -226,16 +254,17 @@ final class ChangeFeedMonitor {
                 if state.refusedAsTooOld { state.refusedAsTooOld = false; log.notice("change feed accepted again") }
                 state.due = done + state.schedule.next(changes: changes, now: done)
                 reached = (cursor, !more)
+                state.caughtUp = !more
                 if folders > 0 { log.notice("changes from other devices refreshed folders=\(folders)") }
             case .failure(let error) where ParaAirCloudOutcome.of(error) == .updateRequired:
                 // ParaAir Cloud refuses this version until it is updated: read again when the gate next lets a call
                 // ask (the home window says to update meanwhile).
-                engines[key] = nil
+                engines[key] = nil; state.caughtUp = false
                 state.failureUntil = done + max(interval, ParaAirCloudVersionGate.shared.recheckInterval)
                 state.due = state.failureUntil
                 if !state.refusedAsTooOld { state.refusedAsTooOld = true; log.error("change feed paused: ParaAir Cloud refuses this version") }
             case .failure(let error):
-                engines[key] = nil
+                engines[key] = nil; state.caughtUp = false
                 state.failureWait = min(60, max(interval, state.failureWait * 2))
                 state.failureUntil = done + state.failureWait
                 state.due = state.failureUntil
@@ -243,6 +272,8 @@ final class ChangeFeedMonitor {
             }
             catchUp(&state, key: key, now: done)
             if let reached { state.push.pulled(reached: reached.cursor, now: done, complete: reached.complete) }
+            await updateLease(&state, key: key, now: done)
+            guard self.target == target else { state.stream?.close(); return true }
             states[key] = state
         }
         woke = false
