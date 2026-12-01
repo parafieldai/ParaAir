@@ -170,16 +170,23 @@ final class ConnectionBackend: StorageBackend {
     private func add(_ value: TransferMetrics) {
         retired.objectReadBytes += value.objectReadBytes; retired.objectGetRequests += value.objectGetRequests
     }
-    /// Retries once when the call hit a handle closed by rotation or close.
+    /// Retries once when the call hit a handle closed by rotation or close. When the first attempt may have reached
+    /// storage (its EBADF isn't `.attemptNotDispatched`), a retry that never left this Mac can't say the call didn't
+    /// apply: its failure is reported as `.ambiguous`, so the engine treats a mkdir, rename or removal as possibly done.
     private func perform<T>(_ action: (StorageBackend) throws -> T) throws -> T {
         let lease = try acquire()
         defer { lease.session.inFlight.leave() }
         do { return try action(lease.session.backend) }
         catch let error as DriveError where error.code == EBADF {
-            let next = try acquire()
-            defer { next.session.inFlight.leave() }
-            guard next.session !== lease.session else { throw error }
-            return try action(next.session.backend)
+            let firstMayHaveApplied = error.disposition != .attemptNotDispatched
+            do {
+                let next = try acquire()
+                defer { next.session.inFlight.leave() }
+                guard next.session !== lease.session else { throw error }
+                return try action(next.session.backend)
+            } catch let retry as DriveError where firstMayHaveApplied && retry.disposition == .attemptNotDispatched {
+                throw retry.with(.ambiguous)
+            }
         }
     }
     func stat(_ path: String) throws -> FileEntry { try perform { try $0.stat(path) } }

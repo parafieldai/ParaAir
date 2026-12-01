@@ -99,11 +99,15 @@ public struct EngineTuning: Sendable, Equatable {
     /// The storage changes a minute (a file's upload counts two, its reserve and its commit; a mkdir, rename or removal
     /// one) up to which such a pass starts uploads; nil: no limit. What this Mac sent in the last minute counts.
     public var changesPerMinute: Int?
+    /// Holds names made on this Mac to ParaAir Cloud's path rules (Engine.validateServicePath): a whole path of at most
+    /// 1,024 bytes, and a new name that doesn't start with a combining mark. Other storage has its own rules.
+    public var serviceNameRules: Bool
     public init(readahead: ReadaheadPolicy = .disabled, metadataLifetimeNanoseconds: Int64 = 1_000_000_000,
-                listingLifetimeNanoseconds: Int64 = 0, uploadLanes: Int = 1, changesPerMinute: Int? = nil) {
+                listingLifetimeNanoseconds: Int64 = 0, uploadLanes: Int = 1, changesPerMinute: Int? = nil,
+                serviceNameRules: Bool = false) {
         self.readahead = readahead; self.metadataLifetimeNanoseconds = metadataLifetimeNanoseconds
         self.listingLifetimeNanoseconds = listingLifetimeNanoseconds
-        self.uploadLanes = uploadLanes; self.changesPerMinute = changesPerMinute
+        self.uploadLanes = uploadLanes; self.changesPerMinute = changesPerMinute; self.serviceNameRules = serviceNameRules
     }
     public static let byo = EngineTuning()
     /// ParaAir Cloud has a change feed the app follows (when the drive's change stream says a change committed; while the
@@ -119,7 +123,8 @@ public struct EngineTuning: Sendable, Equatable {
     /// across their Macs (429 `rate_limited` past it), so background passes stop at 480 and leave the rest for what
     /// someone does at once.
     public static let paraairCloud = EngineTuning(readahead: .standard, metadataLifetimeNanoseconds: 120_000_000_000,
-                                                  listingLifetimeNanoseconds: 120_000_000_000, uploadLanes: 4, changesPerMinute: 480)
+                                                  listingLifetimeNanoseconds: 120_000_000_000, uploadLanes: 4, changesPerMinute: 480,
+                                                  serviceNameRules: true)
 }
 
 /// Which pending files one flush may publish. `.background` uploads only files that
@@ -644,13 +649,18 @@ public final class Engine {
         if code == ENOTSUP { return ParaAirCloudOutcome.of(error) == .updateRequired }
         return [EIO, ENETDOWN, ENETUNREACH, EHOSTUNREACH, ECONNRESET, ECONNREFUSED, ETIMEDOUT, ENOTCONN].contains(code)
     }
-    /// Whether a failed commit proves the uploads after it would fail the same way without reaching storage: this Mac
-    /// is offline (or storage refuses this version) and nothing was sent, or the drive is full. Such a failure sent
-    /// nothing that counts against the change budget, and ends a side-by-side pass (uploadSideBySide).
+    /// Whether a failed upload shows the uploads after it would fail the same way: this Mac couldn't connect to storage,
+    /// storage refuses this version of ParaAir, or the drive is full. Ends a side-by-side pass (uploadSideBySide). Not EIO
+    /// or a timeout: one file's 5xx, short read or slow request says nothing about the next file.
     private func stopsUploadPass(_ error: Error) -> Bool {
         guard let failure = error as? DriveError else { return false }
         if failure.code == EDQUOT { return true }
-        return failure.disposition == .attemptNotDispatched && isOfflineError(error)
+        if failure.code == ENOTSUP { return ParaAirCloudOutcome.of(error) == .updateRequired }
+        return failure.disposition == .attemptNotDispatched && Self.couldNotConnect(failure.code)
+    }
+    /// A connection to storage couldn't be made: no request of the call reached it.
+    private static func couldNotConnect(_ code: Int32) -> Bool {
+        [ENETDOWN, ENETUNREACH, EHOSTUNREACH, ECONNREFUSED].contains(code)
     }
     /// Records metadata learned from a publication or namespace change.
     private func record(_ entry: FileEntry) throws {
@@ -1089,29 +1099,34 @@ public final class Engine {
         touched(path)
         return wrote
     }
-    /// The service's rules for a name that reaches storage (`contract/paraair-cloud-v1/README.md`, `paths.json`): each
-    /// component at most 255 UTF-8 bytes and the whole path at most 1,024 (ENAMETOOLONG), no component starting with a
-    /// combining mark (EINVAL). Checked here, where a name is made, because storage refusing it only at upload leaves a
-    /// file that can never upload and a `synchronize` that keeps failing. Components split at each `/` scalar:
-    /// `canonicalPath` splits by grapheme cluster, where a `/` followed by a combining mark doesn't split.
-    static func validateStoragePath(_ canonical: String) throws {
+    /// Checks a name about to be made at `canonical` (a new file or folder, a rename target, a kept copy): each component
+    /// at most 255 UTF-8 bytes on every backend, and on ParaAir Cloud (`tuning.serviceNameRules`) the service's rules
+    /// too (validateServicePath). A file that stays on this Mac (Housekeeping) never reaches storage, so only the first.
+    private func validateNewName(_ canonical: String) throws {
+        for part in canonical.unicodeScalars.split(separator: "/")
+        where String(String.UnicodeScalarView(part)).utf8.count > 255 {
+            throw DriveError(ENAMETOOLONG, "File name exceeds 255 bytes")
+        }
+        guard tuning.serviceNameRules, !Housekeeping.staysLocal(canonical) else { return }
+        try Self.validateServicePath(canonical)
+    }
+    /// ParaAir Cloud's rules for a name it is sent (`contract/paraair-cloud-v1/README.md`, `paths.json`): the whole path at
+    /// most 1,024 bytes (ENAMETOOLONG), and the new name, the last component, not starting with a combining mark (EINVAL);
+    /// folders above it already exist, whatever their names. Checked where a name is made, because storage refusing it
+    /// only at upload leaves a file that can never upload and a `synchronize` that keeps failing. The last component
+    /// starts after the last `/` scalar: `canonicalPath` splits by grapheme cluster, where `/` and a combining mark after
+    /// it are one character.
+    static func validateServicePath(_ canonical: String) throws {
         guard canonical.utf8.count <= 1024 else { throw DriveError(ENAMETOOLONG, "File path exceeds 1,024 bytes") }
-        for part in canonical.unicodeScalars.split(separator: "/") {
-            guard String(String.UnicodeScalarView(part)).utf8.count <= 255 else {
-                throw DriveError(ENAMETOOLONG, "File name exceeds 255 bytes")
-            }
-            if let first = part.first {
-                switch first.properties.generalCategory {
-                case .nonspacingMark, .spacingMark, .enclosingMark:
-                    throw DriveError(EINVAL, "File name starts with a combining mark")
-                default: break
-                }
-            }
+        guard let last = canonical.unicodeScalars.split(separator: "/").last, let first = last.first else { return }
+        switch first.properties.generalCategory {
+        case .nonspacingMark, .spacingMark, .enclosingMark: throw DriveError(EINVAL, "File name starts with a combining mark")
+        default: break
         }
     }
     public func create(_ value: String, directory: Bool) throws -> FileEntry {
         let path = try canonicalPath(value)
-        try Self.validateStoragePath(path)
+        try validateNewName(path)
         try refuseIfReadOnly(path)
         if Housekeeping.isRefused(path) || (directory && Housekeeping.isLocalOnly(path)) {
             throw DriveError(EACCES, "macOS system folders are not stored on this drive")
@@ -1414,8 +1429,8 @@ public final class Engine {
     /// time, oldest first; a larger one goes alone once those before it are done. Background passes stop starting uploads
     /// when this Mac's change budget for the minute is spent; `.sync` passes (`waitsForChangeBudget`) pace across the
     /// window so all non-backoff files drain without hitting 429s. Both stop when storage asks to slow down (EAGAIN:
-    /// `rate_limited`, `too_many_uploads`), and when an upload fails offline or on a full drive (stopsUploadPass), which
-    /// refunds its reservation. Each file keeps its own retry backoff, as before.
+    /// `rate_limited`, `too_many_uploads`), and when an upload fails offline, as too old or on a full drive
+    /// (stopsUploadPass). Each file keeps its own retry backoff, as before.
     private func uploadSideBySide(_ eligible: [(path: String, cutoff: Int64, length: Int64)],
                                   waitsForChangeBudget: Bool = false, respectsBackoff: Bool = true) {
         final class SlowDown: @unchecked Sendable {
@@ -1432,7 +1447,7 @@ public final class Engine {
             } catch let error as DriveError where error.code == EAGAIN && respectsBackoff {
                 slowDown.ask()
             } catch where stopsUploadPass(error) {
-                // Offline or full: every upload after this one would fail the same way.
+                // Offline, refused as too old, or full: every upload after this one would fail the same way.
                 slowDown.ask()
             } catch {}
         }
@@ -1555,16 +1570,16 @@ public final class Engine {
         }
         // Large changes upload in parts, and a tail written meanwhile becomes the next journal: keep going while what
         // remains was written before this call (fsync means everything written so far). Changes made since stay for
-        // a later pass, so a file that keeps changing never holds this call.
-        let started = now()
-        var limit = cutoff
+        // a later pass, so a file that keeps changing never holds this call. "Since" is uptime (touched), not the wall
+        // clock: after the clock went back, data written before this call can carry a later `modified`.
+        let started = DispatchTime.now().uptimeNanoseconds
         var reservation = budgetReservation
-        while try uploadOnce(path, modifiedNoLaterThan: limit, budgetReservation: reservation) {
+        while try uploadOnce(path, modifiedNoLaterThan: cutoff, budgetReservation: reservation) {
             reservation = nil
-            limit = min(cutoff, started)
+            let writtenSince = memory.withLock { lastWrite[path].map { $0 > started } ?? false }
             let hasEligibleTail = try lock.withLock {
                 guard let next: Journal = try db.get("journal", path) else { return false }
-                return next.state != "conflict" && (next.sealed || next.modified <= limit)
+                return next.state != "conflict" && (next.sealed || (!writtenSince && next.modified <= cutoff))
             }
             guard hasEligibleTail else { break }
             if budgeted {
@@ -1631,9 +1646,13 @@ public final class Engine {
             self.published(path, lock: pathLock, sealedAt: sealedAt)
             onPublished?(published)
         } catch {
-            // Nothing reached storage (offline, or refused before sending, as when the drive is full): the reservation
-            // goes back, so a pass of many such failures doesn't spend the minute's budget and then wait for it.
-            if stopsUploadPass(error), let unsent = spentReservation {
+            // This Mac couldn't connect, so the commit wasn't sent: the reservation goes back, so a pass of such failures
+            // doesn't spend the minute's budget and then wait for it. (`.attemptNotDispatched` alone isn't enough: chunk
+            // requests before the commit report it too. A connection lost after earlier requests of this upload went
+            // still refunds, which leaves the budget at most one change high.) A full drive and the other failures keep
+            // the reservation: something may have reached storage.
+            if let failure = error as? DriveError, failure.disposition == .attemptNotDispatched, Self.couldNotConnect(failure.code),
+               let unsent = spentReservation {
                 spentReservation = nil
                 refundChangeBudget(unsent)
             }
@@ -1764,7 +1783,7 @@ public final class Engine {
     }
     public func move(_ source: String, to destination: String) throws {
         let from = try canonicalPath(source), to = try canonicalPath(destination)
-        try Self.validateStoragePath(to)
+        try validateNewName(to)
         try refuseIfReadOnly(from)
         if Housekeeping.isRefused(from) { throw DriveError(ENOENT, "No such file") }
         if Housekeeping.isRefused(to) { throw DriveError(EACCES, "macOS system folders are not stored on this drive") }
@@ -2358,7 +2377,7 @@ public final class Engine {
             throw DriveError(ENAMETOOLONG, "Choose a name of at most 255 bytes")
         }
         let target = try canonicalPath((parent(path) == "/" ? "" : parent(path)) + "/" + name)
-        try Self.validateStoragePath(target)
+        try validateNewName(target)
         guard target != path, !Housekeeping.staysLocal(target) else { throw DriveError(EINVAL, "Choose another name for your copy") }
         try refuseIfReadOnly(target)
         do { _ = try stat(target); throw DriveError(EEXIST, "Something named “\(name)” is already in this folder") }
@@ -3032,9 +3051,9 @@ public final class Engine {
     @discardableResult
     public func backupIndexIfDue(policy: IndexBackupPolicy = .standard) throws -> Bool {
         assert(!lock.isHeldByCurrentThread, "Index backups must not run under the drive state lock")
-        let (due, previous) = try lock.withLock(timeout: 10) { () -> (Bool, String?) in
+        let (due, previous, changedBefore) = try lock.withLock(timeout: 10) { () -> (Bool, String?, Int64?) in
             guard let state: IndexBackupState = try db.get("index", "backup"), !state.notNeeded,
-                  let changed = state.changedAt, let first = state.firstChangeAt else { return (false, nil) }
+                  let changed = state.changedAt, let first = state.firstChangeAt else { return (false, nil, nil) }
             // Times are wall clock, persisted across restarts. One in the future means the
             // clock went back; treat that span as elapsed rather than wait for it again.
             let clock = now()
@@ -3042,10 +3061,11 @@ public final class Engine {
             if state.failures > 0, let attempt = state.lastAttemptAt {
                 let retry = state.lastErrno == EFBIG ? 86_400_000_000_000
                     : min(policy.retryNanoseconds << Int64(min(state.failures - 1, 4)), 3_600_000_000_000)
-                if elapsed(since: attempt) < retry { return (false, nil) }
+                if elapsed(since: attempt) < retry { return (false, nil, nil) }
             }
-            if let last = state.lastBackupAt, elapsed(since: last) < policy.minIntervalNanoseconds { return (false, nil) }
-            return (elapsed(since: changed) >= policy.quietNanoseconds || elapsed(since: first) >= policy.maxDelayNanoseconds, state.lastKey)
+            if let last = state.lastBackupAt, elapsed(since: last) < policy.minIntervalNanoseconds { return (false, nil, nil) }
+            return (elapsed(since: changed) >= policy.quietNanoseconds || elapsed(since: first) >= policy.maxDelayNanoseconds,
+                    state.lastKey, changed)
         }
         guard due, memory.withLock({ () -> Bool in
             if indexBackupRunning { return false }
@@ -3071,9 +3091,10 @@ public final class Engine {
             if let key {
                 state.lastBackupAt = started; state.lastAttemptAt = started; state.lastKey = key
                 state.lastError = nil; state.lastErrno = nil; state.failures = 0
-                // A change made while the dump ran may be missing from it. It happened after
-                // `started`, so measuring the delay from there keeps the bound.
-                if let changed = state.changedAt, changed > started { state.firstChangeAt = started }
+                // A change made while the dump ran may be missing from it: one noted since the check above
+                // (noteIndexChange stamps each change anew), told apart without comparing times, which a clock
+                // step reorders. It happened after `started`, so measuring the delay from there keeps the bound.
+                if let changed = state.changedAt, changed != changedBefore { state.firstChangeAt = started }
                 else { state.changedAt = nil; state.firstChangeAt = nil }
             } else {
                 state = IndexBackupState(notNeeded: true)
