@@ -87,10 +87,11 @@ if (-not (Test-Path $SqliteHeader) -or -not (Test-Path $SqliteLib)) {
 }
 Write-Host "Using SQLite3: $SqliteDir"
 
-# 3b. Compile Windows icon, DPI/VisualStyles manifest, and VERSIONINFO resource (.res) for ParaAir.exe
+# 3b. Compile a Windows resource (.res: icon, DPI/VisualStyles manifest and VERSIONINFO) for each shipped executable.
+# Every signed executable carries ProductName "ParaAir" and the release's ProductVersion: SignPath checks these on each
+# file it signs (docs/windows-code-signing.md).
 $ResDir = Join-Path $BuildWork "resources"
 New-Item -ItemType Directory -Force -Path $ResDir | Out-Null
-$ResFile = Join-Path $ResDir "paraair.res"
 $RcDir = Join-Path $RepoRoot "windows\resources"
 $RcSource = Join-Path $RcDir "paraair.rc"
 $CleanVer = $Version -replace '^v', ''
@@ -101,37 +102,49 @@ while ($VerNums.Count -lt 4) { $VerNums += 0 }
 $VerComma = "$($VerNums[0]),$($VerNums[1]),$($VerNums[2]),$($VerNums[3])"
 $VerStr = $CleanVer -replace '[^0-9A-Za-z._+-]', ''
 if ([string]::IsNullOrWhiteSpace($VerStr)) { $VerStr = "0.1.0.0" }
+# Product name -> (file description, internal name, original file name).
+$ResTargets = [ordered]@{
+    "ParaAir"        = @("ParaAir Streaming Cloud Drive", "ParaAir", "ParaAir.exe")
+    "paraair-cli"    = @("ParaAir command-line tool", "paraair-cli", "paraair-cli.exe")
+    "paraair-winfsp" = @("ParaAir WinFsp drive service", "paraair-winfsp", "paraair-winfsp.exe")
+}
+$ResFiles = @{}
 if (Test-Path $RcSource) {
-    $GeneratedRc = Join-Path $ResDir "paraair-versioned.rc"
-    $RcHeader = @(
-        "#define PARAAIR_VERSION_NUM $VerComma",
-        "#define PARAAIR_VERSION_STR `"$VerStr`"",
-        "#include `"paraair.rc`""
-    ) -join "`r`n"
-    Set-Content -Path $GeneratedRc -Value $RcHeader -Encoding ascii
     $llvmRc = Get-Command llvm-rc -ErrorAction SilentlyContinue
     $winRc = Get-Command rc -ErrorAction SilentlyContinue
-    Push-Location $RcDir
-    try {
-        if ($llvmRc) {
-            & llvm-rc -I "$RcDir" /fo "$ResFile" "$GeneratedRc"
-        } elseif ($winRc) {
-            & rc /nologo /I "$RcDir" /fo "$ResFile" "$GeneratedRc"
-        } else {
-            Write-Warning "Neither llvm-rc nor rc.exe found; building without embedded Windows icon/VERSIONINFO resource."
-            $ResFile = ""
+    if (-not $llvmRc -and -not $winRc) {
+        Write-Warning "Neither llvm-rc nor rc.exe found; building without embedded Windows icon/VERSIONINFO resources."
+    } else {
+        Push-Location $RcDir
+        try {
+            foreach ($product in $ResTargets.Keys) {
+                $desc, $internal, $original = $ResTargets[$product]
+                $GeneratedRc = Join-Path $ResDir "$product-versioned.rc"
+                $ProductRes = Join-Path $ResDir "$product.res"
+                $RcHeader = @(
+                    "#define PARAAIR_VERSION_NUM $VerComma",
+                    "#define PARAAIR_VERSION_STR `"$VerStr`"",
+                    "#define PARAAIR_FILE_DESC `"$desc`"",
+                    "#define PARAAIR_INTERNAL_NAME `"$internal`"",
+                    "#define PARAAIR_ORIGINAL_FILENAME `"$original`"",
+                    "#include `"paraair.rc`""
+                ) -join "`r`n"
+                Set-Content -Path $GeneratedRc -Value $RcHeader -Encoding ascii
+                if ($llvmRc) {
+                    & llvm-rc -I "$RcDir" /fo "$ProductRes" "$GeneratedRc"
+                } else {
+                    & rc /nologo /I "$RcDir" /fo "$ProductRes" "$GeneratedRc"
+                }
+                if ($LASTEXITCODE -ne 0) { throw "Failed to compile Windows resource file for $product" }
+                $ResFiles[$product] = $ProductRes
+            }
+        } finally {
+            Pop-Location
         }
-        if ($ResFile -and $LASTEXITCODE -ne 0) {
-            throw "Failed to compile Windows resource file paraair.rc"
-        }
-    } finally {
-        Pop-Location
     }
-} else {
-    $ResFile = ""
 }
 
-# 4. Build Swift targets (CLI binaries build cleanly without ParaAir.exe's VERSIONINFO; ParaAir.exe links $ResFile)
+# 4. Build Swift targets, then relink each shipped executable with its own resource ($ResFiles)
 # Visual Studio 2026 (MSVC 14.52) enforces STL1000 for Clang < 22 while Swift 6.4.3 bundles Clang 21.
 # Defining _ALLOW_COMPILER_AND_STL_VERSION_MISMATCH lets swift-crypto's C++ sources compile cleanly.
 $SwiftFlags = @(
@@ -150,14 +163,17 @@ try {
     & swift build @SwiftFlags
     if ($LASTEXITCODE -ne 0) { throw "swift build failed (exit $LASTEXITCODE)" }
 
-    if ($ResFile -and (Test-Path $ResFile)) {
+    if ($ResFiles.Count -gt 0) {
         $BinDir = (& swift build -c $Configuration --show-bin-path).Trim()
-        $AppExe = Join-Path $BinDir "ParaAir.exe"
-        if (Test-Path $AppExe) { Remove-Item -Force $AppExe }
-        $AppFlags = $SwiftFlags + @("--product", "ParaAir", "-Xlinker", $ResFile)
-        Write-Host "Linking ParaAir.exe with Windows resource ($VerStr): $ResFile"
-        & swift build @AppFlags
-        if ($LASTEXITCODE -ne 0) { throw "swift build --product ParaAir failed (exit $LASTEXITCODE)" }
+        foreach ($product in $ResFiles.Keys) {
+            $ProductRes = $ResFiles[$product]
+            $ProductExe = Join-Path $BinDir "$product.exe"
+            if (Test-Path $ProductExe) { Remove-Item -Force $ProductExe }
+            $ProductFlags = $SwiftFlags + @("--product", $product, "-Xlinker", $ProductRes)
+            Write-Host "Linking $product.exe with Windows resource ($VerStr): $ProductRes"
+            & swift build @ProductFlags
+            if ($LASTEXITCODE -ne 0) { throw "swift build --product $product failed (exit $LASTEXITCODE)" }
+        }
     }
 
     if ($Test) {

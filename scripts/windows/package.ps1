@@ -117,8 +117,11 @@ Quick start:
    .\paraair-winfsp.exe mount --profile <profile-name> --mount-point P:
 
 Notes:
-- This is an unsigned Windows alpha build; Windows SmartScreen may show a warning
-  ("More info" -> "Run anyway").
+- Code signing: https://paraair.parafield.ai/code-signing says whether this release
+  is signed. An unsigned build may get a SmartScreen warning ("More info" -> "Run anyway").
+- Privacy: ParaAir sends your files, their names and your sign-in only to the storage
+  you sign in to or connect, and sends no usage statistics or crash reports.
+  Privacy policy: https://paraair.parafield.ai/privacy
 - Files stream on demand (only touched blocks download); edits journal locally and
   upload automatically in the background.
 - Run .\paraair-winfsp.exe notice (or choose "About ParaAir & WinFsp" in the tray
