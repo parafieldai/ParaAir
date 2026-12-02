@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  SignPath artifact configuration for ParaAir for Windows (docs/windows-code-signing.md).
+  The copy in SignPath is what signs; keep this file and SignPath's copy the same.
+
+  The GitHub artifact is a ZIP holding the release's portable ZIP and MSI (windows-release.yml,
+  "Upload unsigned packages for SignPath"). SignPath signs ParaAir's own programs in both, then the
+  MSI. Upstream open source DLLs (the Swift runtime and its dependencies) are left as published:
+  SignPath Foundation only signs a project's own binaries.
+
+  Every signed program must carry ProductName "ParaAir" and this release's ProductVersion
+  (scripts/windows/build.ps1 embeds both via windows/resources/paraair.rc).
+-->
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <parameters>
+    <parameter name="version" required="true" />
+  </parameters>
+  <zip-file>
+    <zip-file path="ParaAir-*-windows-x64.zip">
+      <pe-file-set product-name="ParaAir" product-version="${version}">
+        <include path="ParaAir.exe" />
+        <include path="paraair-cli.exe" />
+        <include path="paraair-winfsp.exe" />
+        <for-each>
+          <authenticode-sign />
+        </for-each>
+      </pe-file-set>
+    </zip-file>
+    <msi-file path="ParaAir-*-windows-x64.msi">
+      <!-- The MSI installs into [ProgramFiles64Folder]\ParaAir; confirm these paths with SignPath's first
+           test-signing request and adjust if SignPath reports no match. -->
+      <pe-file-set product-name="ParaAir" product-version="${version}">
+        <include path="ParaAir.exe" />
+        <include path="paraair-cli.exe" />
+        <include path="paraair-winfsp.exe" />
+        <for-each>
+          <authenticode-sign />
+        </for-each>
+      </pe-file-set>
+      <authenticode-sign />
+    </msi-file>
+  </zip-file>
+</artifact-configuration>

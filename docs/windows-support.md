@@ -76,6 +76,10 @@ WinFsp is licensed under GPLv3 with a FLOSS exception. Because ParaAir is Apache
 - User-facing UI/CLI (`paraair-winfsp notice`) and documentation (`windows/THIRD-PARTY-NOTICES-WINDOWS.md`) display the WinFsp copyright notice and https://github.com/winfsp/winfsp.
 - Any installer redistributing WinFsp chains the unmodified official WinFsp MSI.
 
+## Code signing
+
+Windows releases are set up to be signed for free through SignPath Foundation; until the application is approved they publish unsigned. Setup, the owner's steps and the required GitHub secret and variables: [windows-code-signing.md](windows-code-signing.md). The public policy page is <https://paraair.parafield.ai/code-signing>.
+
 ## Live Windows runtime verification checklist
 
 Verified locally on macOS via `swift test` (unit + contract + C-ABI callback round-trips); still requires live verification on a Windows 11 machine with WinFsp 2.x installed:
