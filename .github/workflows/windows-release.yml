@@ -6,10 +6,8 @@
 #   Windows alpha builds can ship independently of macOS notarization.
 #
 # Security model:
-# - Uses only repository-allowed actions pinned to full commit SHAs.
-# - Signing (SignPath, SignPath Foundation certificate) runs only when the repository variable
-#   SIGNPATH_ORGANIZATION_ID is set; until then releases build and publish unsigned as before.
-#   Setup and the required secret/variables: docs/windows-code-signing.md.
+# - Uses only repository-allowed GitHub-owned actions pinned to full commit SHAs.
+# - No signing secrets required for unsigned alpha releases.
 name: Windows Release
 
 on:
@@ -29,8 +27,6 @@ on:
 
 permissions:
   contents: write
-  # SignPath downloads the unsigned artifact and reads this job's details to verify the build.
-  actions: read
 
 concurrency:
   group: windows-release-${{ github.ref }}
@@ -40,8 +36,7 @@ jobs:
   windows-release:
     name: windows-x64-release
     runs-on: windows-latest
-    # Signing waits for a person to approve each release in SignPath (up to an hour).
-    timeout-minutes: 180
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -129,65 +124,6 @@ jobs:
         run: |
           pwsh -File scripts/windows/package.ps1 -Version "${{ steps.meta.outputs.version }}" -BuildMsi
 
-      - name: Upload unsigned packages for SignPath
-        id: unsigned
-        if: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: paraair-windows-unsigned-${{ steps.meta.outputs.version }}
-          path: |
-            .build-windows/dist/*.zip
-            .build-windows/dist/*.msi
-          retention-days: 7
-
-      # Signs ParaAir.exe, paraair-cli.exe and paraair-winfsp.exe inside the ZIP and the MSI, then the MSI itself
-      # (.signpath/artifact-configuration.xml). Every request waits for manual approval in SignPath.
-      - name: Sign with SignPath
-        if: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' }}
-        uses: signpath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b # v3.2
-        with:
-          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
-          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
-          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
-          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
-          artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG }}
-          github-artifact-id: ${{ steps.unsigned.outputs.artifact-id }}
-          wait-for-completion: true
-          wait-for-completion-timeout-in-seconds: 3600
-          output-artifact-directory: .build-windows/signed
-          parameters: |
-            version: ${{ toJSON(steps.meta.outputs.version) }}
-
-      - name: Use the signed packages and check their signatures
-        id: signed
-        if: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' }}
-        shell: pwsh
-        run: |
-          $dist = ".build-windows\dist"
-          $signed = Get-ChildItem ".build-windows\signed" -Recurse -Include *.zip,*.msi
-          if ($signed.Count -ne 2) { throw "Expected the signed ZIP and MSI from SignPath, got: $($signed.Name -join ', ')" }
-          foreach ($file in $signed) { Copy-Item $file.FullName (Join-Path $dist $file.Name) -Force }
-
-          function Assert-Signed([string]$Path) {
-            $sig = Get-AuthenticodeSignature -FilePath $Path
-            if ($sig.Status -ne "Valid") { throw "$Path is not validly signed: $($sig.Status) $($sig.StatusMessage)" }
-            Write-Host "Signed: $(Split-Path $Path -Leaf) by $($sig.SignerCertificate.Subject)"
-          }
-          $msi = Get-ChildItem "$dist\*.msi" | Select-Object -First 1
-          Assert-Signed $msi.FullName
-          $check = Join-Path $env:RUNNER_TEMP "signed-zip"
-          if (Test-Path $check) { Remove-Item -Recurse -Force $check }
-          Expand-Archive -Path (Get-ChildItem "$dist\*.zip" | Select-Object -First 1).FullName -DestinationPath $check
-          foreach ($exe in @("ParaAir.exe", "paraair-cli.exe", "paraair-winfsp.exe")) {
-            Assert-Signed (Get-ChildItem $check -Recurse -Filter $exe | Select-Object -First 1).FullName
-          }
-
-          foreach ($file in Get-ChildItem "$dist\*" -Include *.zip,*.msi) {
-            $hash = (Get-FileHash -Path $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-            Set-Content -Path "$($file.FullName).sha256" -Value "$hash  $($file.Name)" -Encoding ascii
-          }
-          "done=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-
       - name: Upload release artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -227,7 +163,7 @@ jobs:
               '   ```',
               "",
               "### Alpha notes",
-              $(if ("${{ steps.signed.outputs.done }}" -eq "true") { "- Signed with a SignPath Foundation certificate (free code signing provided by SignPath.io): https://paraair.parafield.ai/code-signing" } else { '- Unsigned build: Windows SmartScreen will show a warning on first run ("More info" -> "Run anyway").' }),
+              '- Unsigned build: Windows SmartScreen will show a warning on first run ("More info" -> "Run anyway").',
               "- Uses WinFsp under its FLOSS exception (ParaAir is Apache-2.0; WinFsp Copyright (C) Bill Zissimopoulos, https://github.com/winfsp/winfsp)."
             )
             $notesFile = Join-Path $env:RUNNER_TEMP "release-notes.md"
