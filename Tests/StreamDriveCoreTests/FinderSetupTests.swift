@@ -224,6 +224,39 @@ final class FinderSetupTests: XCTestCase {
         XCTAssertEqual(login.kept, [alsoKept])
     }
 
+    func testReregistersOnTheFirstCheckOfANewBuild() {
+        // An update from 121 to 122, and an update from a version that never recorded a build.
+        XCTAssertEqual(reregister(current: "122", last: "121"), .newBuild)
+        XCTAssertEqual(reregister(current: "122", last: nil), .newBuild)
+        // Already registered this build: nothing to do while the extension is listed.
+        XCTAssertNil(reregister(current: "122", last: "122", state: .enabled))
+        XCTAssertNil(reregister(current: "122", last: "122", state: .disabled))
+        XCTAssertNil(reregister(current: "122", last: "122", state: nil))
+    }
+
+    func testReregistersWhenMacOSDoesNotListTheExtension() {
+        XCTAssertEqual(reregister(current: "122", last: "122", state: .notDiscovered), .notDiscovered)
+        // A build without a version string still recovers a missing extension.
+        XCTAssertEqual(reregister(current: nil, last: nil, state: .notDiscovered), .notDiscovered)
+        // Two copies or an unanswered check are not fixed by registering this one again.
+        XCTAssertNil(reregister(current: "122", last: "122", state: .ambiguous))
+        XCTAssertNil(reregister(current: "122", last: "122", state: .failed))
+    }
+
+    func testReregistersOnlyTheInstalledCopyOnceAndNeverUnderAMountedDrive() {
+        for location in [InstallLocation.translocated, .readOnlyVolume, .elsewhere] {
+            XCTAssertNil(reregister(location: location, current: "122", last: "121", state: .notDiscovered), "\(location)")
+        }
+        XCTAssertNil(reregister(current: "122", last: "121", state: .notDiscovered, tried: true))
+        XCTAssertNil(reregister(current: "122", last: "121", state: .notDiscovered, mounted: true))
+    }
+
+    private func reregister(location: InstallLocation = .applications, current: String?, last: String?,
+                            state: FinderExtensionState? = nil, tried: Bool = false,
+                            mounted: Bool = false) -> ExtensionReregistration.Reason? {
+        ExtensionReregistration.decide(location: location, currentBuild: current, lastRegisteredBuild: last,
+                                       state: state, alreadyTried: tried, driveMounted: mounted)
+    }
     private func resolve(_ modules: [FinderExtensionModule]) -> FinderExtensionState {
         FinderExtensionState.resolve(modules, bundleIdentifier: identifier, expectedPath: path)
     }

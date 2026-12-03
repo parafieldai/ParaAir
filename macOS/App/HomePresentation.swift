@@ -643,7 +643,7 @@ struct HomePresentation: Equatable {
         case .notDiscovered:
             return .init(title: "macOS hasn’t listed ParaAir yet",
                          detail: "Quit and reopen ParaAir. If it’s still missing from File System Extensions, "
-                             + "reinstall ParaAir from its disk image.",
+                             + "restart your Mac or reinstall ParaAir from its disk image.",
                          tone: .attention)
         case .ambiguous:
             return .init(title: "Another copy of ParaAir is installed",

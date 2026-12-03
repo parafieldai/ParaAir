@@ -119,6 +119,37 @@ public enum FinderExtensionState: Equatable, Sendable {
     }
 }
 
+/// When the app asks LaunchServices and PlugInKit to register its own file system extension again
+/// (`lsregister -f` on the app, `pluginkit -a` on the extension).
+///
+/// After Sparkle replaces the app, macOS can lose the extension: PlugInKit no longer lists it, it is missing from the
+/// File System Extensions list, and there is no switch to turn on (docs/macos-app-practices.md, "Post-update
+/// registration"). Registering again is what a reinstall does, without asking the person to reinstall.
+public enum ExtensionReregistration {
+    public enum Reason: String, Equatable, Sendable {
+        /// The first extension check of a build this Mac hasn't registered yet (an update, or a first install).
+        case newBuild = "new-build"
+        /// macOS doesn't list the extension at all.
+        case notDiscovered = "not-discovered"
+    }
+
+    /// The reason to register again now, or nil.
+    /// - `location`: only the installed copy in Applications registers itself. A copy on a disk image or translocated
+    ///   moves itself first, and a developer build must never take over the installed app's registration.
+    /// - `lastRegisteredBuild`: the build this Mac last registered; nil before the first registration, so an update
+    ///   from a version without this check registers too.
+    /// - `state`: the extension state just read, or nil before the launch's first check.
+    /// - `alreadyTried`: at most one registration per launch, whatever its outcome.
+    /// - `driveMounted`: re-registering can restart the extension serving a mounted drive, so never while one is.
+    public static func decide(location: InstallLocation, currentBuild: String?, lastRegisteredBuild: String?,
+                              state: FinderExtensionState?, alreadyTried: Bool, driveMounted: Bool) -> Reason? {
+        guard location == .applications, !alreadyTried, !driveMounted else { return nil }
+        if let currentBuild, !currentBuild.isEmpty, currentBuild != lastRegisteredBuild { return .newBuild }
+        if state == .notDiscovered { return .notDiscovered }
+        return nil
+    }
+}
+
 /// Where the File System Extension switch that works lives, in the words the app, the CLI and integrators share.
 /// On macOS 27.2 only the File System Extensions list (By Category) writes FSKit's enabled list
 /// (`group.com.apple.fskit.settings/enabledModules.plist`). The switch in the app's own ⓘ sheet records an election

@@ -109,6 +109,10 @@ final class MenuModel: ObservableObject {
     /// Modules with this extension's bundle identifier in the last FSKit listing; -1 when it failed.
     private var matchingModuleCount = 0
     private static let extensionBundleID = ParaAirBundle.filesystemIdentifier()
+    /// The CFBundleVersion whose extension this Mac last registered (ExtensionReregistration).
+    private static let registeredBuildKey = "extensionRegisteredBuild"
+    private var triedExtensionRegistration = false
+    private var extensionRegistration: Task<Void, Never>?
     private static let knownRootsKey = "knownStateRoots"
     private static let loginMountsKey = "loginMountStateRoots"
     private static let cloudTransientNotice = "ParaAir Cloud couldn’t be reached to renew sign-in. ParaAir keeps trying."
@@ -1283,7 +1287,13 @@ final class MenuModel: ObservableObject {
     func refreshExtensionStatus(trigger: String = "home-window") async {
         checkingExtension = true
         refreshOtherCopies()
+        // First check of a new build: register the extension again before reading its state (an update can leave
+        // macOS without it). Every check waits for a registration already running, so none reads a half-done one.
+        await reregisterExtensionIfNeeded(state: nil)
         extensionState = await finderSetup.refresh()
+        if await reregisterExtensionIfNeeded(state: extensionState) {
+            extensionState = await finderSetup.refresh()
+        }
         checkingExtension = finderSetup.isRefreshing
         if extensionState == .enabled {
             extensionStillOff = false
@@ -1303,6 +1313,29 @@ final class MenuModel: ObservableObject {
         AppLog.setup.notice("extension refresh trigger=\(trigger, privacy: .public) state=\(String(describing: self.extensionState), privacy: .public) matchingModules=\(self.matchingModuleCount)")
         resumePendingSetup(trigger: "extension-" + trigger)
         resumeLoginMounts()
+    }
+    /// Registers this copy and its extension with LaunchServices and PlugInKit again when ExtensionReregistration says
+    /// to: at most once per launch, only for the copy in Applications, never while a ParaAir drive is mounted.
+    /// Returns true when it ran now; a caller arriving while one runs waits for it and gets false.
+    @discardableResult
+    private func reregisterExtensionIfNeeded(state: FinderExtensionState?) async -> Bool {
+        if let running = extensionRegistration { await running.value; return false }
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String
+        let last = UserDefaults.standard.string(forKey: Self.registeredBuildKey)
+        guard let location = AppInstaller.location,
+              let reason = ExtensionReregistration.decide(
+                  location: location, currentBuild: build, lastRegisteredBuild: last, state: state,
+                  alreadyTried: triedExtensionRegistration, driveMounted: !ParaAirVolumes.mountedPaths().isEmpty)
+        else { return false }
+        triedExtensionRegistration = true
+        let app = Bundle.main.bundleURL
+        let task = Task.detached(priority: .userInitiated) { AppInstaller.register(app) }
+        extensionRegistration = Task { _ = await task.value }
+        let succeeded = await task.value
+        extensionRegistration = nil
+        if succeeded, let build { UserDefaults.standard.set(build, forKey: Self.registeredBuildKey) }
+        AppLog.setup.notice("extension re-registered reason=\(reason.rawValue, privacy: .public) build=\(build ?? "none", privacy: .public) previous=\(last ?? "none", privacy: .public) succeeded=\(succeeded)")
+        return true
     }
     /// Starts an extension check beside the renewal loop: a slow or unanswered FSKit
     /// listing must never hold up credential renewal. A check already running is joined
