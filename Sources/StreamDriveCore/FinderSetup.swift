@@ -136,11 +136,13 @@ public enum ExtensionReregistration {
     /// The reason to register again now, or nil.
     /// - `location`: only the installed copy in Applications registers itself. A copy on a disk image or translocated
     ///   moves itself first, and a developer build must never take over the installed app's registration.
-    /// - `lastRegisteredBuild`: the build this Mac last registered; nil before the first registration, so an update
-    ///   from a version without this check registers too.
+    /// - `lastRegisteredBuild`: the build this Mac last tried to register (recorded on the attempt, so a failing tool
+    ///   doesn't run on every launch); nil before the first attempt, so an update from a version without this check
+    ///   registers too.
     /// - `state`: the extension state just read, or nil before the launch's first check.
     /// - `alreadyTried`: at most one registration per launch, whatever its outcome.
-    /// - `driveMounted`: re-registering can restart the extension serving a mounted drive, so never while one is.
+    /// - `driveMounted`: re-registering can restart the extension serving a mounted drive, so never while one is
+    ///   mounted or still mounting.
     public static func decide(location: InstallLocation, currentBuild: String?, lastRegisteredBuild: String?,
                               state: FinderExtensionState?, alreadyTried: Bool, driveMounted: Bool) -> Reason? {
         guard location == .applications, !alreadyTried, !driveMounted else { return nil }

@@ -112,7 +112,7 @@ final class MenuModel: ObservableObject {
     /// The CFBundleVersion whose extension this Mac last registered (ExtensionReregistration).
     private static let registeredBuildKey = "extensionRegisteredBuild"
     private var triedExtensionRegistration = false
-    private var extensionRegistration: Task<Void, Never>?
+    private var extensionRegistration: Task<Bool, Never>?
     private static let knownRootsKey = "knownStateRoots"
     private static let loginMountsKey = "loginMountStateRoots"
     private static let cloudTransientNotice = "ParaAir Cloud couldn’t be reached to renew sign-in. ParaAir keeps trying."
@@ -1289,9 +1289,15 @@ final class MenuModel: ObservableObject {
         refreshOtherCopies()
         // First check of a new build: register the extension again before reading its state (an update can leave
         // macOS without it). Every check waits for a registration already running, so none reads a half-done one.
-        await reregisterExtensionIfNeeded(state: nil)
+        var registered = await reregisterExtensionIfNeeded(state: nil)
         extensionState = await finderSetup.refresh()
         if await reregisterExtensionIfNeeded(state: extensionState) {
+            registered = true
+            extensionState = await finderSetup.refresh()
+        }
+        // PlugInKit can take a moment to list an extension it just registered: look once more before saying it's missing.
+        if registered, extensionState == .notDiscovered {
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
             extensionState = await finderSetup.refresh()
         }
         checkingExtension = finderSetup.isRefreshing
@@ -1315,25 +1321,34 @@ final class MenuModel: ObservableObject {
         resumeLoginMounts()
     }
     /// Registers this copy and its extension with LaunchServices and PlugInKit again when ExtensionReregistration says
-    /// to: at most once per launch, only for the copy in Applications, never while a ParaAir drive is mounted.
-    /// Returns true when it ran now; a caller arriving while one runs waits for it and gets false.
+    /// to: at most once per launch, only for the copy in Applications, never while a ParaAir drive is mounted or
+    /// mounting. Returns true when it ran now; a caller arriving while one runs waits for it and gets false.
     @discardableResult
     private func reregisterExtensionIfNeeded(state: FinderExtensionState?) async -> Bool {
-        if let running = extensionRegistration { await running.value; return false }
+        if let running = extensionRegistration { _ = await running.value; return false }
         let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String
         let last = UserDefaults.standard.string(forKey: Self.registeredBuildKey)
+        let driveBusy = mounting || nativeMount != nil || !ParaAirVolumes.mountedPaths().isEmpty
         guard let location = AppInstaller.location,
               let reason = ExtensionReregistration.decide(
                   location: location, currentBuild: build, lastRegisteredBuild: last, state: state,
-                  alreadyTried: triedExtensionRegistration, driveMounted: !ParaAirVolumes.mountedPaths().isEmpty)
+                  alreadyTried: triedExtensionRegistration, driveMounted: driveBusy)
         else { return false }
         triedExtensionRegistration = true
+        // Recorded on the attempt, not on success: a Mac where a tool keeps failing must not run it on every launch.
+        // A build whose extension is still missing is retried through the not-discovered path, once per launch.
+        if let build { UserDefaults.standard.set(build, forKey: Self.registeredBuildKey) }
         let app = Bundle.main.bundleURL
-        let task = Task.detached(priority: .userInitiated) { AppInstaller.register(app) }
-        extensionRegistration = Task { _ = await task.value }
-        let succeeded = await task.value
+        // The tools return before PlugInKit's listing settles: a short pause, inside the task every waiter joins,
+        // so no check reads the state halfway.
+        let registration = Task.detached(priority: .userInitiated) { () -> Bool in
+            let succeeded = AppInstaller.register(app)
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            return succeeded
+        }
+        extensionRegistration = registration
+        let succeeded = await registration.value
         extensionRegistration = nil
-        if succeeded, let build { UserDefaults.standard.set(build, forKey: Self.registeredBuildKey) }
         AppLog.setup.notice("extension re-registered reason=\(reason.rawValue, privacy: .public) build=\(build ?? "none", privacy: .public) previous=\(last ?? "none", privacy: .public) succeeded=\(succeeded)")
         return true
     }
