@@ -14,6 +14,8 @@ extension AppLog {
 @MainActor
 enum AppInstaller {
     private static var prepared: InstallLocation?
+    /// Where this copy runs, once `prepareAtLaunch` has classified it.
+    static var location: InstallLocation? { prepared }
 
     /// The running copy's location, after any move. Returns only when this copy keeps running.
     static func prepareAtLaunch() -> InstallLocation {
@@ -207,11 +209,34 @@ enum AppInstaller {
     /// Bounded and best effort: a failure only leaves the record macOS would have kept anyway.
     /// Also used for records whose copy no longer exists (MenuModel.refreshOtherCopies).
     nonisolated static func unregister(_ copy: URL) {
-        let tools: [(String, [String])] = [
-            ("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister", ["-u", copy.path]),
-            ("/usr/bin/pluginkit", ["-r", copy.appendingPathComponent("Contents/Extensions/StreamDriveFS.appex").path]),
-        ]
-        for (tool, arguments) in tools where FileManager.default.isExecutableFile(atPath: tool) {
+        _ = runRegistrationTools([(lsregister, ["-u", copy.path]), (pluginkit, ["-r", extensionURL(of: copy).path])],
+                                 action: "unregister source copy")
+    }
+
+    /// Registers this copy and its file system extension again (`lsregister -f`, `pluginkit -a`), as a reinstall
+    /// would. After Sparkle replaces the app, PlugInKit can lose the extension, which then is missing from the File
+    /// System Extensions list (ExtensionReregistration). Bounded and best effort; true when both tools exited 0.
+    nonisolated static func register(_ copy: URL) -> Bool {
+        runRegistrationTools([(lsregister, ["-f", copy.path]), (pluginkit, ["-a", extensionURL(of: copy).path])],
+                             action: "register installed copy")
+    }
+
+    private nonisolated static let lsregister =
+        "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+    private nonisolated static let pluginkit = "/usr/bin/pluginkit"
+    private nonisolated static func extensionURL(of copy: URL) -> URL {
+        copy.appendingPathComponent("Contents/Extensions/StreamDriveFS.appex")
+    }
+
+    /// Runs each tool for at most 5 seconds. True only when every tool ran and exited 0.
+    private nonisolated static func runRegistrationTools(_ tools: [(String, [String])], action: String) -> Bool {
+        var succeeded = true
+        for (tool, arguments) in tools {
+            let name = (tool as NSString).lastPathComponent
+            guard FileManager.default.isExecutableFile(atPath: tool) else {
+                AppLog.install.error("\(action, privacy: .public) skipped tool=\(name, privacy: .public): not found")
+                succeeded = false; continue
+            }
             let process = Process()
             process.executableURL = URL(fileURLWithPath: tool)
             process.arguments = arguments
@@ -222,11 +247,15 @@ enum AppInstaller {
                 let deadline = Date().addingTimeInterval(5)
                 while process.isRunning && Date() < deadline { usleep(50_000) }
                 if process.isRunning { process.terminate() }
-                AppLog.install.notice("unregistered source copy tool=\((tool as NSString).lastPathComponent, privacy: .public) status=\(process.isRunning ? -1 : process.terminationStatus)")
+                let status = process.isRunning ? -1 : process.terminationStatus
+                if status != 0 { succeeded = false }
+                AppLog.install.notice("\(action, privacy: .public) tool=\(name, privacy: .public) status=\(status)")
             } catch {
-                AppLog.install.error("unregister source copy failed tool=\((tool as NSString).lastPathComponent, privacy: .public)")
+                succeeded = false
+                AppLog.install.error("\(action, privacy: .public) failed tool=\(name, privacy: .public)")
             }
         }
+        return succeeded
     }
 
     /// Nothing has started yet (no renewal, mount or window), so leaving now is clean.
