@@ -1,8 +1,10 @@
 # Windows code signing (SignPath Foundation)
 
-Last updated: 2026-12-02
+Last updated: 2026-12-04
 
-ParaAir for Windows is signed for free through [SignPath Foundation](https://signpath.org), which signs open source projects with a certificate issued to the foundation. Windows then shows **SignPath Foundation** as the publisher. Until the application is approved, releases build and publish unsigned exactly as before. The workflow's signing steps run only when the `SIGNPATH_ORGANIZATION_ID` variable is set.
+> **Status (2026-12-04): not in use.** SignPath Foundation declined the application on 2026-12-02 (not enough stars or traction yet). The signing steps were taken out of `.github/workflows/windows-release.yml`: the repository allows only GitHub's own actions plus a short list, and a workflow that names a disallowed action fails before any job starts, even when the step is skipped. That blocked the alpha 19 Windows release. To sign through SignPath later, restore the steps from #120 (commit `829bacb`) and add the action to the allowed list first. `.signpath/artifact-configuration.xml` and the VERSIONINFO in `scripts/windows/build.ps1` stay.
+
+ParaAir for Windows can be signed for free through [SignPath Foundation](https://signpath.org), which signs open source projects with a certificate issued to the foundation. Windows then shows **SignPath Foundation** as the publisher. Until the application is approved, releases build and publish unsigned exactly as before. The workflow's signing steps run only when the `SIGNPATH_ORGANIZATION_ID` variable is set.
 
 SignPath's conditions: <https://signpath.org/terms.html>. Its GitHub integration: <https://docs.signpath.io/trusted-build-systems/github>.
 
