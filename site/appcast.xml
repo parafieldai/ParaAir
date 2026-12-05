@@ -7,6 +7,19 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <description>ParaAir updates</description>
     <language>en</language>
     <item>
+      <title>ParaAir 0.1.0 alpha 19</title>
+      <pubDate>Fri, 04 Dec 2026 00:01:02 GMT</pubDate>
+      <sparkle:version>124</sparkle:version>
+      <sparkle:shortVersionString>0.1.0</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>15.6</sparkle:minimumSystemVersion>
+      <sparkle:fullReleaseNotesLink>https://github.com/parafieldai/ParaAir/releases/tag/v0.1.0-alpha.19</sparkle:fullReleaseNotesLink>
+      <description><![CDATA[<ul>
+<li><strong>Fewer lost drives after an update:</strong> If macOS loses ParaAir's file system extension after an update ("macOS hasn't listed ParaAir yet"), ParaAir now registers it again by itself. If it's still missing, restart your Mac.</li>
+</ul>
+]]></description>
+      <enclosure url="https://github.com/parafieldai/ParaAir/releases/download/v0.1.0-alpha.19/ParaAir-0.1.0-alpha.19.zip" length="50809022" type="application/octet-stream" sparkle:edSignature="sdT6LyRea3LyGURL1tFg1cMLqF/JQK+iSns4erZoLY11MFrruAZWHmf+43wtmFiVrf7h2ZaDzeFAlewxmenOCA=="/>
+    </item>
+    <item>
       <title>ParaAir 0.1.0 alpha 18</title>
       <pubDate>Tue, 01 Dec 2026 16:15:46 GMT</pubDate>
       <sparkle:version>121</sparkle:version>
@@ -248,6 +261,6 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
   </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: 2TpUMSuilULWMXWian6nF5JG06sqjEeuln6+dkcyynURFVx72EkpT6NkhPKilheXG6ybig7uI+Y8IkUIyUOLBg==
-length: 20723
+edSignature: rAS+K3MmQaTDAPUZ80qE6GWecDfkSd0oJ2ZFnm4d2q2pdvpWfIA1TbBhKv2T7+OsJhfs4R422F5OMNli+iG5BQ==
+length: 21753
 -->
