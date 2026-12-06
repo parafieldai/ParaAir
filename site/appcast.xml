@@ -7,6 +7,19 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <description>ParaAir updates</description>
     <language>en</language>
     <item>
+      <title>ParaAir 0.1.0 alpha 21</title>
+      <pubDate>Sun, 06 Dec 2026 12:56:25 GMT</pubDate>
+      <sparkle:version>129</sparkle:version>
+      <sparkle:shortVersionString>0.1.0</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>15.6</sparkle:minimumSystemVersion>
+      <sparkle:fullReleaseNotesLink>https://github.com/parafieldai/ParaAir/releases/tag/v0.1.0-alpha.21</sparkle:fullReleaseNotesLink>
+      <description><![CDATA[<ul>
+<li><strong>Built and released by our release system.</strong> Alpha 21 is the first ParaAir built, signed, notarized and published by GitHub Actions instead of by hand. The app works the same as alpha 20.</li>
+</ul>
+]]></description>
+      <enclosure url="https://github.com/parafieldai/ParaAir/releases/download/v0.1.0-alpha.21/ParaAir-0.1.0-alpha.21.zip" length="105521316" type="application/octet-stream" sparkle:edSignature="jNxHCi7nFGz6LvnEdRONpbEPnOusDtUPZCUK9x6wnSxcWHhbd9b2VnlwN5NysTxwLrofjoEDkpBYh3rsecV8Ag=="/>
+    </item>
+    <item>
       <title>ParaAir 0.1.0 alpha 20</title>
       <pubDate>Sun, 06 Dec 2026 01:40:27 GMT</pubDate>
       <sparkle:version>127</sparkle:version>
@@ -274,6 +287,6 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
   </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: xtkrZU2ysuZ7udTNtFPI4lya2UAaH+K3jHuh65LgNKp800VN8NAWEHevuJVPn7X0kNof3u8bXqH3ku8OPReMCQ==
-length: 22718
+edSignature: l8bssw/Z5k4/BGx/1VLM13XNRUPIkwE5RTmDOn2teyMTN6wpeec16/Bh2yVEQbBrRF1MINLeQ9k2VPVj7HLKDg==
+length: 23716
 -->
