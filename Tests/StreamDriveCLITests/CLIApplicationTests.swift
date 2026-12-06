@@ -663,7 +663,7 @@ extension CLIApplicationTests {
         let app = CLIApplication(environment: ["STREAMDRIVE_HOME": root.path], system: fake.system)
         let installed = try object(app.run(["setup-status", "--json"]))
         XCTAssertEqual(installed["contractVersion"] as? Int, 1)
-        XCTAssertEqual(installed["capabilities"] as? [String], ["changes.push", "mount.macos26"])
+        XCTAssertEqual(installed["capabilities"] as? [String], ["changes.push", "mount.macos26", "mount.macos15"])
         XCTAssertEqual((installed["accounts"] as? [[String: Any]])?.count, 0)
         fake.installed = false
         let missing = app.run(["setup-status", "--json"])

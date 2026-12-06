@@ -1,6 +1,6 @@
 # ParaAir CI/CD
 
-Last updated: 2026-11-26
+Last updated: 2026-12-06
 
 How ParaAir is built, tested, released and deployed on GitHub Actions, for the public app repository [parafieldai/ParaAir](https://github.com/parafieldai/ParaAir). The hosted ParaAir Cloud service lives in a separate private repository with its own pipeline, documented there. This is the canonical document for this repository; [CONTRIBUTING.md](../CONTRIBUTING.md) is the contributor-facing summary.
 
@@ -205,7 +205,7 @@ Why squash only: an outside contributor's branch history (fixups, merges from `m
 - **Preview image.** `xcode-27` is a public preview and may queue or change. The `app` check is required; the admin bypass is the escape hatch.
 - **Release signing in CI is unproven.** `build-app.sh` and `prepare-signing.py` are reused unchanged, but the temporary-keychain route with `STREAMDRIVE_SIGNING_MODE=interactive`, the notarization, the DMG and stapling are this workflow's own steps; `build-app.sh` does not notarize or package. The v0.1.0-alpha.1 release was produced by hand on the operator's Mac.
 - **Versioning.** Tags drive the version: `release.yml` passes `PARAAIR_VERSION` (the tag's numbers), `PARAAIR_RELEASE_TAG` and `PARAAIR_BUILD` (the commit count, so it only increases) to `build-app.sh`, which defaults to 0.1.0 (1) for local builds.
-- **Architecture.** Release builds are arm64 only, matching the native library built on the runner and the stated Apple Silicon requirement.
+- **Architecture.** From alpha 20 builds are universal (arm64 and x86_64). `build-juicefs.sh` builds the Go library for both GOARCHes, with `MACOSX_DEPLOYMENT_TARGET=15.6`, and lipos them; `build-app.sh` builds the app, extension, CLI and helpers for exactly the slices the library carries. With `--test`, the x86_64 slice's Go tests run under Rosetta. Intel Macs had not been tested on real hardware when this shipped.
 - **`swift build --build-system native`** prints a deprecation warning on Swift 6.4. CI uses it because the project's tests and notes do.
 - **Snapshots are not compared.** The `ui-snapshots` artifact is for human review; there is no golden-image diff.
 - **Static analysis of workflows** is actionlint (with shellcheck) only; zizmor was not run.
