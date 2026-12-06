@@ -12,7 +12,7 @@ final class SupportDiagnosticsTests: XCTestCase {
         {"accounts":[{"email":"Owner@Example.com","id":"5b0e","issuer":"https://cloud.parafield.ai","state":"signedIn",
                       "stateDirectory":"/Users/thomas/Library/Application Support/ParaAir/Cloud Drives/5b0e","workspaceIds":["ws_01J9ZX5Q4WJ3M8K2V7N6R1T0YC"]}],
          "app":{"build":"72","installed":true,"path":"/Applications/ParaAir.app","running":true,"version":"0.1.0"},
-         "capabilities":["changes.push","mount.macos26"],"contractVersion":1,
+         "capabilities":["changes.push","mount.macos26","mount.macos15"],"contractVersion":1,
          "extension":{"otherCopies":["/Users/thomas/Downloads/ParaAir.app"],"state":"enabled"},
          "profiles":[{"backend":"paraairCloud","cloudAccountId":"5b0e","cloudDriveId":"drv_1","conflictCopies":false,"healthy":true,
                       "knownToApp":true,"mountPoint":"/Volumes/Client Footage","mounted":true,"profile":"Client-Footage",

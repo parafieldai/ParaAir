@@ -5,7 +5,7 @@ Last updated: 2026-12-01
 **Cloud storage as a real local drive on macOS and Windows — open 100 GB videos, project folders, and datasets in Finder or File Explorer without downloading them first.**
 
 - **Website & downloads:** [paraair.parafield.ai](https://paraair.parafield.ai) · [Latest GitHub Release](https://github.com/parafieldai/ParaAir/releases/latest)
-- **macOS (`15.6 Sequoia` and later, Apple Silicon):** Native user-space Apple **FSKit** file system extension (no kernel extension, no macFUSE) + menu-bar app, signed with Developer ID and notarized by Apple.
+- **macOS (`15.6 Sequoia` and later; Apple silicon, and Intel from alpha 20):** Native user-space Apple **FSKit** file system extension (no kernel extension, no macFUSE) + menu-bar app, signed with Developer ID and notarized by Apple.
 - **Windows (`Windows 10 / 11 x64`):** Native Win32 system-tray app (`ParaAir.exe`), `paraair-winfsp` / `paraair-cli` tools, and WiX MSI installer built on [WinFsp 2.2](https://github.com/winfsp/winfsp/releases/tag/v2.2).
 - **Two storage modes:**
   1. **Bring your own bucket (Free, Apache-2.0):** Connect Cloudflare R2, Backblaze B2, Amazon S3, or any HTTPS S3-compatible NAS directly from your Mac using [JuiceFS](https://github.com/juicedata/juicefs)'s open format. Your files and credentials never pass through Parafield's servers.
@@ -16,7 +16,9 @@ Last updated: 2026-12-01
 
 ## Install
 
-### macOS (Apple Silicon, macOS 15.6 or later)
+### macOS (macOS 15.6 or later)
+The app is universal from alpha 20: it runs on Apple silicon and Intel Macs. Intel support has not yet been tested on real Intel hardware.
+
 1. Download the notarized `.dmg` from [paraair.parafield.ai](https://paraair.parafield.ai) or [GitHub Releases](https://github.com/parafieldai/ParaAir/releases/latest) and open **ParaAir**.
 2. Click **Open System Settings** in ParaAir and switch on **ParaAir file system** under **System Settings → General → Login Items & Extensions → By Category → File System Extensions**.
 3. Sign in to **ParaAir Cloud** (passwordless 8-digit email code) or choose **Connections…** to link your own Cloudflare R2, Backblaze B2, or S3 bucket.
@@ -31,7 +33,7 @@ Last updated: 2026-12-01
 ## Build and local validation
 
 ### macOS build
-Requirements: Apple Silicon Mac, Xcode with the macOS SDK, Swift 6+, Go 1.25+, and XcodeGen (`brew install xcodegen`). Builds require 100 GiB free disk space under this workspace's disk policy.
+Requirements: a Mac (Apple silicon builds both slices; `STREAMDRIVE_NATIVE_ARCHS=arm64` builds only one), Xcode with the macOS SDK, Swift 6+, Go 1.25+, and XcodeGen (`brew install xcodegen`). Builds require 100 GiB free disk space under this workspace's disk policy.
 
 ```sh
 scripts/build-juicefs.sh --test

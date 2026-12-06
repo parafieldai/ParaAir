@@ -46,12 +46,40 @@ cp "$ROOT/native/vfs_backup.go" "$SOURCE/pkg/vfs/streamdrive_backup.go"
 export GOMODCACHE="$BUILD/gomodcache" GOCACHE="$BUILD/gocache" GOPATH="$BUILD/gopath" GOTOOLCHAIN=auto CGO_ENABLED=1
 # Keep Redis/SQLite/PostgreSQL metadata and S3-compatible/local object storage.
 TAGS='noazure,nobos,nob2,nocifs,nocos,nodragonfly,noetcd,nogs,nohdfs,noibmcos,noks3,nonfs,noobs,nooss,noqingstor,noqiniu,nosftp,nostorj,noswift,notikv,notos,noufile,nowebdav'
+# Universal by default: Apple silicon (arm64) and Intel (x86_64, GOARCH amd64). build-app.sh builds the app,
+# extension, CLI and helpers for exactly the architectures this library carries (lipo -archs).
+# STREAMDRIVE_NATIVE_ARCHS="arm64" builds one slice, for a faster local build.
+# The deployment target matches the app's LSMinimumSystemVersion, so the library loads on macOS 15.6.
+export MACOSX_DEPLOYMENT_TARGET=15.6
+archs="${STREAMDRIVE_NATIVE_ARCHS:-arm64 x86_64}"
+slices=()
 cd "$SOURCE"
-go build -p 4 -trimpath -buildvcs=false -tags "$TAGS" -buildmode=c-shared -o "$ROOT/native/lib/libstreamdrive.dylib" ./sdk/streamdrive
-if (( run_tests )); then go test -p 4 -timeout 120s -count=1 -tags "$TAGS" ./sdk/streamdrive; fi
+for arch in $archs; do
+  case "$arch" in
+    arm64) goarch=arm64 ;;
+    x86_64) goarch=amd64 ;;
+    *) echo "Unsupported architecture in STREAMDRIVE_NATIVE_ARCHS: $arch" >&2; exit 2 ;;
+  esac
+  out="$BUILD/lib-$arch/libstreamdrive.dylib"
+  mkdir -p "$BUILD/lib-$arch"
+  GOOS=darwin GOARCH=$goarch CC="xcrun clang -arch $arch" \
+    go build -p 4 -trimpath -buildvcs=false -tags "$TAGS" -buildmode=c-shared -o "$out" ./sdk/streamdrive
+  slices+=("$out")
+done
+rm -f "$ROOT/native/lib/libstreamdrive.dylib"
+/usr/bin/lipo -create "${slices[@]}" -output "$ROOT/native/lib/libstreamdrive.dylib"
+# The cgo header is the same for every 64-bit slice.
+cp "${slices[0]%.dylib}.h" "$ROOT/native/lib/libstreamdrive.h"
+if (( run_tests )); then
+  go test -p 4 -timeout 120s -count=1 -tags "$TAGS" ./sdk/streamdrive
+  # The Intel slice's tests run under Rosetta on an Apple silicon host.
+  if [[ " $archs " == *" x86_64 "* && "$(uname -m)" == arm64 ]] && /usr/bin/arch -x86_64 /usr/bin/true 2>/dev/null; then
+    GOARCH=amd64 CC="xcrun clang -arch x86_64" go test -p 4 -timeout 180s -count=1 -tags "$TAGS" ./sdk/streamdrive
+  fi
+fi
 # The race run skips TestMetadataAndObjectBackupRestore: its intermittent DATA RACE is inside
 # JuiceFS pkg/meta.(*dbMeta).dumpDir (pre-existing upstream), not in the bridge.
 if (( run_race )); then
   go test -race -p 4 -timeout 300s -count=1 -tags "$TAGS" -skip '^TestMetadataAndObjectBackupRestore$' ./sdk/streamdrive
 fi
-printf 'Built %s from JuiceFS %s\n' "$ROOT/native/lib/libstreamdrive.dylib" "$REVISION"
+printf 'Built %s (%s) from JuiceFS %s\n' "$ROOT/native/lib/libstreamdrive.dylib" "$(/usr/bin/lipo -archs "$ROOT/native/lib/libstreamdrive.dylib")" "$REVISION"

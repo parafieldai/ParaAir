@@ -1055,8 +1055,10 @@ struct SetupStatus: Encodable {
     var contractVersion = SetupStatus.currentContractVersion
     /// Additions within the contract version that an integration may want to check before using them (open set):
     /// `changes.push`, `changes --follow --push`. `mount.macos26`, the app can open drives in Finder on macOS 26 too (in
-    /// /Volumes, after a one-time OK for its /Volumes helper); reported whatever macOS this runs on.
-    static let currentCapabilities = ["changes.push", "mount.macos26"]
+    /// /Volumes, after a one-time OK for its /Volumes helper); reported whatever macOS this runs on. `mount.macos15`, the
+    /// app can open drives on macOS 15.6 to 15.x through the stand-in disk route (StandInMount); also reported whatever
+    /// macOS this runs on. It says nothing about the CPU: Intel support is the CLI bundle's x86_64 slice.
+    static let currentCapabilities = ["changes.push", "mount.macos26", "mount.macos15"]
     var capabilities = SetupStatus.currentCapabilities
     struct App: Encodable { var installed: Bool; var path: String?; var running: Bool; var version: String?; var build: String? }
     /// `otherCopies`: other registered copies of the app that still exist. macOS can pick the wrong copy's extension,
