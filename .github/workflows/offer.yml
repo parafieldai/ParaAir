@@ -23,8 +23,8 @@
 # Variable:
 #   STREAMDRIVE_TEAM_ID      the Apple team that must have signed the app
 # Repository setting: Settings > Actions > General > "Allow GitHub Actions to create and approve pull requests" must be
-# on for step 5 to open the pull request. Without it the branch is still pushed and the job fails with a link to open
-# the pull request by hand (a pull request a person opens runs CI as usual).
+# on for step 5 to open the pull request. Without it the branch is still pushed, CI still starts on it, and the run's
+# summary has the link that opens the pull request in one click (a pull request a person opens runs CI as usual).
 name: Offer
 
 on:
@@ -231,8 +231,10 @@ jobs:
           if [[ -n "$number" ]]; then
             echo "Pull request #$number now has the new commit."
           elif ! gh pr create --base main --head "$branch" --title "$subject" --body-file "$RUNNER_TEMP/pr.md"; then
-            echo "::error::Could not open the pull request (is \"Allow GitHub Actions to create and approve pull requests\" off?). Open it by hand: $repo/compare/main...$branch?expand=1"
-            exit 1
+            # The repository doesn't let Actions open pull requests: the branch is ready, a person opens it in one click.
+            link="$repo/compare/main...$branch?expand=1"
+            echo "::warning::Open the pull request: $link"
+            { echo "### Open the pull request"; echo; echo "[$subject]($link)"; echo; cat "$RUNNER_TEMP/pr.md"; } >> "$GITHUB_STEP_SUMMARY"
           fi
           gh workflow run ci.yml --ref "$branch"
           echo "Started CI on $branch."
