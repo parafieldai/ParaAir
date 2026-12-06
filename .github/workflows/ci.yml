@@ -1,4 +1,7 @@
 # ParaAir CI: every pull request (forks included) and every push to main. See docs/ci-cd.md.
+# offer.yml also starts it with workflow_dispatch on the site/offer-* branch it pushes: a pull request opened
+# with GITHUB_TOKEN starts no pull_request workflows, and the required checks match check runs on the head commit
+# by job name, whatever event started them.
 #
 # Security model
 # - Event is pull_request, never pull_request_target: a fork's code runs with a read-only
@@ -31,6 +34,7 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read

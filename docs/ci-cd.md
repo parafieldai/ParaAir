@@ -27,8 +27,10 @@ Status: committed on 2026-10-13. The first pull request is the first real run. S
           push to main touching site/** ──> pages.yml ──[production: reviewer]──> Worker "paraair-site"
           admin pushes tag v* (ruleset "release tags")
              └──> release.yml ──[release: reviewer]──> sign, notarize, staple ──> DRAFT GitHub Release
-                                                                       (operator publishes, then runs
-                                                                        scripts/update-site-release.py)
+          operator writes the notes and publishes the release
+             └──> offer.yml ──[release: reviewer]──> sign the feed, point the site at it ──> PR site/offer-<tag>
+                                                                       (+ ci.yml dispatched on that branch)
+          operator merges the PR ──> pages.yml ──[production: reviewer]──> live feed and download links
 ```
 
 ## Public repository CI (`.github/workflows/ci.yml`)
@@ -77,40 +79,63 @@ Dependabot's pull requests come from branches in this repository, not forks, so 
 
 - **No secrets in pull request CI.** `ci.yml` references none. Secrets live only in the `release` and `production` environments and are read only by jobs that passed the environment's required reviewer.
 - **Never `pull_request_target`.** Workflows triggered by `pull_request_target` run in the base repository's context with secrets and bypass the approval policy ([GitHub docs](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/enabling-features-for-your-repository/managing-github-actions-settings-for-a-repository)). No workflow here uses it, nor `workflow_run`.
-- **Read-only token.** The repository default is `read`, every workflow sets `permissions: contents: read`, and only the release job raises it to `contents: write` to create the draft release. Actions may not approve pull requests.
-- **Pinned actions.** Every `uses:` is a full commit SHA with the tag in a comment, resolved from the GitHub API on 2026-10-13. The repository requires SHA pinning (`sha_pinning_required`) and allows only GitHub-owned actions plus the explicit list the workflows use. Dependabot proposes updates weekly with a 7-day cooldown. All checkouts use `persist-credentials: false`.
+- **Read-only token.** The repository default is `read` and every workflow sets `permissions: contents: read`. The release job raises it to `contents: write` to create the draft release. The offer job raises it to `contents: write`, `pull-requests: write` and `actions: write` to push `site/offer-<tag>`, open its pull request and start CI on it. Both run only after the `release` reviewer approves. Actions may not approve pull requests; offer.yml needs Actions to be allowed to open them (see Known gaps).
+- **Pinned actions.** Every `uses:` is a full commit SHA with the tag in a comment, resolved from the GitHub API on 2026-10-13. The repository requires SHA pinning (`sha_pinning_required`) and allows only GitHub-owned actions plus the explicit list the workflows use. Dependabot proposes updates weekly with a 7-day cooldown. All checkouts use `persist-credentials: false`; offer.yml passes the token to its one `git push` as a header, as `actions/checkout` would.
 - **Pinned deploy tooling.** `pages.yml` installs Wrangler from `.github/deploy-tools/package-lock.json` with `npm ci --ignore-scripts`, so no unpinned package runs next to the Cloudflare token. The private repository deploys with its own locked `wrangler` devDependency.
 - **Environments.** `release` (tags `v*` only) and `production` (branch `main` only) require the operator's approval; self-review stays allowed because there is one maintainer. Deployment refs are custom policies naming `main` and `v*`, both protected by rulesets, rather than "protected branches only", which does not cover tags.
 - **Refs.** `main` needs a pull request, the five checks and linear history; no force push or deletion. `v*` tags can be created, moved or deleted only by repository admins, so only the operator can start a release.
 - **Repository security.** Secret scanning and push protection on; private vulnerability reporting on ([SECURITY.md](../SECURITY.md)).
-- **Release signing.** The Developer ID identity is imported into a temporary keychain with a random password, given a partition list so `codesign` needs no prompt, and deleted at the end of the job, with the `.p12`, profiles and notary key files.
+- **Release signing.** The Developer ID identity is imported into a temporary keychain with a random password, given a partition list so `codesign` needs no prompt, and deleted at the end of the job, with the `.p12`, profiles and notary key files. The Sparkle key is written to a file only the runner user can read, in the runner's temporary directory, for `sign_update --ed-key-file`, and deleted as soon as the feed is signed.
 
 ## Continuous delivery
 
 ### Mac app release (`.github/workflows/release.yml`)
 
-Trigger: pushing a `v*` tag, or **Run workflow** with **Use workflow from: Tags > vX.Y.Z** to rebuild an existing tag. The job waits for approval on the `release` environment.
+Trigger: pushing a `v*` tag, or **Run workflow** with **Use workflow from: Tags > vX.Y.Z** to rebuild an existing tag. The job waits for approval on the `release` environment. **Run workflow** is a dry run unless **publish** is ticked: everything is built, signed, notarized and stapled, and the four files become a workflow artifact (7 days) instead of touching the release. Tick **extension identity change** only to release an intended change of the file system extension's identity.
 
-Steps on `xcode-27`: tag format check (`vMAJOR.MINOR.PATCH[-PRERELEASE]`, prerelease tags make a prerelease), configuration check (fails listing every missing secret or variable), `build-juicefs.sh --test` from an empty cache, XcodeGen, temporary keychain, `build-app.sh` with the signing variables it already supports, a check that the app's `CFBundleShortVersionString` equals the tag's version, then:
+Steps on `xcode-27`: tag format check (`vMAJOR.MINOR.PATCH[-PRERELEASE]`, prerelease tags make a prerelease), configuration check (fails listing every missing secret or variable), `check-extension-identity.py` against the previous release tag, `build-juicefs.sh --test` from an empty cache, XcodeGen, temporary keychain, `build-app.sh` with the signing variables it already supports, a check that the app's `CFBundleShortVersionString` equals the tag's version, a check that the app, the extension, the `paraair` tool and `ParaAirVolumes` are universal (arm64 and x86_64, `lipo -archs`), then:
 
 1. zip the app, `notarytool submit --wait`, print the notary log on rejection, `stapler staple`, `stapler validate`, `spctl --assess`
 2. `ParaAir-<version>.zip` of the stapled app
 3. `ParaAir-<version>.dmg` (app plus an Applications link, UDZO), signed with the same identity, notarized, stapled, assessed
-4. `.sha256` for both, then a **draft** GitHub Release with all four files and the checksums in its notes. An existing draft gets its assets replaced; a published release is never touched.
+4. `.sha256` for both, then a **draft** GitHub Release with all four files and the checksums in its notes (or, in a dry run, the workflow artifact). An existing draft gets its assets replaced; a published release is never touched.
 
-This is the artifact layout of the hand-made `v0.1.0-alpha.1` release. After publishing the draft, run `python3 scripts/update-site-release.py --tag vX.Y.Z --asset dist/ParaAir-X.Y.Z.dmg` (with the downloaded DMG; it updates the download on `index.html` and `pricing.html`) and merge that change to deploy the site.
+This is the artifact layout of the hand-made `v0.1.0-alpha.1` release. Write the release notes in the draft, then publish it: that starts Offer.
 
 Signing variables passed to `build-app.sh`: `STREAMDRIVE_SIGN_IDENTITY` (SHA-1 of the imported identity), `STREAMDRIVE_TEAM_ID`, `STREAMDRIVE_APP_PROVISIONING_PROFILE`, `STREAMDRIVE_EXTENSION_PROVISIONING_PROFILE`, `STREAMDRIVE_CLI_PROVISIONING_PROFILE` (decoded to the runner's temp directory), `STREAMDRIVE_SIGNING_MODE=interactive`, `STREAMDRIVE_CLOUDFLARE_CLIENT_ID`, and `PARAAIR_CLOUD_BASE_URL` when set. `interactive` makes the script call `/usr/bin/codesign` directly; the default `noninteractive` mode re-launches each `codesign` in a new launchd Security session in the `gui/<uid>` domain, which has only been validated on the operator's Mac. The temporary keychain's partition list already prevents any prompt.
 
 The disk image is built by `scripts/make-dmg.sh` for both hand-made and CI releases: [dmgbuild](https://github.com/dmgbuild/dmgbuild) 1.6.7 lays out the app, an Applications link and the background from `scripts/dmg-background.swift` (a sage mid tone on which Finder's black or white icon labels both read at about 4.5:1; everything sits in the top 300 points because Finder on macOS 27 adds a toolbar band and a bottom bar).
+
+### Offer (`.github/workflows/offer.yml`)
+
+Puts a published release in the update feed and on the site. Trigger: publishing a GitHub Release (pre-releases too; alphas are offered), or **Run workflow** with **Use workflow from: Tags > vX.Y.Z** to offer it again. Windows-only tags (`-win-`) are skipped. The job waits for approval on the `release` environment, which holds `SPARKLE_ED_PRIVATE_KEY`.
+
+Steps on `macos-26` (no build, so no Xcode 27), on top of `main`:
+
+1. Checks that the release is published and has `ParaAir-<version>.zip`, `.dmg` and their `.sha256`, downloads them, checks the checksums, unzips the app and checks its signature (`codesign --verify --deep --strict`), its stapled ticket and that its team is `STREAMDRIVE_TEAM_ID`.
+2. Turns the release notes into the update window's notes with `scripts/release-notes-html.py`: the list under the "**New in ...**" line, or else every paragraph before the checksums. It refuses release.yml's draft text.
+3. `make-appcast.py --ed-key-file`, with the key in a temporary file deleted afterwards. Then the new entry must be first, and the zip's and the feed's EdDSA signatures must verify with `SUPublicEDKey` from the app (OpenSSL 3), the check the hand-made offers ran. A secret that is not that key's pair fails here, not on users' Macs.
+4. `update-site-release.py` points `site/index.html`, `site/pricing.html` and `site/get-started.html` at the release, Windows links too when the release has the Windows MSI and zip. Then `check-site.py` and `make-appcast.py --check`.
+5. Commits the four files as github-actions[bot] on `site/offer-<tag>`, pushes it (force: the workflow owns these branches, so a re-run replaces the branch) and opens the pull request "Offer ParaAir <version> on the site and in the update feed" into `main`, or reuses the open one.
+6. Starts `ci.yml` on that branch with `workflow_dispatch`. A pull request opened with `GITHUB_TOKEN` starts no `pull_request` workflows; the ruleset's required checks are check runs named `swift`, `native`, `app`, `contract` and `site` from GitHub Actions on the pull request's head commit, whatever event started them, so the dispatched run's checks count.
+
+The people in the loop, in order:
+
+1. Approve `release` for release.yml (tag push).
+2. Write the notes in the draft (a "**New in ...**" list) and publish it.
+3. Approve `release` for offer.yml.
+4. Read the pull request, especially the notes in `site/appcast.xml`, and merge it once the checks pass. To change the notes, edit the release and run Offer again from the tag; never edit `site/appcast.xml` by hand, which breaks the feed's signature.
+5. Approve `production` for pages.yml, which deploys and checks the live feed.
+
+By hand (the route before this workflow, still valid): from `main`, `python3 -I scripts/make-appcast.py --app <stapled app> --archive ParaAir-X.Y.Z.zip --tag vX.Y.Z --notes notes.html` (Keychain key) and `python3 scripts/update-site-release.py --tag vX.Y.Z --asset ParaAir-X.Y.Z.dmg [--windows-tag vX.Y.Z]`, then a pull request with the four files.
 
 ### In-app updates (Sparkle)
 
 From v0.1.0-alpha.2 the app updates itself with [Sparkle](https://sparkle-project.org) 2.10.0. `scripts/fetch-sparkle.sh` downloads that exact release and checks its SHA-256. `build-app.sh` links it, embeds it without its XPC services (they exist for sandboxed apps; ParaAir isn't sandboxed) and signs its `Autoupdate` tool, `Updater.app` and the framework with the app's identity before the app itself. Builds without `PARAAIR_RELEASE_TAG` never start the updater.
 
 - **Feed.** `https://paraair.parafield.ai/appcast.xml`, the file `site/appcast.xml`, deployed with the site. Builds up to alpha 6 have `https://paraair.pages.dev/appcast.xml` built in; that old Pages project (the owner's personal Cloudflare account) has to keep answering for them (see Site). Archives are the release zips on GitHub.
-- **Signatures.** Every archive and the feed itself are signed with one EdDSA key (`SURequireSignedFeed`, `SUVerifyUpdateBeforeExtraction`). The public key is `SUPublicEDKey` in `macOS/App/Info.plist`. The private key lives only in the release Mac's login Keychain under the Sparkle account `paraair`. Back it up with `generate_keys --account paraair -x <file>` into the password manager and delete the file. Losing it means no installed copy can ever accept another update.
-- **Publishing an update.** After the zip is notarized and stapled, run `python3 -I scripts/make-appcast.py --app <stapled app> --archive dist/ParaAir-<version>.zip --tag vX.Y.Z[-stage.N] --notes <notes.html>`. It reads the version and build from the app, signs the archive, puts the entry first, re-signs the feed and verifies it; `--check` validates a feed. Publish the GitHub Release first, then deploy the site with the new feed, so the feed never points at a missing archive. CI does not sign the feed yet: that needs the private key as a `release` secret (`sign_update --ed-key-file`).
+- **Signatures.** Every archive and the feed itself are signed with one EdDSA key (`SURequireSignedFeed`, `SUVerifyUpdateBeforeExtraction`). The public key is `SUPublicEDKey` in `macOS/App/Info.plist`. The private key is in the release Mac's login Keychain under the Sparkle account `paraair`; its `generate_keys --account paraair -x <file>` export is the `release` environment secret `SPARKLE_ED_PRIVATE_KEY` and belongs in the password manager too (delete the file afterwards). Losing it means no installed copy can ever accept another update.
+- **Publishing an update.** After the zip is notarized and stapled, run `python3 -I scripts/make-appcast.py --app <stapled app> --archive dist/ParaAir-<version>.zip --tag vX.Y.Z[-stage.N] --notes <notes.html>`. It reads the version and build from the app, signs the archive, puts the entry first, re-signs the feed and verifies it; `--check` validates a feed. `--ed-key-file <file>` signs with an exported key instead of the Keychain; Offer uses it. Publish the GitHub Release first, then deploy the site with the new feed, so the feed never points at a missing archive (Offer refuses a draft).
 - **Drives during an update.** The file system extension serving every mounted drive runs from the bundle an update replaces. So ParaAir ejects all its drives before installing: when Sparkle relaunches the app, and on any quit while an update is waiting to install on quit (`applicationShouldTerminate`). A newer copy opened from the disk image ejects them too, before it replaces the installed one. A drive with open files keeps the update waiting and says so (`UpdateGate`). Files waiting to upload stay on the Mac and upload once the drive reconnects.
 - **Reminders.** ParaAir is a menu bar app. When a scheduled check finds an update while ParaAir isn't in front, it shows a row in the menu bar panel and home window ("… is ready to install", **Install Update…**) instead of an alert behind other apps. This is Sparkle's gentle reminders (`SPUStandardUserDriverDelegate`). Sparkle still shows its own window when the check is user-initiated or ParaAir is in focus. Tested 2026-10-16 on build 21: a scheduled check (`SULastCheckTime` set to fall due 90 seconds after launch) found a newer test entry while ParaAir was in the background and showed the row, with no Sparkle window.
 - **Development identity.** Unsigned builds use `dev.streamdrive.app.dev`, with extension `.dev.filesystem`, CLI `.dev.cli` and volume type `streamdrive-dev`. Signed builds keep the release identifiers. See `ParaAirBundle.swift`, `build-app.sh` and `prepare-signing.py configure --development`. A development copy can no longer be taken for the installed app.
@@ -158,6 +183,7 @@ Set secrets with `gh`, reading from a file or pipe so values never appear in she
 | `NOTARY_API_KEY_P8_BASE64` | App Store Connect > Users and Access > Integrations > Team Keys: a key with Developer access, the `.p8` (downloadable once), base64 |
 | `NOTARY_API_KEY_ID` | that key's Key ID |
 | `NOTARY_API_ISSUER_ID` | the Issuer ID shown on the same page |
+| `SPARKLE_ED_PRIVATE_KEY` | on the release Mac, `generate_keys --account paraair -x <file>` (Sparkle 2.10.0, `.build/sparkle/2.10.0/bin`): the base64 EdDSA key whose public half is `SUPublicEDKey`. `gh secret set SPARKLE_ED_PRIVATE_KEY --env release -R parafieldai/ParaAir < <file>`, then delete the file. Read only by offer.yml |
 
 The three profiles are the ones `scripts/prepare-signing.py validate` already accepts locally: macOS, ProvisionsAllDevices, the signing certificate included, the `<team>.dev.streamdrive.credentials` Keychain group.
 
@@ -167,7 +193,7 @@ The three profiles are the ones `scripts/prepare-signing.py validate` already ac
 |---|---|
 | `STREAMDRIVE_TEAM_ID` | Apple team ID; the published v0.1.0-alpha.1 is signed by team `3LHSL95J9H` |
 | `STREAMDRIVE_CLOUDFLARE_CLIENT_ID` | the public Cloudflare OAuth client ID (from `cloudflare-oauth-client.json`); required for signed builds so R2 sign-in can renew |
-| `PARAAIR_CLOUD_BASE_URL` | optional; the `https://` origin of ParaAir Cloud once it is live. Leave unset until then |
+| `PARAAIR_CLOUD_BASE_URL` | `https://cloud.parafield.ai`, the ParaAir Cloud origin bundled into the app. Keep it set: the hand-built releases ship it |
 
 **parafieldai/ParaAir, environment `production`** (secrets)
 
@@ -186,7 +212,7 @@ Public repository:
 | Issues, pull requests | on; anyone may open pull requests; discussions untouched |
 | Merging | squash only, title from the PR title, body from the PR body; auto-merge off; head branches deleted on merge; "Update branch" offered |
 | Actions | enabled; selected actions only: GitHub-owned plus `actions/cache`, `actions/checkout`, `actions/setup-go`, `actions/setup-node`, `actions/upload-artifact`; full-SHA pinning required |
-| Workflow token | read-only by default; Actions cannot approve pull requests |
+| Workflow token | read-only by default; Actions cannot approve pull requests (nor open them, which offer.yml needs; see Known gaps) |
 | Fork PR approval | `PUT /repos/{owner}/{repo}/actions/permissions/fork-pr-contributor-approval` with `approval_policy: all_external_contributors` (enum verified against GitHub's REST OpenAPI description on 2026-10-13: `first_time_contributors_new_to_github`, `first_time_contributors`, `all_external_contributors`) |
 | Security | private vulnerability reporting, secret scanning, push protection |
 | Ruleset `main` | default branch; pull request required (0 approvals, threads resolved, squash only); required checks `swift`, `native`, `app`, `contract`, `site` from the GitHub Actions app (id 15368); linear history; no force push or deletion; repository admin bypass |
@@ -203,7 +229,10 @@ Why squash only: an outside contributor's branch history (fixups, merges from `m
 
 - **First runs.** The first pull request will show runner-specific problems: tests that touch the login Keychain, offscreen AppKit rendering and the FSKit harnesses on a hosted VM, real wall times, and whether `PARAAIR_CI_MIN_FREE_GIB=8` leaves enough room.
 - **Preview image.** `xcode-27` is a public preview and may queue or change. The `app` check is required; the admin bypass is the escape hatch.
-- **Release signing in CI is unproven.** `build-app.sh` and `prepare-signing.py` are reused unchanged, but the temporary-keychain route with `STREAMDRIVE_SIGNING_MODE=interactive`, the notarization, the DMG and stapling are this workflow's own steps; `build-app.sh` does not notarize or package. The v0.1.0-alpha.1 release was produced by hand on the operator's Mac.
+- **Release signing in CI is unproven.** `build-app.sh` and `prepare-signing.py` are reused unchanged, but the temporary-keychain route with `STREAMDRIVE_SIGNING_MODE=interactive`, the notarization, the DMG and stapling are this workflow's own steps; `build-app.sh` does not notarize or package. Every release up to alpha 20 was produced by hand on the operator's Mac (`.runtime/release-by-hand.sh`, not in git). A dry run (**Run workflow** from a tag, **publish** unticked) proves the route without touching a release.
+- **Offer is unproven.** It has not run. GitHub takes the workflow file from the tagged commit, so it works from the first tag made after it merged; earlier releases are offered by hand.
+- **Opening the offer pull request needs a setting.** GitHub lets `GITHUB_TOKEN` open pull requests only with "Allow GitHub Actions to create and approve pull requests" on (Settings > Actions > General; `can_approve_pull_request_reviews` in the API, one switch for both). `scripts/github-settings.sh` sets it off. Until the owner turns it on there and applies it, Offer pushes `site/offer-<tag>`, starts CI on it, and puts the link that opens the pull request in one click in the run's summary (the run still succeeds); a pull request a person opens runs CI as usual too. With zero required approvals, turning it on lets Actions open pull requests but gives no way around the required checks.
+- **Required checks from a dispatched run.** Matching by check name on the head commit is how GitHub evaluates required checks, but it has not been seen on a real offer pull request yet. If the checks do not show, close and reopen the pull request: that starts CI as a `pull_request` run.
 - **Versioning.** Tags drive the version: `release.yml` passes `PARAAIR_VERSION` (the tag's numbers), `PARAAIR_RELEASE_TAG` and `PARAAIR_BUILD` (the commit count, so it only increases) to `build-app.sh`, which defaults to 0.1.0 (1) for local builds.
 - **Architecture.** From alpha 20 builds are universal (arm64 and x86_64). `build-juicefs.sh` builds the Go library for both GOARCHes, with `MACOSX_DEPLOYMENT_TARGET=15.6`, and lipos them; `build-app.sh` builds the app, extension, CLI and helpers for exactly the slices the library carries. With `--test`, the x86_64 slice's Go tests run under Rosetta. Intel Macs had not been tested on real hardware when this shipped.
 - **`swift build --build-system native`** prints a deprecation warning on Swift 6.4. CI uses it because the project's tests and notes do.
