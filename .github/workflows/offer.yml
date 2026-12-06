@@ -1,0 +1,238 @@
+# Offer a published ParaAir Mac release on the site and in the update feed (CD). See docs/ci-cd.md, "Offer".
+#
+# Trigger: publishing a GitHub Release for a v* tag (pre-releases too: alphas are offered), or "Run workflow" with
+# "Use workflow from: Tags > vX.Y.Z" to offer it again, for example after editing its notes. The job waits for a
+# required reviewer on the "release" environment before it starts and before the Sparkle key is read.
+#
+# What it does, on top of main:
+#   1. downloads the release's ParaAir-<version>.zip and .dmg, checks them against their .sha256 files, and checks the
+#      app's signature, its stapled notarization ticket and its team
+#   2. turns the release notes into the update window's notes (scripts/release-notes-html.py)
+#   3. adds the release to site/appcast.xml and signs the zip and the feed (scripts/make-appcast.py --ed-key-file),
+#      then checks both signatures against SUPublicEDKey in the app
+#   4. points the site's download links at the release (scripts/update-site-release.py; Windows too when the release
+#      carries the Windows files)
+#   5. commits the four site files on site/offer-<tag>, pushes it and opens a pull request into main. A pull request
+#      opened with GITHUB_TOKEN starts no pull_request workflows, so it then starts ci.yml on that branch: the
+#      required checks match its check runs on the head commit.
+# Merging the pull request deploys the site through pages.yml, after the "production" approval.
+#
+# Secret (environment secret of "release"):
+#   SPARKLE_ED_PRIVATE_KEY   the base64 EdDSA key that `generate_keys --account paraair -x <file>` writes; its public
+#                            half is SUPublicEDKey in macOS/App/Info.plist
+# Variable:
+#   STREAMDRIVE_TEAM_ID      the Apple team that must have signed the app
+# Repository setting: Settings > Actions > General > "Allow GitHub Actions to create and approve pull requests" must be
+# on for step 5 to open the pull request. Without it the branch is still pushed and the job fails with a link to open
+# the pull request by hand (a pull request a person opens runs CI as usual).
+name: Offer
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: offer-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+  HOMEBREW_NO_INSTALL_CLEANUP: "1"
+  HOMEBREW_NO_ANALYTICS: "1"
+
+jobs:
+  offer:
+    name: offer
+    # Windows-only tags carry no Mac files.
+    if: ${{ !contains(github.ref_name, '-win-') }}
+    # sign_update is a macOS tool; this job builds nothing, so it needs no Xcode 27.
+    runs-on: macos-26
+    timeout-minutes: 30
+    environment: release
+    permissions:
+      contents: write # push the site/offer-<tag> branch
+      pull-requests: write # open its pull request
+      actions: write # start ci.yml on that branch
+    steps:
+      - name: Check the tag and the release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          REF: ${{ github.ref }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if [[ "$REF" != refs/tags/v* ]]; then
+            echo "::error::Run this workflow from a v* tag (Use workflow from > Tags), not $REF."
+            exit 1
+          fi
+          # The tags the update feed takes (scripts/make-appcast.py).
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-(alpha|beta|rc)\.[0-9]+)?$ ]]; then
+            echo "::error::Tag $TAG is not vMAJOR.MINOR.PATCH[-alpha.N|-beta.N|-rc.N]."
+            exit 1
+          fi
+          release="$(gh release view "$TAG" --json isDraft,assets)"
+          if [[ "$(jq -r .isDraft <<<"$release")" != false ]]; then
+            echo "::error::Release $TAG is still a draft. Publish it first: the feed must never point at an archive nobody can download."
+            exit 1
+          fi
+          name="ParaAir-${TAG#v}"
+          assets="$(jq -r '.assets[].name' <<<"$release")"
+          for file in "$name.zip" "$name.zip.sha256" "$name.dmg" "$name.dmg.sha256"; do
+            if ! grep -qxF "$file" <<<"$assets"; then
+              echo "::error::Release $TAG has no $file (release.yml uploads it)."
+              exit 1
+            fi
+          done
+          windows=false
+          if grep -qxF "$name-windows-x64.msi" <<<"$assets" && grep -qxF "$name-windows-x64.zip" <<<"$assets"; then
+            windows=true
+          fi
+          {
+            echo "name=$name"
+            echo "windows=$windows"
+            echo "title=ParaAir $(sed -E 's/^v//; s/-(alpha|beta)\./ \1 /; s/-rc\./ release candidate /' <<<"$TAG")"
+          } >> "$GITHUB_OUTPUT"
+      # The feed and the pages change on top of main, which may be ahead of the tag.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Download the release's Mac files and check them
+        id: files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          NAME: ${{ steps.release.outputs.name }}
+          TEAM_ID: ${{ vars.STREAMDRIVE_TEAM_ID }}
+        run: |
+          dir="$RUNNER_TEMP/release"
+          mkdir -p "$dir/unzipped"
+          gh release download "$TAG" --dir "$dir" \
+            --pattern "$NAME.zip" --pattern "$NAME.zip.sha256" --pattern "$NAME.dmg" --pattern "$NAME.dmg.sha256"
+          (cd "$dir" && shasum -a 256 -c "$NAME.zip.sha256" && shasum -a 256 -c "$NAME.dmg.sha256")
+          /usr/bin/ditto -x -k "$dir/$NAME.zip" "$dir/unzipped"
+          app="$dir/unzipped/ParaAir.app"
+          /usr/bin/codesign --verify --deep --strict --verbose=2 "$app"
+          xcrun stapler validate "$app"
+          team="$(/usr/bin/codesign -dv "$app" 2>&1 | sed -n 's/^TeamIdentifier=//p')"
+          if [[ -z "$TEAM_ID" || "$team" != "$TEAM_ID" ]]; then
+            echo "::error::The app is signed by team '$team', not the variable STREAMDRIVE_TEAM_ID ('$TEAM_ID')."
+            exit 1
+          fi
+          {
+            echo "app=$app"
+            echo "zip=$dir/$NAME.zip"
+            echo "dmg=$dir/$NAME.dmg"
+          } >> "$GITHUB_OUTPUT"
+      - name: Write the update window's notes from the release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release view "$TAG" --json body --jq .body > "$RUNNER_TEMP/notes.md"
+          python3 -I scripts/release-notes-html.py < "$RUNNER_TEMP/notes.md" > "$RUNNER_TEMP/notes.html"
+          if grep -q "Draft: write the notes" "$RUNNER_TEMP/notes.html"; then
+            echo "::error::Release $TAG still has release.yml's draft text. Write its notes (a \"**New in ...**\" list), then run this workflow again from the tag."
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/notes.html"
+      - name: Add the release to the update feed and sign it
+        env:
+          SPARKLE_ED_PRIVATE_KEY: ${{ secrets.SPARKLE_ED_PRIVATE_KEY }}
+          TAG: ${{ github.ref_name }}
+          APP: ${{ steps.files.outputs.app }}
+          ZIP: ${{ steps.files.outputs.zip }}
+        run: |
+          if [[ -z "$SPARKLE_ED_PRIVATE_KEY" ]]; then
+            echo "::error::Set SPARKLE_ED_PRIVATE_KEY as a secret of the release environment (docs/ci-cd.md, Secrets and variables)."
+            exit 1
+          fi
+          key="$RUNNER_TEMP/sparkle-ed-key"
+          trap 'rm -f "$key"' EXIT
+          (umask 077; printf '%s' "$SPARKLE_ED_PRIVATE_KEY" > "$key")
+          python3 -I scripts/make-appcast.py --app "$APP" --archive "$ZIP" --tag "$TAG" \
+            --notes "$RUNNER_TEMP/notes.html" --ed-key-file "$key"
+          rm -f "$key"
+      # The check the hand-made offers ran: the new entry is first, and the zip's and the feed's signatures verify
+      # with SUPublicEDKey in the app. A secret that is not that key's pair fails here instead of on users' Macs.
+      - name: Check the signatures against the app's public key
+        env:
+          APP: ${{ steps.files.outputs.app }}
+          ZIP: ${{ steps.files.outputs.zip }}
+        run: |
+          openssl=/opt/homebrew/opt/openssl@3/bin/openssl # macOS's own LibreSSL cannot verify Ed25519
+          [[ -x "$openssl" ]] || brew install openssl@3
+          work="$RUNNER_TEMP/verify"
+          mkdir -p "$work"
+          info="$APP/Contents/Info.plist"
+          build="$(/usr/bin/plutil -extract CFBundleVersion raw -o - "$info")"
+          # SubjectPublicKeyInfo of an Ed25519 key: a fixed 12-byte DER prefix, then the 32-byte key.
+          { printf '\x30\x2a\x30\x05\x06\x03\x2b\x65\x70\x03\x21\x00'; /usr/bin/plutil -extract SUPublicEDKey raw -o - "$info" | base64 --decode; } > "$work/public.der"
+          verify() {
+            base64 --decode <<<"$2" > "$work/signature"
+            "$openssl" pkeyutl -verify -pubin -keyform DER -inkey "$work/public.der" -rawin -in "$1" -sigfile "$work/signature"
+          }
+          newest="$(grep -m1 -o '<sparkle:version>[0-9]*</sparkle:version>' site/appcast.xml)"
+          if [[ "$newest" != "<sparkle:version>$build</sparkle:version>" ]]; then
+            echo "::error::The feed's first entry is $newest, not build $build."
+            exit 1
+          fi
+          verify "$ZIP" "$(grep -m1 -o 'sparkle:edSignature="[^"]*"' site/appcast.xml | cut -d'"' -f2)"
+          # sign_update signs the feed's first <length> bytes and appends the signature as a comment.
+          head -c "$(sed -n 's/^length: //p' site/appcast.xml)" site/appcast.xml > "$work/feed"
+          verify "$work/feed" "$(sed -n 's/^edSignature: //p' site/appcast.xml)"
+      - name: Point the site's download links at the release
+        env:
+          TAG: ${{ github.ref_name }}
+          DMG: ${{ steps.files.outputs.dmg }}
+          WINDOWS: ${{ steps.release.outputs.windows }}
+        run: |
+          args=(--tag "$TAG" --asset "$DMG")
+          if [[ "$WINDOWS" == true ]]; then args+=(--windows-tag "$TAG"); fi
+          python3 -I scripts/update-site-release.py "${args[@]}"
+          python3 -I scripts/check-site.py site
+          python3 -I scripts/make-appcast.py --check
+      - name: Push site/offer-<tag>, open the pull request and start CI on it
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          TITLE: ${{ steps.release.outputs.title }}
+          APP: ${{ steps.files.outputs.app }}
+        run: |
+          branch="site/offer-$TAG"
+          subject="Offer $TITLE on the site and in the update feed"
+          build="$(/usr/bin/plutil -extract CFBundleVersion raw -o - "$APP/Contents/Info.plist")"
+          git switch -c "$branch"
+          git add site/appcast.xml site/index.html site/pricing.html site/get-started.html
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -m "$subject"
+          # The checkout keeps no credentials; pass the token for this push only, as actions/checkout would.
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          echo "::add-mask::$auth"
+          # This workflow owns site/offer-* branches: running it again for the same tag replaces the branch.
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" push --force origin "HEAD:refs/heads/$branch"
+          repo="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          cat > "$RUNNER_TEMP/pr.md" <<EOF
+          The release [$TAG]($repo/releases/tag/$TAG) is published (build $build). This adds it to the signed update feed (\`site/appcast.xml\`; the EdDSA signatures of the zip and of the feed checked against \`SUPublicEDKey\` in the app) and points the download links on the site at it.
+
+          Before merging, read the update window's notes in \`site/appcast.xml\`: they come from the release notes. To change them, edit the release and run Offer again from the tag, which replaces this branch. Editing \`site/appcast.xml\` by hand breaks the feed's signature.
+
+          Opened by [the Offer workflow]($repo/actions/runs/$GITHUB_RUN_ID). The required checks come from a CI run started on this branch, because a pull request opened with \`GITHUB_TOKEN\` starts no \`pull_request\` workflows. Merging deploys the site after the \`production\` approval.
+          EOF
+          number="$(gh pr list --head "$branch" --base main --state open --json number --jq '.[0].number // empty')"
+          if [[ -n "$number" ]]; then
+            echo "Pull request #$number now has the new commit."
+          elif ! gh pr create --base main --head "$branch" --title "$subject" --body-file "$RUNNER_TEMP/pr.md"; then
+            echo "::error::Could not open the pull request (is \"Allow GitHub Actions to create and approve pull requests\" off?). Open it by hand: $repo/compare/main...$branch?expand=1"
+            exit 1
+          fi
+          gh workflow run ci.yml --ref "$branch"
+          echo "Started CI on $branch."

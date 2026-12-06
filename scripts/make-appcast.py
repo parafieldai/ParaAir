@@ -2,13 +2,15 @@
 """Add a release to the Sparkle update feed (site/appcast.xml) and sign the feed.
 
   python3 -I scripts/make-appcast.py --app dist/ParaAir.app --archive dist/ParaAir-0.1.0-alpha.2.zip \
-      --tag v0.1.0-alpha.2 --notes notes.html [--feed site/appcast.xml] [--url URL]
+      --tag v0.1.0-alpha.2 --notes notes.html [--feed site/appcast.xml] [--url URL] [--ed-key-file KEY]
 
 The version, build and minimum macOS come from the app's Info.plist, and its ParaAirReleaseTag
 must equal --tag. The archive is the zip of that same signed, notarized and stapled app.
 sign_update signs the archive and then the whole feed with the EdDSA key in this Mac's
-Keychain (account "paraair"); the app requires both (SURequireSignedFeed). Re-running for the
-same build replaces its entry, so the script is idempotent. --check only validates a feed.
+Keychain (account "paraair"), or with the key in --ed-key-file (the base64 key that
+`generate_keys -x` writes; CI uses this); the app requires both (SURequireSignedFeed).
+Re-running for the same build replaces its entry, so the script is idempotent. --check only
+validates a feed.
 """
 import argparse
 import email.utils
@@ -104,6 +106,8 @@ def main():
     parser.add_argument("--notes", help="HTML file with the release notes shown in the update window")
     parser.add_argument("--url", help="archive URL (default: the GitHub release asset for --tag)")
     parser.add_argument("--allow-http-url", action="store_true", help="local update tests only; never for the published feed")
+    parser.add_argument("--ed-key-file",
+                        help=f"file with the base64 EdDSA private key (default: this Mac's Keychain, account {ACCOUNT!r})")
     arguments = parser.parse_args()
     feed = pathlib.Path(arguments.feed)
 
@@ -123,9 +127,12 @@ def main():
     url = arguments.url or f"https://github.com/parafieldai/ParaAir/releases/download/{arguments.tag}/{archive.name}"
     if not url.startswith("https://") and not arguments.allow_http_url:
         parser.error("--url must be HTTPS")
+    if arguments.ed_key_file and not pathlib.Path(arguments.ed_key_file).is_file():
+        parser.error(f"no such key file: {arguments.ed_key_file}")
+    key = ["--ed-key-file", arguments.ed_key_file] if arguments.ed_key_file else ["--account", ACCOUNT]
 
     tool = sign_update()
-    signature = subprocess.run([str(tool), "--account", ACCOUNT, "-p", str(archive)],
+    signature = subprocess.run([str(tool), *key, "-p", str(archive)],
                                capture_output=True, text=True, check=True).stdout.strip()
     if not re.fullmatch(r"[A-Za-z0-9+/]{86}==", signature):
         sys.exit("sign_update did not return an EdDSA signature")
@@ -145,8 +152,8 @@ def main():
     if not arguments.allow_http_url:
         check(text)
     feed.write_text(text)
-    subprocess.run([str(tool), "--account", ACCOUNT, str(feed)], capture_output=True, text=True, check=True)
-    verified = subprocess.run([str(tool), "--account", ACCOUNT, "--verify", str(feed)], capture_output=True, text=True)
+    subprocess.run([str(tool), *key, str(feed)], capture_output=True, text=True, check=True)
+    verified = subprocess.run([str(tool), *key, "--verify", str(feed)], capture_output=True, text=True)
     if verified.returncode:
         sys.exit("the signed feed failed verification: " + (verified.stderr or verified.stdout).strip())
     print(f"appcast: {title(info['CFBundleShortVersionString'], arguments.tag)} (build {build}) added to {feed} and signed")
