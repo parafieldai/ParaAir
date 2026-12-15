@@ -4,11 +4,13 @@
 // dataset paraair_site that site-worker/index.js writes (docs/ci-cd.md, "Site counters"), through the Analytics
 // Engine SQL API. Plain Node 18+, no dependencies.
 //
-//   CF_ANALYTICS_TOKEN=... node scripts/site-metrics.mjs [days]
+//   node scripts/site-metrics.mjs [days]
 //
-// CF_ANALYTICS_TOKEN: a Cloudflare API token with Account > Account Analytics > Read on Parafield's account. It is
-// sent only to api.cloudflare.com and never printed. CLOUDFLARE_ACCOUNT_ID defaults to the account_id in
+// The token: CF_ANALYTICS_TOKEN if set (a Cloudflare API token with Account > Account Analytics > Read on Parafield's
+// account), else Wrangler's own sign-in (`wrangler auth token`; `wrangler login` with an account that can see
+// Parafield's). It is sent only to api.cloudflare.com and never printed. CLOUDFLARE_ACCOUNT_ID defaults to the account_id in
 // site.wrangler.jsonc. Data is kept for three months, so days is 1 to 90.
+import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -22,11 +24,26 @@ if (!Number.isInteger(days) || days < 1 || days > 90) {
   process.exit(2);
 }
 
-const token = process.env.CF_ANALYTICS_TOKEN ?? "";
+/// Wrangler's OAuth token from `wrangler auth token` (the last line of its output), or "" when Wrangler is missing or
+/// signed out. Uses the wrangler on PATH, else npx with the pinned version.
+function wranglerToken() {
+  for (const [command, args] of [["wrangler", ["auth", "token"]], ["npx", ["--yes", "wrangler@4.173.1", "auth", "token"]]]) {
+    try {
+      const out = execFileSync(command, args, { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 60_000 });
+      const line = out.trim().split("\n").pop()?.trim() ?? "";
+      if (/^[A-Za-z0-9._-]{20,}$/.test(line)) return line;
+    } catch {
+      // try the next way, then give up
+    }
+  }
+  return "";
+}
+
+const token = process.env.CF_ANALYTICS_TOKEN || wranglerToken();
 if (!token) {
   console.error(
     [
-      "CF_ANALYTICS_TOKEN is not set.",
+      "No token: CF_ANALYTICS_TOKEN is not set and `wrangler auth token` gave none (run `wrangler login`), or:",
       "Create a token at https://dash.cloudflare.com/profile/api-tokens > Create Token > Create Custom Token:",
       "  Permissions: Account | Account Analytics | Read",
       "  Account Resources: Include | Parafield's account (the account_id in site.wrangler.jsonc)",
