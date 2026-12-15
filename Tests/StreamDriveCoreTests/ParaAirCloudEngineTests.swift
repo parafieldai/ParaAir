@@ -365,8 +365,12 @@ final class ParaAirCloudEngineTests: XCTestCase {
     /// Requests ParaAir Cloud gets per namespace operation as FSKit makes it (a lookup of the name, then the operation;
     /// a rename and a removal look their item up again), 20 of each in a folder made here, like
     /// research/flashdrive-vs-paraair's meta_bench.py through a mount. Printed as NSBENCH for before/after comparisons.
+    /// The change feed is marked live, as the app's follower keeps it on a mounted drive: otherwise a recorded absence
+    /// holds only unfollowedAbsenceLifetime (2 s), and on a slow runner the rename phase's lookups outlast it and ask the
+    /// service, so the count would measure the runner's speed instead of the protocol.
     func testNamespaceOperationsAskTheServiceOnce() throws {
         let engine = try open()
+        try engine.noteChangeFeedLive(for: 600)
         let routes = ["GET /v1/drives/{d}/stat", "GET /v1/drives/{d}/list", "POST /v1/drives/{d}/mkdir", "POST /v1/drives/{d}/move",
                       "POST /v1/drives/{d}/remove", "POST /v1/drives/{d}/uploads", "POST /v1/drives/{d}/uploads/{u}/commit",
                       "PUT /v1/drives/{d}/chunks/{sha}", "POST /v1/drives/{d}/transactions/{tx}/fence"]
