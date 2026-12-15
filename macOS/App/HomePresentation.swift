@@ -17,6 +17,8 @@ struct HomeInputs: Equatable {
     var extensionStillOff = false
     /// The extension was on before on this Mac and is off now: macOS switched it off, typically when ParaAir was replaced.
     var extensionTurnedOff = false
+    /// The switch was found off right after ParaAir updated: macOS turns it off when ParaAir updates.
+    var extensionOffAfterUpdate = false
     /// Other copies of ParaAir on this Mac that LaunchServices knows about (OtherAppCopies.present).
     var otherCopies: [String] = []
     var mounted = false
@@ -31,6 +33,8 @@ struct HomeInputs: Equatable {
     var mountFailed = false
     /// macOS 26: the drive waits for ParaAir's /Volumes helper to be allowed in Login Items & Extensions.
     var needsVolumesApproval = false
+    /// macOS 26: another folder's drive waits for the /Volumes helper (its name), while the selected one doesn't.
+    var volumesApprovalOther: String?
     /// The drive `mountMessage` is about, recorded when the message was written; nil when it is about no single drive
     /// (System Settings didn't open). Named before the message while drives are listed.
     var mountMessageDrive: String?
@@ -193,6 +197,9 @@ struct HomePresentation: Equatable {
     var showsSwitchPicture = false
 
     static let volumesApprovalTitle = "Allow ParaAir in Login Items"
+    static let offAfterUpdateTitle = "Turn ParaAir back on after the update"
+    static let offAfterUpdateDetail = "macOS turns \(ExtensionSetupGuidance.switchName) off when ParaAir updates. One click turns it "
+        + "back on: Open System Settings goes straight to the File System Extensions list, as pictured. Your drive connects by itself once it’s on."
     static func volumesApprovalDetail(_ drive: String) -> String {
         "To open \(drive) in Finder on this version of macOS, ParaAir needs your OK once. In Login Items & Extensions, turn on ParaAir under App Background Activity. ParaAir uses it only to make the drive’s folder in /Volumes."
     }
@@ -269,7 +276,7 @@ struct HomePresentation: Equatable {
                            primary: .init(action: .openSystemSettings, title: "Open System Settings", busy: input.checkingExtension))
         } else if !input.mounted && !input.mounting && extensionOff {
             result = .init(status: extensionStatus(input.extensionState, stillOff: input.extensionStillOff,
-                                                   turnedOff: input.extensionTurnedOff),
+                                                   turnedOff: input.extensionTurnedOff, afterUpdate: input.extensionOffAfterUpdate),
                            primary: .init(action: .openSystemSettings, title: "Open System Settings"),
                            offersCheckAgain: true)
             result.showsSwitchPicture = input.extensionState == .disabled
@@ -336,7 +343,7 @@ struct HomePresentation: Equatable {
                                          detail: "Looking for ParaAir’s file system extension.", tone: .working),
                            primary: .init(action: .openSystemSettings, title: "Open System Settings", enabled: false, busy: true))
         } else if input.extensionState != .enabled {
-            result = .init(status: extensionStatus(input.extensionState, stillOff: false, turnedOff: false),
+            result = .init(status: extensionStatus(input.extensionState, stillOff: false, turnedOff: false, afterUpdate: false),
                            primary: .init(action: .openSystemSettings, title: "Open System Settings"),
                            offersCheckAgain: true)
         } else if input.storageKind == .paraairCloud, let cloud = input.cloudUsage,
@@ -413,7 +420,7 @@ struct HomePresentation: Equatable {
                            primary: .init(action: .openSystemSettings, title: "Open System Settings", busy: input.checkingExtension))
         } else if !anyMounted && extensionOff {
             result = .init(status: extensionStatus(input.extensionState, stillOff: input.extensionStillOff,
-                                                   turnedOff: input.extensionTurnedOff),
+                                                   turnedOff: input.extensionTurnedOff, afterUpdate: input.extensionOffAfterUpdate),
                            primary: .init(action: .openSystemSettings, title: "Open System Settings"),
                            offersCheckAgain: true)
             result.showsSwitchPicture = input.extensionState == .disabled
@@ -436,6 +443,11 @@ struct HomePresentation: Equatable {
         }
         if input.needsVolumesApproval, input.extensionState == .enabled, !input.mounted, let name = input.driveName {
             result.notices.insert(.init(id: "selected-needs-volumes-approval", text: "\(name): " + Self.volumesApprovalDetail(name),
+                                        tone: .attention, action: .openLoginItems, actionTitle: "Open Login Items…"), at: 0)
+        }
+        // Another folder's drive waits for the /Volumes helper (a login mount, or a mount the paraair CLI asked for).
+        if !(input.needsVolumesApproval && !input.mounted), input.extensionState == .enabled, let name = input.volumesApprovalOther {
+            result.notices.insert(.init(id: "other-needs-volumes-approval", text: "\(name): " + Self.volumesApprovalDetail(name),
                                         tone: .attention, action: .openLoginItems, actionTitle: "Open Login Items…"), at: 0)
         }
         // The selected drive's mount failed with the switch reading on: the list keeps every drive's own action, and
@@ -623,8 +635,11 @@ struct HomePresentation: Equatable {
 
     /// `stillOff`: the person went to System Settings from here and came back with the switch off. The usual cause on
     /// macOS 27.2 is the switch under ParaAir Extensions (FSKit Modules), which flips back (ExtensionSetupGuidance).
-    private static func extensionStatus(_ state: FinderExtensionState, stillOff: Bool, turnedOff: Bool) -> Status {
+    /// `afterUpdate`: the switch was on before and is off right after ParaAir updated, which macOS does on update.
+    private static func extensionStatus(_ state: FinderExtensionState, stillOff: Bool, turnedOff: Bool, afterUpdate: Bool) -> Status {
         switch state {
+        case .disabled where turnedOff && afterUpdate && !stillOff:
+            return .init(title: Self.offAfterUpdateTitle, detail: Self.offAfterUpdateDetail, tone: .attention)
         case .disabled where turnedOff && !stillOff:
             return .init(title: "ParaAir’s switch is off again",
                          detail: "macOS can switch it off when ParaAir is replaced. Switch on \(ExtensionSetupGuidance.switchName) "

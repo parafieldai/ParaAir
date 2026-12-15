@@ -80,7 +80,7 @@ enum StandInMount {
 
         guard let dev = attachedDevice else {
             detachMatchingDevices(canonicalImagePath: canonicalImagePath, deadline: overallDeadline)
-            throw DriveError(EIO, "macOS could not mount the drive. Turn on ParaAir file system in System Settings → General → Login Items & Extensions → File System Extensions, then try again.")
+            throw DriveError(EIO, "macOS could not mount the drive. Turn on \(ExtensionSetupGuidance.switchName) in \(ExtensionSetupGuidance.location), then try again.")
         }
 
         while Date() < operationDeadline {
@@ -100,7 +100,7 @@ enum StandInMount {
             timeout: min(cleanupRemaining(), 5)
         )
         detachMatchingDevices(canonicalImagePath: canonicalImagePath, deadline: overallDeadline, excluding: dev)
-        throw DriveError(ETIMEDOUT, "macOS did not mount the ParaAir drive in time. Check that ParaAir file system is turned on in System Settings → General → Login Items & Extensions → File System Extensions.")
+        throw DriveError(ETIMEDOUT, "macOS did not mount the ParaAir drive in time. Check that \(ExtensionSetupGuidance.switchName) is switched on in \(ExtensionSetupGuidance.location).")
         #else
         _ = stateRoot; _ = profile; _ = timeout; _ = fromAppHelper
         throw DriveError(ENOTSUP, "Stand-in block-device mounting is only supported on macOS 15.6–15.8")

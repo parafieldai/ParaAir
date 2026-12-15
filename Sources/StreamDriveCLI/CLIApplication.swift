@@ -494,7 +494,13 @@ final class CLIApplication {
             guard ProcessInfo.processInfo.isOperatingSystemAtLeast(StandInDiskConfig.minimumMacOS15) else {
                 throw DriveError(ENOTSUP, "This Finder filesystem extension requires macOS 15.6 or later")
             }
-            if StandInDiskConfig.isMacOS15StandInPlatform {
+            if system.isMacOS15StandInPlatform() {
+                // Attaching the stand-in disk does nothing useful while the switch is off: macOS only shows an
+                // unreadable disk. Say where the switch is instead, as the app does.
+                let appID = (try? installedApp())?.bundleID
+                guard system.extensionEnabledInSettings(ParaAirBundle.filesystemIdentifier(forApp: appID ?? ParaAirBundle.releaseApp)) else {
+                    throw CLIOutcomeError(outcome: .extensionDisabled, message: ExtensionSetupGuidance.turnOn)
+                }
                 let point = try StandInMount.mount(
                     stateRoot: stateRoot,
                     profile: profile,

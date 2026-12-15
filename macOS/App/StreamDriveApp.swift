@@ -54,7 +54,9 @@ struct StreamDriveApp: App {
             MenuBarPanel(input: model.homeInputs(), details: model.homeDetails(),
                          connectAutomatically: $model.mountOnLaunch,
                          actions: model.homeActions(openWindow: openWindow), loginItem: model.loginItem)
-                .onAppear { model.reload() }
+                // Opening the panel is coming to ParaAir: it reads what may have changed in System Settings, joined with
+                // the activation that usually comes with it (MenuModel.handleActivation).
+                .onAppear { model.reload(); model.handleActivation(trigger: "panel") }
         } label: {
             Image(nsImage: BrandMenuIcon.image).renderingMode(.template)
                 .accessibilityLabel("ParaAir")
@@ -106,8 +108,27 @@ final class MenuModel: ObservableObject {
     @Published private(set) var driveNotices: DriveNotices?
     private var observations = Set<AnyCancellable>()
     private var cloudObservation: AnyCancellable?
-    /// Quick extension re-checks spent on the current pending continuation.
-    private var stalePendingChecks = 0
+    /// When permissions are checked again: by events (FSKit's enabled list changing, ParaAir coming to the front, the
+    /// Mac waking), with a timed safety check only while something waits on one (PermissionCheckSchedule).
+    private var permissionSchedule = PermissionCheckSchedule()
+    /// The safety check (or a quick retry after an unsettled answer) while something waits; nil while nothing does.
+    private var permissionTimer: Task<Void, Never>?
+    /// Watches FSKit's enabled list while something waits on the switch; nil otherwise.
+    private var settingsWatcher: DirectoryChangeWatcher?
+    /// The extension check running now, which every other caller joins, and a trigger asking for one more pass after it
+    /// because System Settings may have changed after it read FSKit.
+    private var extensionCheck: Task<Void, Never>?
+    private var extensionRecheck: String?
+    /// macOS 15: pluginkit's listing, reused while only the switch can have changed (MacOS15DiscoveryCache).
+    private var discoveryCache = MacOS15DiscoveryCache()
+    /// This launch runs a build this Mac hadn't registered before: ParaAir was just updated (or installed). Read before
+    /// the first extension check records the new build.
+    private let launchedNewBuild: Bool = {
+        guard let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String, !build.isEmpty else { return false }
+        return UserDefaults.standard.string(forKey: MenuModel.registeredBuildKey) != build
+    }()
+    /// Folders whose drive another app (the paraair CLI) asked to mount, until the mount starts or waits on a permission.
+    private var externalMountRequests: Set<String> = []
     /// Modules with this extension's bundle identifier in the last FSKit listing; -1 when it failed.
     private var matchingModuleCount = 0
     private static let extensionBundleID = ParaAirBundle.filesystemIdentifier()
@@ -130,7 +151,7 @@ final class MenuModel: ObservableObject {
     private var loginMounts = LoginMountFolders()
     /// Kept folders whose login mount hasn't started yet; queued once per launch. Published, like the renewals below,
     /// because the home window's drive list reads them.
-    @Published private var pendingLoginMounts: [URL] = []
+    @Published private var pendingLoginMounts: [URL] = [] { didSet { if pendingLoginMounts != oldValue { updatePermissionWatch() } } }
     private var loginMountsQueued = false
     /// The last results of every other known folder, renewed in its own task.
     @Published private var otherRenewals: [String: FolderRenewal] = [:]
@@ -162,8 +183,11 @@ final class MenuModel: ObservableObject {
     /// Settings again (HomeInputs.mountFailed) instead of leaving a one-line warning: the usual cause is a switch that
     /// reads on but isn't in effect yet. Cleared when a mount starts or the drive shows up mounted.
     @Published private(set) var mountFailed = false
-    /// macOS 26: ParaAir's /Volumes helper (VolumesHelper). Read at launch; the first mount registers it.
-    @Published private(set) var volumesHelperState = VolumesHelper.state
+    /// macOS 26: ParaAir's /Volumes helper (VolumesHelper). Read at launch; the FSKit setup step or the first mount
+    /// registers it. Read again on activation, wake and the safety check while it waits for approval.
+    @Published private(set) var volumesHelperState = VolumesHelper.state {
+        didSet { if volumesHelperState != oldValue { updatePermissionWatch() } }
+    }
     @Published var sidebarMessage: String?
     /// Presentation requests shared by the home window, menu bar panel and Storage Settings.
     @Published var appearanceOpen = false
@@ -181,6 +205,9 @@ final class MenuModel: ObservableObject {
     @Published private(set) var extensionStillOff = false
     /// On before on this Mac (UserDefaults "extensionWasEnabled"), off now: macOS switched it off, typically on replacement.
     @Published private(set) var extensionTurnedOff = false
+    /// The switch macOS turned off was found right after an update (launchedNewBuild): macOS turns it off when ParaAir
+    /// updates, and the home window says so.
+    @Published private(set) var extensionOffAfterUpdate = false
     /// The home window opened once in this process for a switch macOS turned off.
     private var shownTurnedOff = false
     /// Other copies of ParaAir that LaunchServices knows about and that still exist.
@@ -190,14 +217,13 @@ final class MenuModel: ObservableObject {
     @Published private(set) var cloudUpdateRequired = ParaAirCloudVersionGate.shared.refusal() == .service
     /// Set when ParaAir opens System Settings for the switch; cleared once the extension is on.
     private var extensionSettingsOpenedAt: Date?
-    private var extensionWatch: Task<Void, Never>?
-    private var volumesHelperWatch: Task<Void, Never>?
     /// Stale LaunchServices records this process already removed (each is tried once).
     private var forgottenCopies: Set<String> = []
+    private static let expectedExtensionPath = Bundle.main.bundleURL
+        .appendingPathComponent("Contents/Extensions/StreamDriveFS.appex").resolvingSymlinksInPath().path
     private lazy var finderSetup = FinderSetupCoordinator(
         bundleIdentifier: Self.extensionBundleID,
-        expectedPath: Bundle.main.bundleURL.appendingPathComponent("Contents/Extensions/StreamDriveFS.appex")
-            .resolvingSymlinksInPath().path
+        expectedPath: Self.expectedExtensionPath
     ) { [weak self] in
         self?.matchingModuleCount = -1
         let modules: [FinderExtensionModule]
@@ -206,10 +232,17 @@ final class MenuModel: ObservableObject {
                 FinderExtensionModule(bundleIdentifier: $0.bundleIdentifier,
                                       path: $0.url.resolvingSymlinksInPath().path, isEnabled: $0.isEnabled)
             }
+        } else if let cached = self?.discoveryCache.reuse(
+            enabled: MacOS15ExtensionDiscovery.isEnabledInSettings(bundleIdentifier: Self.extensionBundleID),
+            expectedPath: Self.expectedExtensionPath) {
+            // macOS 15: where the extension sits changes only on install, update or registration; the switch is one
+            // small file. pluginkit runs again only after those (discoveryCache.invalidate).
+            modules = cached
         } else {
             modules = try await Task.detached {
                 try MacOS15ExtensionDiscovery.modules(bundleIdentifier: Self.extensionBundleID, timeout: 5)
             }.value
+            self?.discoveryCache.store(modules.filter { $0.bundleIdentifier == Self.extensionBundleID })
         }
         self?.matchingModuleCount = modules.filter { $0.bundleIdentifier == Self.extensionBundleID }.count
         return modules
@@ -244,6 +277,7 @@ final class MenuModel: ObservableObject {
         activity.$notices.sink { [weak self] value in self?.driveNotices = value }.store(in: &observations)
         observeCloudAccount()
         observeVolumes()
+        observeActivation()
         reload()
         logLifecycle("launch")
         startRenewal()
@@ -299,6 +333,9 @@ final class MenuModel: ObservableObject {
                 return
             }
             AppLog.setup.notice("external request: mount selected=\(root == self.stateRoot)")
+            // A mount that then waits on a permission opens the home window with the step, since nobody is looking at
+            // ParaAir (mount(_:root:readiness:)).
+            externalMountRequests.insert(root.path)
             if root == stateRoot {
                 continueSetup(profile)
             } else if (try? ProfileStore(root: root).list())?.first == profile {
@@ -528,8 +565,8 @@ final class MenuModel: ObservableObject {
 
     /// Renews the selected folder, publishes its result, resumes a pending mount, then
     /// renews every other known folder in its own task (logged, and read by their login
-    /// mounts). Extension checks run beside the loop, never inside it. While a mount waits
-    /// on a stale extension state, it re-checks every 3 seconds for 10 tries, then every 30.
+    /// mounts). Extension checks run beside the loop, never inside it, and the loop never asks FSKit itself: a mount
+    /// that waits on the switch is resumed by events (updatePermissionWatch).
     func startRenewal() {
         renewalTask?.cancel()
         credentialCheckFinished = false
@@ -559,20 +596,15 @@ final class MenuModel: ObservableObject {
                     }
                     self.queueLoginMounts()
                     self.refreshExtensionInBackground(trigger: "launch")
-                } else if self.waitsForMount, self.extensionState != .enabled {
-                    self.refreshExtensionInBackground(trigger: "pending-retry")
                 } else {
+                    // No FSKit call here: waiting work resumes from what is already known.
                     self.resumeWaitingWork(trigger: renewed ? "renewal" : "timer")
                 }
                 guard !Task.isCancelled else { return }
                 if renewed {
                     self.renewOtherRootsInBackground(excluding: root)
                 }
-                var delay = max(1, nextRenewal.timeIntervalSinceNow)
-                if self.waitsForMount, self.extensionState != .enabled, self.stalePendingChecks < 10 {
-                    self.stalePendingChecks += 1
-                    delay = min(delay, 3)
-                }
+                let delay = max(1, nextRenewal.timeIntervalSinceNow)
                 try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
             }
         }
@@ -715,7 +747,15 @@ final class MenuModel: ObservableObject {
             setOtherDriveIssue(issue == nil ? nil : Self.otherDriveNotice(profile, root: root), root: root)
             guard readiness.mounted || readiness.canStartMount else { continue }
             // Stays queued until the /Volumes helper is allowed (macOS 26); allowing it resumes this.
-            if !readiness.mounted, usesVolumesHelper(profile), volumesHelperState == .needsApproval { continue }
+            if !readiness.mounted, usesVolumesHelper(profile), volumesHelperState == .needsApproval {
+                // Another app asked for this mount (the paraair CLI): show the Login Items step, since nobody may be
+                // looking at ParaAir.
+                if externalMountRequests.remove(root.path) != nil {
+                    AppLog.mount.notice("external mount waits: the /Volumes helper needs approval")
+                    windowRequest = "connections"
+                }
+                continue
+            }
             pendingLoginMounts.removeAll { $0 == root }
             if readiness.canStartMount { mount(profile, root: root, readiness: readiness) }
         }
@@ -851,8 +891,8 @@ final class MenuModel: ObservableObject {
 
     private func requestContinuation(_ profile: DriveProfile, reason: String) {
         finderSetup.requestContinuation(for: setupTarget(profile))
-        stalePendingChecks = 0
         AppLog.setup.notice("continuation requested reason=\(reason, privacy: .public)")
+        updatePermissionWatch()
     }
 
     /// Switches to a folder whose drive just became ready (a ParaAir Cloud drive choice),
@@ -1039,37 +1079,46 @@ final class MenuModel: ObservableObject {
     /// through ParaAir's /Volumes helper. On macOS 15.6–15.8 Disk Arbitration mounts directly in /Volumes via the
     /// stand-in disk image with no root helper needed.
     func usesVolumesHelper(_ profile: DriveProfile) -> Bool {
-        guard !nativeMountAvailable else { return false }
-        guard ProcessInfo.processInfo.isOperatingSystemAtLeast(StandInDiskConfig.macOS26) else { return false }
+        guard volumesHelperRoute else { return false }
         return profile.mountPoint.map { $0.hasPrefix("/Volumes/") } ?? true
+    }
+    /// This Mac mounts drives in /Volumes through the helper: macOS 26, or 27 without FSKit's own mount.
+    private var volumesHelperRoute: Bool {
+        !nativeMountAvailable && ProcessInfo.processInfo.isOperatingSystemAtLeast(StandInDiskConfig.macOS26)
+    }
+    /// The FSKit setup step registers the /Volumes helper too, when the drive will need it and it isn't registered yet,
+    /// so a first setup asks for both switches in one trip to Login Items & Extensions instead of a second trip after
+    /// the first mount. Registering only lists ParaAir for approval; nothing runs until the person allows it.
+    private func registerVolumesHelperForSetup() {
+        guard volumesHelperState == .notRegistered, profiles.first.map(usesVolumesHelper) ?? volumesHelperRoute else { return }
+        AppLog.mount.notice("volumes helper registered with the extension step")
+        volumesHelperState = VolumesHelper.register()
+    }
+    /// Another folder's drive queued to mount that waits for the /Volumes helper's approval: its Finder name.
+    var volumesApprovalOtherDrive: String? {
+        guard volumesHelperState == .needsApproval else { return nil }
+        return pendingLoginMounts.lazy.compactMap { root in self.otherFolderDrive(root.path)?.profile }
+            .first { self.usesVolumesHelper($0) && !self.isMounted($0) }?.finderName
     }
     /// The helper waits for its switch in Login Items & Extensions: the home window shows that step.
     func needsVolumesApproval(_ profile: DriveProfile) -> Bool {
         usesVolumesHelper(profile) && volumesHelperState == .needsApproval
     }
-    /// Opens Login Items & Extensions for the helper's switch, then mounts the selected drive the moment it is on
-    /// (checked every 2 seconds for up to 5 minutes, and each time ParaAir comes to the front).
+    /// Opens Login Items & Extensions for the helper's switch. The drives waiting on it mount once it is on, read when
+    /// ParaAir comes to the front, when the Mac wakes and on the safety check (updatePermissionWatch), however the
+    /// person got there: this button, macOS's "Background Items Added" notice, or System Settings with ParaAir closed.
     func openVolumesApproval() {
         VolumesHelper.openApproval()
-        volumesHelperWatch?.cancel()
-        volumesHelperWatch = Task { [weak self] in
-            for _ in 0..<150 {
-                try? await Task.sleep(for: .seconds(2))
-                guard !Task.isCancelled, let self else { return }
-                if self.volumesHelperApproved() { return }
-            }
-        }
     }
-    /// Reads the helper's state again; once it is approved, mounts the selected drive. True when it is approved.
+    /// Reads the helper's state again while it waits for approval; once it is approved, resumes the drives that waited
+    /// on it (the selected drive's kept continuation and other folders' queued mounts). True when it is approved.
     @discardableResult
     private func volumesHelperApproved() -> Bool {
         guard volumesHelperState == .needsApproval else { return volumesHelperState == .ready }
         volumesHelperState = VolumesHelper.state
         guard volumesHelperState == .ready else { return false }
-        AppLog.mount.notice("volumes helper approved; mounting the waiting drives")
-        volumesHelperWatch?.cancel()
-        if let selected = profiles.first, !isMounted(selected) { mount(selected) }
-        resumeLoginMounts()
+        AppLog.mount.notice("volumes helper approved; resuming the waiting drives")
+        resumeWaitingWork(trigger: "volumes-approved")
         return true
     }
     /// Reads the mount table again (local, no network). A drive mounted or unmounted outside ParaAir (the paraair CLI,
@@ -1128,6 +1177,7 @@ final class MenuModel: ObservableObject {
             return
         }
         let selected = root == stateRoot
+        let external = externalMountRequests.remove(root.path) != nil
         if selected { finderSetup.cancelContinuation(); mountFailed = false } else { setOtherDriveIssue(nil, root: root) }
         if #available(macOS 27.0, *), ParaAirHasNativeMountEntitlement(),
            NativeMountOperation.enabledByConfiguration(Bundle.main.infoDictionary ?? [:]) {
@@ -1148,10 +1198,19 @@ final class MenuModel: ObservableObject {
             switch volumesHelperState {
             case .ready: break
             case .needsApproval:
-                // The home window shows the Login Items step. Approving it mounts the selected drive and resumes
-                // another folder's request, kept queued here (volumesHelperApproved).
-                AppLog.mount.notice("mount waits: the /Volumes helper needs approval")
-                if !selected, !pendingLoginMounts.contains(where: { $0.path == root.path }) { pendingLoginMounts.append(root) }
+                // The home window shows the Login Items step. The mount stays pending (the selected drive's
+                // continuation, another folder's queued mount) and resumes once the helper is approved
+                // (volumesHelperApproved).
+                AppLog.mount.notice("mount waits: the /Volumes helper needs approval external=\(external)")
+                if selected {
+                    finderSetup.requestContinuation(for: setupTarget(profile))
+                } else if !pendingLoginMounts.contains(where: { $0.path == root.path }) {
+                    // Listed as connecting, with the Login Items step as a notice (homeInputs volumesApprovalOther).
+                    pendingLoginMounts.append(root)
+                }
+                // Another app asked for this mount and nobody may be looking at ParaAir: show the step.
+                if external { windowRequest = "connections" }
+                updatePermissionWatch()
                 return
             case .notRegistered, .unavailable:
                 AppLog.mount.error("mount route=helper volumes helper unavailable")
@@ -1273,7 +1332,7 @@ final class MenuModel: ObservableObject {
                 Darwin.kill(process.processIdentifier, SIGKILL)
                 _ = done.wait(timeout: .now() + 1)
             }
-            throw DriveError(ETIMEDOUT, "Opening the drive timed out. Check that ParaAir is turned on in System Settings, then try again.")
+            throw DriveError(ETIMEDOUT, Self.mountTimeoutMessage)
         }
         return process.terminationStatus
     }
@@ -1286,9 +1345,40 @@ final class MenuModel: ObservableObject {
         case .manualRequired(let message): sidebarMessage = message
         }
     }
-    func refreshExtensionStatus(trigger: String = "home-window") async {
+    /// Asks FSKit for the extension's state. One check runs at a time: a caller arriving while one runs joins it (one
+    /// FSKit call, one log line). `coalesce`: skip when a check finished moments ago (a window opening as ParaAir comes
+    /// to the front). A change to FSKit's enabled list during a check asks for one more pass after it, because the
+    /// running check may have read FSKit before the change.
+    func refreshExtensionStatus(trigger: String = "home-window", coalesce: Bool = false) async {
+        if let running = extensionCheck {
+            if trigger == Self.settingsChangedTrigger { extensionRecheck = trigger }
+            await running.value
+            return
+        }
+        if coalesce, permissionSchedule.recentlyChecked(now: Self.uptime) { return }
+        let check = Task { await self.runExtensionCheck(trigger: trigger) }
+        extensionCheck = check
+        await check.value
+        extensionCheck = nil
+        if let again = extensionRecheck {
+            extensionRecheck = nil
+            await refreshExtensionStatus(trigger: again)
+        }
+    }
+    private static let settingsChangedTrigger = "settings-changed"
+    private static var uptime: TimeInterval { ProcessInfo.processInfo.systemUptime }
+    /// Checks asked for by an event rather than by the person or a launch: they skip the LaunchServices query for other
+    /// copies, which only changes when an app is installed or moved.
+    private static let eventTriggers: Set<String> = [settingsChangedTrigger, "settings-recheck", "safety-check",
+                                                      "app-active", "wake", "panel", "window-open"]
+    private var checkedOtherCopies = false
+
+    private func runExtensionCheck(trigger: String) async {
         checkingExtension = true
-        refreshOtherCopies()
+        if !Self.eventTriggers.contains(trigger) || !checkedOtherCopies {
+            checkedOtherCopies = true
+            refreshOtherCopies()
+        }
         // First check of a new build: register the extension again before reading its state (an update can leave
         // macOS without it). Every check waits for a registration already running, so none reads a half-done one.
         var registered = await reregisterExtensionIfNeeded(state: nil)
@@ -1306,21 +1396,26 @@ final class MenuModel: ObservableObject {
         if extensionState == .enabled {
             extensionStillOff = false
             extensionSettingsOpenedAt = nil
-            extensionWatch?.cancel(); extensionWatch = nil
             extensionTurnedOff = false
+            extensionOffAfterUpdate = false
             UserDefaults.standard.set(true, forKey: "extensionWasEnabled")
         } else if extensionState == .disabled, UserDefaults.standard.bool(forKey: "extensionWasEnabled") {
             extensionTurnedOff = true
+            // Right after an update macOS turns the switch off (seen on 27.3: FSKit rewrote its enabled list as Sparkle
+            // swapped the app, before ParaAir re-registered anything). Say so plainly; no polling waits for it.
+            extensionOffAfterUpdate = launchedNewBuild
             // Show the one-click step at once, once per launch: the drives that were connected wait for it.
             if !shownTurnedOff {
                 shownTurnedOff = true
-                AppLog.setup.notice("extension was on before and is off now; showing the switch step")
+                AppLog.setup.notice("extension was on before and is off now afterUpdate=\(self.launchedNewBuild); showing the switch step")
                 windowRequest = "connections"
             }
         }
         AppLog.setup.notice("extension refresh trigger=\(trigger, privacy: .public) state=\(String(describing: self.extensionState), privacy: .public) matchingModules=\(self.matchingModuleCount)")
+        permissionSchedule.recordCheck(now: Self.uptime, settled: PermissionCheckSchedule.isSettled(extensionState))
         resumePendingSetup(trigger: "extension-" + trigger)
         resumeLoginMounts()
+        updatePermissionWatch()
     }
     /// Registers this copy and its extension with LaunchServices and PlugInKit again when ExtensionReregistration says
     /// to: at most once per launch, only for the copy in Applications, never while a ParaAir drive is mounted or
@@ -1337,6 +1432,8 @@ final class MenuModel: ObservableObject {
                   alreadyTried: triedExtensionRegistration, driveMounted: driveBusy)
         else { return false }
         triedExtensionRegistration = true
+        // Where macOS lists the extension may change now: macOS 15's next check runs pluginkit again.
+        discoveryCache.invalidate()
         // Recorded on the attempt, not on success: a Mac where a tool keeps failing must not run it on every launch.
         // A build whose extension is still missing is retried through the not-discovered path, once per launch.
         if let build { UserDefaults.standard.set(build, forKey: Self.registeredBuildKey) }
@@ -1356,9 +1453,8 @@ final class MenuModel: ObservableObject {
     }
     /// Starts an extension check beside the renewal loop: a slow or unanswered FSKit
     /// listing must never hold up credential renewal. A check already running is joined
-    /// by its own waiters, so none is added.
+    /// (refreshExtensionStatus), so none is added.
     private func refreshExtensionInBackground(trigger: String) {
-        guard !finderSetup.isRefreshing else { return }
         Task { await refreshExtensionStatus(trigger: trigger) }
     }
     /// Asks to mount once every gate is open. While credentials are still being checked
@@ -1367,6 +1463,8 @@ final class MenuModel: ObservableObject {
         guard !mounting else { AppLog.setup.notice("continuation not requested: mounting"); return }
         refreshMountTable()
         if isMounted(profile) { AppLog.setup.notice("continuation not requested: mounted, opening it"); reveal(profile); return }
+        // The person asked: read a helper that waited for approval now, not at the next activation.
+        volumesHelperApproved()
         if credentialCheckFinished, connectionIssue(profile) != nil {
             AppLog.setup.notice("continuation not requested: storage-blocked")
             return
@@ -1382,33 +1480,91 @@ final class MenuModel: ObservableObject {
         }
         Task { await refreshExtensionStatus(trigger: "continue-setup") }
     }
-    /// Each time ParaAir comes to the front: checks the switch again while it is off (the person may have turned it
-    /// on in System Settings without coming through ParaAir), and resumes a waiting mount.
-    func resumeAfterSettings() {
+    /// ParaAir came to the front (its window or its menu bar panel), or the Mac woke: the moments a change made in
+    /// System Settings shows up. Reads "Open ParaAir at login" and a /Volumes helper that waits for approval, and checks
+    /// the switch again while it is off or a mount waits (the person may have turned it on without coming through
+    /// ParaAir). Activations closer together than PermissionCheckSchedule.coalesceWindow are one: macOS often sends
+    /// two in the same second, and the panel appearing comes with one.
+    func handleActivation(trigger: String) {
+        guard permissionSchedule.shouldHandleActivation(now: Self.uptime) else { return }
+        loginItem.refresh()
         volumesHelperApproved()
         let fromSettings = extensionSettingsOpenedAt != nil && extensionState != .enabled
-        guard finderSetup.hasPendingContinuation || extensionState != .enabled else { return }
+        guard waitsForMount || extensionState != .enabled else { return }
         Task {
-            await refreshExtensionStatus(trigger: "app-active")
+            await refreshExtensionStatus(trigger: trigger)
             // Back from System Settings with the switch still off: say what usually causes it.
             if fromSettings, extensionState == .disabled,
                let opened = extensionSettingsOpenedAt, Date().timeIntervalSince(opened) > 3 { extensionStillOff = true }
         }
     }
-    /// After ParaAir opens System Settings, checks every 2 seconds for up to 5 minutes so setup moves on by itself the
-    /// moment the switch is on, whether or not the person comes back to ParaAir first.
-    private func watchExtensionUntilEnabled() {
-        extensionWatch?.cancel()
-        // A deadline in elapsed time, and a check that never waits on FSKit: a discovery that is slow or never answers
-        // can't stretch or stall the watch (refreshExtensionInBackground skips while one is still running).
-        let deadline = Date().addingTimeInterval(300)
-        extensionWatch = Task { [weak self] in
-            while Date() < deadline {
-                try? await Task.sleep(nanoseconds: 2_000_000_000)
-                guard let self, !Task.isCancelled else { return }
-                if self.extensionState == .enabled { return }
-                self.refreshExtensionInBackground(trigger: "settings-watch")
+
+    /// Activation and wake, for the whole app: the home window, the menu bar panel and no window at all (approval made
+    /// from macOS's own notice, or in System Settings with ParaAir's window closed).
+    private func observeActivation() {
+        NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification).receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.handleActivation(trigger: "app-active") }.store(in: &observations)
+        NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification).receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.handleActivation(trigger: "wake") }.store(in: &observations)
+    }
+
+    /// What waits on a permission now (PermissionWaits): the switch while a mount waits on it or ParaAir opened System
+    /// Settings for it, the /Volumes helper while a mount waits on its approval.
+    private var permissionWaits: PermissionWaits {
+        let switchOff = extensionState != .enabled
+        // Opening System Settings for the switch counts as waiting for an hour; a drive that waits, until it mounts.
+        let openedSettings = extensionSettingsOpenedAt.map { Date().timeIntervalSince($0) < 3600 } ?? false
+        return PermissionWaits(extensionSwitch: switchOff && (waitsForMount || openedSettings),
+                               volumesHelper: volumesHelperState == .needsApproval && waitsForMount)
+    }
+
+    /// Arms what notices a permission change, and only while something waits on one: a watcher on FSKit's enabled list
+    /// (written when the switch changes) and one timed safety check (PermissionCheckSchedule: every 5 minutes, sooner
+    /// after an answer that wasn't settled). With nothing waiting, nothing is armed.
+    private func updatePermissionWatch() {
+        let waits = permissionWaits
+        if waits.extensionSwitch {
+            if settingsWatcher == nil {
+                let folder = MacOS15ExtensionDiscovery.enabledModulesURL().deletingLastPathComponent()
+                settingsWatcher = DirectoryChangeWatcher(directory: folder) { [weak self] in
+                    Task { @MainActor in self?.enabledListChanged() }
+                }
+                AppLog.setup.notice("watching the File System Extensions list")
             }
+        } else if let watcher = settingsWatcher {
+            watcher.cancel(); settingsWatcher = nil
+            AppLog.setup.notice("stopped watching the File System Extensions list")
+        }
+        permissionTimer?.cancel(); permissionTimer = nil
+        guard let delay = permissionSchedule.nextTimedCheck(waits, now: Self.uptime) else { return }
+        permissionTimer = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            guard !Task.isCancelled, let self else { return }
+            self.permissionTimer = nil
+            self.safetyCheck()
+        }
+    }
+
+    private func safetyCheck() {
+        let waits = permissionWaits
+        if waits.volumesHelper { volumesHelperApproved() }
+        if waits.extensionSwitch {
+            refreshExtensionInBackground(trigger: "safety-check")
+        } else {
+            permissionSchedule.recordCheck(now: Self.uptime)
+            updatePermissionWatch()
+        }
+    }
+
+    /// FSKit rewrote its enabled list: the switch may have changed. On macOS 26 and later FSKit's own answer can trail
+    /// the file by a moment, so a check that still reads off looks once more a few seconds later (once per change).
+    private func enabledListChanged() {
+        guard permissionWaits.extensionSwitch else { updatePermissionWatch(); return }
+        Task {
+            await refreshExtensionStatus(trigger: Self.settingsChangedTrigger)
+            guard extensionState != .enabled, permissionWaits.extensionSwitch else { return }
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            await refreshExtensionStatus(trigger: "settings-recheck")
         }
     }
     /// Other registered copies of ParaAir. A record whose copy is gone is removed (it can confuse FSKit); a copy that
@@ -1427,6 +1583,8 @@ final class MenuModel: ObservableObject {
     }
     /// Check Again: the person says the switch is on. Still off means it didn't save (usually the ⓘ sheet's switch).
     func checkExtensionAgain() async {
+        // The person asks: macOS 15 lists the extension with pluginkit again too.
+        discoveryCache.invalidate()
         await refreshExtensionStatus(trigger: "check-again")
         if extensionState == .disabled { extensionStillOff = true }
     }
@@ -1439,6 +1597,14 @@ final class MenuModel: ObservableObject {
     }
     private func resumePendingSetup(trigger: String) {
         guard let profile = profiles.first, finderSetup.hasPendingContinuation else { return }
+        // Kept pending while the /Volumes helper waits for approval; approving it resumes this (volumesHelperApproved).
+        if !isMounted(profile), needsVolumesApproval(profile) {
+            if externalMountRequests.remove(stateRoot.path) != nil {
+                AppLog.mount.notice("external mount waits: the /Volumes helper needs approval")
+                windowRequest = "connections"
+            }
+            return
+        }
         let readiness = readiness(profile)
         let take = finderSetup.takeContinuation(for: setupTarget(profile), readiness: readiness)
         AppLog.setup.notice("take trigger=\(trigger, privacy: .public) took=\(take) canStartMount=\(readiness.canStartMount) \(readiness.description, privacy: .public)")
@@ -1540,9 +1706,12 @@ final class MenuModel: ObservableObject {
             requestContinuation(profile, reason: "extension-settings")
         }
         if extensionState != .enabled {
+            // Setup moves on by itself the moment the switch is on: FSKit rewrites its enabled list, which ParaAir
+            // watches while it waits (updatePermissionWatch); nothing is polled.
             extensionSettingsOpenedAt = Date()
-            watchExtensionUntilEnabled()
+            updatePermissionWatch()
         }
+        registerVolumesHelperForSetup()
         // macOS 27: FSKit's own call. Then (and on macOS 26) the File System Extensions list's own link, which opens it
         // with ParaAir's switch in one click; Login Items & Extensions only if that link doesn't open.
         if #available(macOS 27.0, *) {
@@ -1551,9 +1720,13 @@ final class MenuModel: ObservableObject {
         for link in ExtensionSetupGuidance.settingsLinks {
             if let url = URL(string: link), NSWorkspace.shared.open(url) { return }
         }
-        showMountMessage("Couldn’t open System Settings. Open General → Login Items & Extensions → By Category → File System Extensions, "
-            + "switch on ParaAir, then return and choose Check again.", about: nil)
+        showMountMessage(Self.settingsFallbackMessage, about: nil)
     }
+    /// Where the switch is, in the words the home window and the CLI use (ExtensionSetupGuidance).
+    nonisolated static let settingsFallbackMessage = "Couldn’t open System Settings. Open \(ExtensionSetupGuidance.location), "
+        + "switch on \(ExtensionSetupGuidance.switchName), then return and choose Check Again."
+    nonisolated static let mountTimeoutMessage = "Opening the drive timed out. Check that \(ExtensionSetupGuidance.switchName) "
+        + "is switched on in \(ExtensionSetupGuidance.location), then try again."
     func quit() {
         // With an update waiting, quitting ejects the drives (shouldTerminate), so the
         // "drive stays mounted" question doesn't apply.

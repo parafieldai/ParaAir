@@ -813,6 +813,31 @@ extension CLIApplicationTests {
         XCTAssertEqual(app.run(["mount", "fixture"]).exitCode, 10)
     }
 
+    /// macOS 15: with the switch off, attaching the stand-in disk only leaves an unreadable disk. The mount fails at once
+    /// with the app's switch message and exit 13, before any disk image is written or attached.
+    func testMacOS15MountWithTheSwitchOffFailsBeforeAttaching() throws {
+        let root = try temporaryDirectory(), data = root.appendingPathComponent("data")
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: data, withIntermediateDirectories: true)
+        let state = root.appendingPathComponent("state")
+        let fake = FakeSystem()
+        var system = fake.system
+        var asked: [String] = []
+        system.isMacOS15StandInPlatform = { true }
+        system.extensionEnabledInSettings = { asked.append($0); return false }
+        let app = CLIApplication(environment: ["STREAMDRIVE_HOME": state.path], system: system)
+        XCTAssertEqual(app.run(["connect", "fixture", "--fixture-root", data.path]).exitCode, 0)
+        for environment in [["STREAMDRIVE_HOME": state.path], ["STREAMDRIVE_HOME": state.path, "PARAAIR_MOUNT_ROUTE": "direct"]] {
+            let result = CLIApplication(environment: environment, system: system).run(["mount", "fixture", "--json"])
+            XCTAssertEqual(result.exitCode, 13, result.stdout + result.stderr)
+            XCTAssertEqual(try object(result)["code"] as? String, "extension_disabled")
+            XCTAssertTrue((try object(result)["error"] as? String ?? "").contains(ExtensionSetupGuidance.switchName))
+        }
+        XCTAssertEqual(asked, ["dev.streamdrive.app.filesystem", "dev.streamdrive.app.filesystem"])
+        XCTAssertTrue(fake.mounts.isEmpty && fake.opened.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: StandInDiskConfig.imageURL(stateRoot: state, profileName: "fixture").path))
+    }
+
     /// macOS lists a mount with symbolic links resolved (/private/var/folders/…), while the mount point a user types
     /// keeps the short spelling (/var/folders/…). The direct mount route must still see the volume there and refuse
     /// with "busy". The folder holds a file, so if the check ever misses again the request stops at the empty-folder

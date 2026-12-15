@@ -30,8 +30,9 @@ struct SystemLoginItemService: LoginItemService {
     func openSystemSettings() { SMAppService.openSystemSettingsLoginItems() }
 }
 
-/// "Open ParaAir at login", read live from the service. A change made here counts as
-/// the person's choice, so the launch default never runs again.
+/// "Open ParaAir at login", read from the service at launch, after a change made here, and when ParaAir comes to the
+/// front (MenuModel.handleActivation), which is when a change made in System Settings shows up. Views never read the
+/// service themselves. A change made here counts as the person's choice, so the launch default never runs again.
 @MainActor
 final class LoginItemModel: ObservableObject {
     @Published private(set) var status: LoginItemStatus
@@ -123,7 +124,6 @@ struct LoginItemToggle: View {
         case .form:
             Toggle(Self.title, isOn: isOn)
                 .disabled(model.needsApproval)
-                .modifier(LiveLoginItemStatus(model: model))
             if let note {
                 LabeledContent {
                     Button(Self.settingsButton, action: model.openSystemSettings).controlSize(.small)
@@ -145,21 +145,6 @@ struct LoginItemToggle: View {
                     }
                 }
             }
-            .modifier(LiveLoginItemStatus(model: model))
         }
-    }
-}
-
-/// Re-reads the status whenever the view appears or ParaAir becomes active, which is
-/// when a change made in System Settings shows up.
-private struct LiveLoginItemStatus: ViewModifier {
-    let model: LoginItemModel
-
-    func body(content: Content) -> some View {
-        content
-            .onAppear { model.refresh() }
-            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-                model.refresh()
-            }
     }
 }

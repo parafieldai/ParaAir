@@ -468,6 +468,12 @@ struct UISnapshots {
         var connectingOther = fixtureParaOS
         connectingOther.state = .connecting; connectingOther.mounted = false
         oneConnecting.otherDrives = [connectingOther]
+        // macOS 26: another folder's drive (a login mount, or one the paraair CLI asked for) waits for the /Volumes helper.
+        var otherNeedsLoginItems = oneConnecting
+        otherNeedsLoginItems.volumesApprovalOther = connectingOther.name
+        // macOS turned the switch off as ParaAir updated.
+        var offAfterUpdate = turnOn
+        offAfterUpdate.extensionTurnedOff = true; offAfterUpdate.extensionOffAfterUpdate = true
         var otherFailed = cloudReady
         otherFailed.uploadActivity = nil
         var failedOther = fixtureParaOSB
@@ -506,7 +512,8 @@ struct UISnapshots {
                 ("36-couldnt-connect", couldntConnect), ("37-allow-login-items", allowLoginItems),
                 ("38-cloud-update-required", updateRequired), ("39-drives-update-required", updateRequiredListed),
                 ("40-cloud-update-required-off", updateRequiredOff), ("41-cloud-start-trial", startTrial),
-                ("42-cloud-dispute", dispute), ("43-cloud-plans-unavailable", nothingToBuy)]
+                ("42-cloud-dispute", dispute), ("43-cloud-plans-unavailable", nothingToBuy),
+                ("44-off-after-update", offAfterUpdate), ("45-drives-other-needs-login-items", otherNeedsLoginItems)]
     }()
 
     /// Drives of other state folders (folders of their own under Cloud Drives, and an older one kept for login).
@@ -2262,6 +2269,34 @@ struct UISnapshots {
                "a switch macOS turned off after an update says so and offers the one-click step")
         turnedOff.extensionStillOff = true
         expect(HomePresentation.make(turnedOff).status.title == "That switch didn’t save", "a failed attempt still explains the sheet")
+        let afterUpdate = HomePresentation.make(scenarios["44-off-after-update"]!)
+        expect(afterUpdate.status.title == HomePresentation.offAfterUpdateTitle
+               && afterUpdate.status.detail.contains("macOS turns \(ExtensionSetupGuidance.switchName) off when ParaAir updates")
+               && afterUpdate.status.detail.contains("One click") && afterUpdate.status.detail.contains("File System Extensions list")
+               && afterUpdate.showsSwitchPicture && afterUpdate.primary.action == .openSystemSettings && afterUpdate.offersCheckAgain,
+               "right after an update, the switch step says macOS turned it off and that one click turns it back on")
+        var afterUpdateNotOn = scenarios["3-turn-on"]!; afterUpdateNotOn.extensionOffAfterUpdate = true
+        expect(HomePresentation.make(afterUpdateNotOn).status.title == HomePresentation.make(scenarios["3-turn-on"]!).status.title,
+               "a switch that was never on isn't blamed on the update")
+        var afterUpdateStillOff = scenarios["44-off-after-update"]!; afterUpdateStillOff.extensionStillOff = true
+        expect(HomePresentation.make(afterUpdateStillOff).status.title == "That switch didn’t save",
+               "after a try that didn't save, the sheet is explained instead")
+        var afterUpdateSeveral = scenarios["31-drives-switch-off"]!
+        afterUpdateSeveral.extensionTurnedOff = true; afterUpdateSeveral.extensionOffAfterUpdate = true
+        expect(HomePresentation.make(afterUpdateSeveral).status.title == HomePresentation.offAfterUpdateTitle,
+               "with several drives too")
+        let otherApproval = HomePresentation.make(scenarios["45-drives-other-needs-login-items"]!)
+        expect(otherApproval.notices.first?.id == "other-needs-volumes-approval" && otherApproval.notices.first?.action == .openLoginItems
+               && otherApproval.notices.first?.text.hasPrefix("ParaOS: ") == true,
+               "another folder's drive waiting for the /Volumes helper gets the Login Items step, named, with its button")
+        var otherApprovalSwitchOff = scenarios["45-drives-other-needs-login-items"]!; otherApprovalSwitchOff.extensionState = .disabled
+        expect(!HomePresentation.make(otherApprovalSwitchOff).notices.contains { $0.id == "other-needs-volumes-approval" },
+               "the file system switch still comes first")
+        var bothApproval = approvalSeveral; bothApproval.volumesApprovalOther = "ParaOS"
+        expect(HomePresentation.make(bothApproval).notices.filter { $0.action == .openLoginItems }.count == 1,
+               "one Login Items notice when the selected drive waits too")
+        let copyChecked = [HomePresentation.offAfterUpdateTitle, HomePresentation.offAfterUpdateDetail]
+        expect(!copyChecked.joined().contains("\u{2014}"), "update copy avoids em dashes")
         var mountedWithCopy = scenarios["5-connected"]!; mountedWithCopy.otherCopies = ["/a/ParaAir.app", "/b/ParaAir.app"]
         expect(HomePresentation.make(mountedWithCopy).notices.contains { $0.id == "other-copies" && $0.text.hasPrefix("2 other copies") },
                "several other copies are counted")

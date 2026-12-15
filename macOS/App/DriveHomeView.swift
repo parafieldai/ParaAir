@@ -15,10 +15,9 @@ struct DriveHomeView: View {
                          actions: model.homeActions(openWindow: openWindow), loginItem: model.loginItem,
                          checkUpdatesAutomatically: model.updater.isAvailable
                             ? Binding(get: { model.updater.automaticallyChecks }, set: { model.updater.automaticallyChecks = $0 }) : nil)
-        .task { await model.refreshExtensionStatus() }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            model.resumeAfterSettings()
-        }
+        // Activation is handled once for the whole app (MenuModel.observeActivation); opening the window only checks
+        // when no check finished a moment ago.
+        .task { await model.refreshExtensionStatus(trigger: "window-open", coalesce: true) }
         .sheet(isPresented: $model.reviewOpen) {
             ChangesReviewView(decisions: model.uploadActivity?.decisions ?? [],
                               ownerName: model.driveNotices?.ownedElsewhere.map { $0.ownerName ?? "another Mac" },
@@ -53,6 +52,7 @@ extension MenuModel {
             checkingExtension: checkingExtension,
             extensionStillOff: extensionStillOff,
             extensionTurnedOff: extensionTurnedOff,
+            extensionOffAfterUpdate: extensionOffAfterUpdate,
             otherCopies: otherAppCopies,
             mounted: profile.map(isMounted) ?? false,
             mounting: mountingSelected,
@@ -62,6 +62,7 @@ extension MenuModel {
             mountMessage: mountMessage,
             mountFailed: mountFailed,
             needsVolumesApproval: profile.map(needsVolumesApproval) ?? false,
+            volumesApprovalOther: volumesApprovalOtherDrive,
             mountMessageDrive: mountMessageFolder.flatMap { folder in
                 folder == stateRoot.path ? profile?.finderName : otherFolderDrive(folder)?.profile.finderName
             },

@@ -98,6 +98,13 @@ struct CLISystem {
     var mount: (_ arguments: [String]) throws -> Int32 = { try SystemCommands.run(executable: "/sbin/mount", arguments: $0).exitCode }
     /// Unmounts the volume at a mount point (VolumeUnmount.unmount).
     var unmount: (_ mountPoint: String) throws -> Void = { try VolumeUnmount.unmount($0) }
+    /// macOS 15.6–15.8, where drives mount through a stand-in disk image (StandInMount).
+    var isMacOS15StandInPlatform: () -> Bool = { StandInDiskConfig.isMacOS15StandInPlatform }
+    /// Whether FSKit's enabled list holds this file system extension: the switch in the File System Extensions list,
+    /// read from one small file (MacOS15ExtensionDiscovery.isEnabledInSettings), without running pluginkit.
+    var extensionEnabledInSettings: (_ filesystemBundleID: String) -> Bool = {
+        MacOS15ExtensionDiscovery.isEnabledInSettings(bundleIdentifier: $0)
+    }
 
     /// Opens ParaAir's own sign-in (Storage Settings → ParaAir Cloud). The code is typed in the browser, never here.
     static let signInURL = URL(string: "paraair://cloud/sign-in")!

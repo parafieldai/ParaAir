@@ -19,6 +19,7 @@
 <key>LSMinimumSystemVersion</key><string>$(MACOSX_DEPLOYMENT_TARGET)</string>
 <key>LSUIElement</key><true/>
 <key>NSPrincipalClass</key><string>NSApplication</string>
+<key>NSLocalNetworkUsageDescription</key><string>ParaAir connects to storage on your local network, such as a NAS, when a drive uses it.</string>
 <!-- Sparkle updates. The feed and every archive must be signed with the EdDSA key whose public half is below
      (scripts/make-appcast.py signs both); the private half lives only in the release Mac's Keychain. -->
 <key>SUFeedURL</key><string>https://paraair.parafield.ai/appcast.xml</string>
