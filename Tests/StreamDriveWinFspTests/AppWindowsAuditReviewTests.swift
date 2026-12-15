@@ -91,10 +91,11 @@ final class AppWindowsAuditReviewTests: XCTestCase {
 
     // MARK: Windows client header
 
-    func testWindowsSendsNoVersionHeaderUntilTheServiceAcceptsIt() {
-        // cloud.parafield.ai's checkClient refuses any prefix but mac/ with 400 until the win/ change deploys.
-        XCTAssertFalse(ParaAirCloudConfiguration.serviceAcceptsWindowsHeader)
-        XCTAssertNil(ParaAirCloudConfiguration.clientHeader(platform: "win", version: "0.1.140", environment: [:]))
+    func testWindowsSendsItsVersionHeaderNowThatTheServiceAcceptsIt() {
+        // cloud.parafield.ai accepts win/ since paraair-cloud#62 deployed (2026-12-15), so the floors can stop a Windows build.
+        XCTAssertTrue(ParaAirCloudConfiguration.serviceAcceptsWindowsHeader)
+        XCTAssertEqual(ParaAirCloudConfiguration.clientHeader(platform: "win", version: "0.1.140", environment: [:]), "win/0.1.140")
+        XCTAssertNil(ParaAirCloudConfiguration.clientHeader(platform: "win", version: "0.1.140", environment: [:], windowsAccepted: false))
         XCTAssertEqual(ParaAirCloudConfiguration.clientHeader(platform: "win", version: "0.1.140", environment: [:],
                                                               windowsAccepted: true), "win/0.1.140")
         // `auto` sends the computed header, for testing against a service that accepts it.

@@ -95,10 +95,10 @@ public enum ParaAirCloudConfiguration {
         clientHeader(platform: clientPlatform, version: clientVersion, environment: ProcessInfo.processInfo.environment)
     }
 
-    /// Whether `cloud.parafield.ai` accepts `X-ParaAir-Client: win/<version>`. Its `checkClient` refuses every prefix but
-    /// `mac/` with 400 and accepts a request without the header, so until the service change that accepts `win/` (with
-    /// its own Windows version floor) is deployed, Windows sends none. Turn this on in the release after that deploy.
-    static let serviceAcceptsWindowsHeader = false
+    /// Whether `cloud.parafield.ai` accepts `X-ParaAir-Client: win/<version>`. It does since paraair-cloud#62 was deployed
+    /// on 2026-12-15 (version 9a37eabd), under the same floors as `mac/`; before that its `checkClient` refused any prefix
+    /// but `mac/` with 400.
+    static let serviceAcceptsWindowsHeader = true
 
     /// Off macOS, `PARAAIR_CLOUD_CLIENT_HEADER` replaces the header for testing against another service build: `none` or
     /// empty sends none, `auto` sends this build's own `<platform>/<version>`, anything else is sent as given.
