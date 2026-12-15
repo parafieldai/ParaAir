@@ -7,6 +7,25 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <description>ParaAir updates</description>
     <language>en</language>
     <item>
+      <title>ParaAir 0.1.0 alpha 23</title>
+      <pubDate>Tue, 15 Dec 2026 09:12:30 GMT</pubDate>
+      <sparkle:version>136</sparkle:version>
+      <sparkle:shortVersionString>0.1.0</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>15.6</sparkle:minimumSystemVersion>
+      <sparkle:fullReleaseNotesLink>https://github.com/parafieldai/ParaAir/releases/tag/v0.1.0-alpha.23</sparkle:fullReleaseNotesLink>
+      <description><![CDATA[<ul>
+<li><strong>Light or Dark, your choice.</strong> More &gt; Appearance in the menu bar panel sets ParaAir to Match System (the default), Light or Dark.</li>
+<li><strong>Small files upload even when a big one doesn't fit.</strong> Near a full ParaAir Cloud plan, one large file that doesn't fit no longer holds back smaller files that do. They upload, and the large one waits until there is room.</li>
+<li><strong>Over your storage limit, you can still delete or rename</strong> a file whose latest edit couldn't upload, to make room.</li>
+<li><strong>Faster recovery after a dropped connection.</strong> A file whose upload was cut off tries again after about 15 seconds (90 on a slow connection) instead of 2 minutes, and space added by an upgrade is used within a couple of minutes.</li>
+<li><strong>Sign-in no longer gives up before the emailed code expires.</strong> ParaAir now waits up to 15 minutes for the browser (it gave up after 5, while the code lasts 10), and clicking Deny in the browser now says sign-in was cancelled.</li>
+<li><strong>Clearer plan messages.</strong> When a workspace is read-only, ParaAir now says why: a declined first charge, a failed renewal, a payment dispute (with Contact Support), or a cancelled plan, each with the right next step.</li>
+<li><strong>Windows shows your plan.</strong> The tray shows ParaAir Cloud billing states, and a read-only or full workspace no longer says "Uploading" forever.</li>
+</ul>
+]]></description>
+      <enclosure url="https://github.com/parafieldai/ParaAir/releases/download/v0.1.0-alpha.23/ParaAir-0.1.0-alpha.23.zip" length="105718403" type="application/octet-stream" sparkle:edSignature="mciXioVwjDTyAQc9YX19semaCPfDZRFUblu5cp/u/dFtDEHm/gS20SWDMp3Kw4weJwKWtZbOgiz7Zt79mIL1DA=="/>
+    </item>
+    <item>
       <title>ParaAir 0.1.0 alpha 22</title>
       <pubDate>Tue, 15 Dec 2026 04:46:53 GMT</pubDate>
       <sparkle:version>132</sparkle:version>
@@ -302,6 +321,6 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
   </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: VGZDXcyUEIwTQdxa7pfDo33+CMouTrBULQ6RjDtc2rXSCu8xImrqlp7utIvOlwBJSg2lwjhPnN3JUfgOCoZHAA==
-length: 25796
+edSignature: 7ZJa+PoJM8uDrSm3d42HMKvCQXEoJmjz7qXaY/RtCvPRMeKq3TG7iv9I8Zx0U2Ud2ASDeKVhVWL/byDiY/sfBg==
+length: 28026
 -->
