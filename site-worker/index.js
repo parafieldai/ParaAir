@@ -61,7 +61,7 @@ export default {
       if (url.pathname === "/appcast.xml") {
         const sparkle = (request.headers.get("User-Agent") || "").match(SPARKLE);
         // Sparkle sends CFBundleShortVersionString (0.1.0 for every alpha so far), not the build. A digits-only
-        // ?build= parameter, which the app could add through Sparkle's feedParameters delegate, is kept in blob6.
+        // ?build= parameter, which the app adds from alpha 26 (AppUpdater's feedParameters delegate), is kept in blob6.
         const build = (url.searchParams.get("build") || "").match(/^[0-9]{1,6}$/);
         if (sparkle) record(env, "update_check", sparkle[1], request, sparkle[2], "app", build ? build[0] : "");
       } else if (response.status === 200 && (response.headers.get("Content-Type") || "").startsWith("text/html")) {
