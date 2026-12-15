@@ -14,6 +14,8 @@ struct StreamDriveApp: App {
     init() {
         // Before MenuModel exists: a copy opened from the disk image moves to Applications and relaunches.
         let location = AppInstaller.prepareAtLaunch()
+        // The person's Light or Dark choice (More > Appearance); Match System leaves the system's.
+        AppAppearance.apply(AppAppearance.stored())
         LoginItemModel.applyLaunchDefault(location: location, service: SystemLoginItemService())
     }
     var body: some Scene {

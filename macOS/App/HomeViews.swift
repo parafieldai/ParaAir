@@ -637,6 +637,7 @@ private struct AdvancedMenuItems: View {
         if input.hasDrive {
             Button("Drive Appearance…", action: actions.editAppearance).disabled(!details.canEditAppearance)
         }
+        AppearanceMenu()
         Divider()
         Button("Choose State Folder…", action: actions.chooseStateFolder).disabled(!details.canChangeStateFolder)
         ForEach(actions.credentialTargets) { target in

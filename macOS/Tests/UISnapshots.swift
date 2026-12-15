@@ -27,6 +27,7 @@ struct UISnapshots {
         failures += checkButtonHeights()
         failures += checkLegalLinks()
         failures += checkLaunchGaps()
+        failures += checkAppearanceSetting()
         failures += try checkDiagnosticsHelper()
         failures += try checkSignOutDrives()
 
@@ -106,6 +107,25 @@ struct UISnapshots {
             }
         }
         expect(AboutView.pages == LegalLinks.about, "the About window links every About page")
+        return failures
+    }
+
+    /// More > Appearance: Match System by default, Light and Dark force the app's appearance, and an unknown stored value
+    /// falls back to Match System.
+    static func checkAppearanceSetting() -> [String] {
+        var failures: [String] = []
+        func expect(_ condition: Bool, _ message: String) { if !condition { failures.append("appearance: " + message) } }
+        let defaults = UserDefaults(suiteName: "paraair-appearance-check")!
+        defaults.removePersistentDomain(forName: "paraair-appearance-check")
+        expect(AppAppearance.stored(defaults) == .system, "nothing stored is Match System")
+        defaults.set("dark", forKey: AppAppearance.defaultsKey)
+        expect(AppAppearance.stored(defaults) == .dark, "a stored Dark is read back")
+        defaults.set("sepia", forKey: AppAppearance.defaultsKey)
+        expect(AppAppearance.stored(defaults) == .system, "an unknown value is Match System")
+        defaults.removePersistentDomain(forName: "paraair-appearance-check")
+        expect(AppAppearance.allCases.map(\.title) == ["Match System", "Light", "Dark"], "the menu's choices, in order")
+        expect(AppAppearance.system.appearanceName == nil && AppAppearance.light.appearanceName == .aqua
+               && AppAppearance.dark.appearanceName == .darkAqua, "each choice applies the right appearance")
         return failures
     }
 

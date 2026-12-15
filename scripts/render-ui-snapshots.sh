@@ -12,7 +12,7 @@ mkdir -p "$root/.build/uiux"
 xcrun swiftc -parse-as-library -target "$(uname -m)-apple-macos26.0" \
   -sdk "$(xcrun --sdk macosx --show-sdk-path)" -module-cache-path "$root/.build/uiux/ModuleCache" \
   -I "$products" -I "$root/Sources/CSQLite" \
-  "$root/macOS/App/BrandIconGeometry.swift" "$root/macOS/App/AirStyle.swift" "$root/macOS/App/AboutView.swift" \
+  "$root/macOS/App/BrandIconGeometry.swift" "$root/macOS/App/AirStyle.swift" "$root/macOS/App/AppearanceSetting.swift" "$root/macOS/App/AboutView.swift" \
   "$root/macOS/App/HomePresentation.swift" "$root/macOS/App/HomeViews.swift" \
   "$root/macOS/App/ConnectionsView.swift" "$root/macOS/App/CloudAccountModel.swift" \
   "$root/macOS/App/CloudAccountSection.swift" "$root/macOS/App/CloudBillingPresentation.swift" "$root/macOS/App/CloudMembers.swift" "$root/macOS/App/CloudAccountDeletion.swift" \
