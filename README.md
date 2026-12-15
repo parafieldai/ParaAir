@@ -10,7 +10,7 @@ Last updated: 2026-12-15
 - **Two storage modes:**
   1. **Bring your own bucket (Free, Apache-2.0):** Connect Cloudflare R2, Backblaze B2, Amazon S3, or any HTTPS S3-compatible NAS directly from your Mac using [JuiceFS](https://github.com/juicedata/juicefs)'s open format. Your files and credentials never pass through Parafield's servers.
   2. **ParaAir Cloud ([cloud.parafield.ai](https://cloud.parafield.ai)):** Managed zero-setup streaming drive on macOS and Windows ($10/month or $100/year for 1 TB, starting with a 7-day free trial) with multi-device sync, WebSocket push change feeds, 30–90 day version history, conflict copies, folder permissions, and folder-scoped agent service credentials.
-- **Zero telemetry:** Neither the app nor the website includes analytics, advertising trackers, or AI content scanning. Licensed under [Apache License 2.0](LICENSE) (see [NOTICE](NOTICE) and [Windows third-party notices](windows/THIRD-PARTY-NOTICES-WINDOWS.md)).
+- **No tracking:** Neither the app nor the website includes third-party analytics, advertising trackers, or AI content scanning. The website counts page views, downloads and the app's daily update checks in aggregate (page, country, app version), with no cookies, IP addresses or identifiers. Licensed under [Apache License 2.0](LICENSE) (see [NOTICE](NOTICE) and [Windows third-party notices](windows/THIRD-PARTY-NOTICES-WINDOWS.md)).
 
 ---
 

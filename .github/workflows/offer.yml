@@ -10,9 +10,10 @@
 #   2. turns the release notes into the update window's notes (scripts/release-notes-html.py)
 #   3. adds the release to site/appcast.xml and signs the zip and the feed (scripts/make-appcast.py --ed-key-file),
 #      then checks both signatures against SUPublicEDKey in the app
-#   4. points the site's download links at the release (scripts/update-site-release.py; Windows too when the release
+#   4. points the site's download links at the release (scripts/update-site-release.py writes site/downloads.json, the
+#      targets of the Worker's /download/<platform> redirects, and the pages' labels; Windows too when the release
 #      carries the Windows files)
-#   5. commits the four site files on site/offer-<tag>, pushes it and opens a pull request into main. A pull request
+#   5. commits the five site files on site/offer-<tag>, pushes it and opens a pull request into main. A pull request
 #      opened with GITHUB_TOKEN starts no pull_request workflows, so it then starts ci.yml on that branch: the
 #      required checks match its check runs on the head commit.
 # Merging the pull request deploys the site through pages.yml, after the "production" approval.
@@ -198,6 +199,7 @@ jobs:
           if [[ "$WINDOWS" == true ]]; then args+=(--windows-tag "$TAG"); fi
           python3 -I scripts/update-site-release.py "${args[@]}"
           python3 -I scripts/check-site.py site
+          node scripts/check-download.mjs
           python3 -I scripts/make-appcast.py --check
       - name: Push site/offer-<tag>, open the pull request and start CI on it
         env:
@@ -211,7 +213,7 @@ jobs:
           subject="Offer $TITLE on the site and in the update feed"
           build="$(/usr/bin/plutil -extract CFBundleVersion raw -o - "$APP/Contents/Info.plist")"
           git switch -c "$branch"
-          git add site/appcast.xml site/index.html site/pricing.html site/get-started.html
+          git add site/appcast.xml site/downloads.json site/index.html site/pricing.html site/get-started.html
           git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
             commit -m "$subject"
           # The checkout keeps no credentials; pass the token for this push only, as actions/checkout would.

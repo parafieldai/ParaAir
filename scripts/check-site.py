@@ -11,7 +11,8 @@
 - The word "unlimited" never appears in visible copy (the transfer allowance has a limit). The legal pages
   (<body class="legal-page">) are exempt: they use the word to rule it out ("No plan offers \"unlimited\" ...").
 - Every local href/src resolves to a file in site/ (a directory resolves to its index.html, and an
-  extensionless path to its .html file, as the Worker's html_handling serves it),
+  extensionless path to its .html file, as the Worker's html_handling serves it), or is one of the Worker's
+  download routes (/download/mac, /download/mac-zip, /download/windows, /download/windows-zip),
   and every #fragment to an id on the page it points at. A path starting with / is taken from site/, any
   other path from the folder of the page it is on. Addresses on https://paraair.parafield.ai count as local
   (the canonical link, og:url, og:image, twitter:image).
@@ -21,6 +22,10 @@
   og:image (a file in site/; a PNG's size must match og:image:width and og:image:height), twitter:card
   summary_large_image, twitter:title, twitter:description and twitter:image.
 - sitemap.xml lists exactly those canonical addresses, and robots.txt names sitemap.xml.
+- downloads.json (the targets of the Worker's /download/<platform> 302s, written by scripts/update-site-release.py)
+  has exactly the four platforms, each a release tag of the form scripts/update-site-release.py takes and the URL of
+  that release's asset with the expected name. No page links a release asset directly: downloads go through
+  /download/<platform>, which the Worker counts. data-win-download attributes name a download route too.
 - .well-known/security.txt (RFC 9116) has a Contact, one Expires that has not passed and is less than a year away,
   and its own address as Canonical. favicon.ico is an ICO file.
 - Nothing the _headers Content-Security-Policy would block: inline <script>,
@@ -36,6 +41,7 @@ from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 from pathlib import Path
 import re
+import json
 import struct
 import sys
 from urllib.parse import unquote, urlsplit
@@ -45,7 +51,7 @@ ORIGIN = "https://paraair.parafield.ai"
 HOST = urlsplit(ORIGIN).netloc
 REQUIRED = ["index.html", "pricing.html", "get-started.html", "styles.css", "motion.js", "signup.js", "download.js", "home.css", "home.js",
             "story.js", "hero.css", "hero.js", "pricing.css", "fonts/fredoka-latin.woff2", "fonts/fredoka-latin-ext.woff2", "_headers",
-            "favicon.ico", "og-card.png", "robots.txt", "sitemap.xml", ".well-known/security.txt"]
+            "favicon.ico", "og-card.png", "robots.txt", "sitemap.xml", ".well-known/security.txt", "downloads.json"]
 EM_DASH = "—"  # em dash
 BANNED_WORDS = re.compile(r"\bunlimited\b", re.IGNORECASE)
 VISIBLE_ATTRIBUTES = {"alt", "title", "aria-label", "aria-description", "placeholder", "value", "content", "label"}
@@ -58,6 +64,14 @@ BILLING_OFF = re.compile(r"nobody is charged|isn[\u2019']t switched on|billing o
 VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"}
 # Meta tags whose content is an address on the site, checked like an href.
 ADDRESS_META = {"og:url", "og:image", "twitter:image"}
+# The Worker's download routes (site-worker/index.js), each a 302 to its entry in downloads.json, and the asset name
+# each entry must have for release vX: the version is the tag without its "v".
+DOWNLOAD_ROUTES = {"/download/mac": "mac", "/download/mac-zip": "mac-zip", "/download/windows": "windows",
+                   "/download/windows-zip": "windows-zip"}
+ASSET_NAME = {"mac": "ParaAir-{v}.dmg", "mac-zip": "ParaAir-{v}.zip", "windows": "ParaAir-{v}-windows-x64.msi",
+              "windows-zip": "ParaAir-{v}-windows-x64.zip"}
+RELEASE_TAG = re.compile(r"^v\d+\.\d+\.\d+(?:-(?:win-)?(?:alpha|beta|rc)\.\d+)?$")
+RELEASE_ASSET = "https://github.com/parafieldai/ParaAir/releases/download/"
 
 
 class Page(HTMLParser):
@@ -116,6 +130,8 @@ class Page(HTMLParser):
                 self.check_copy(value, "%s=" % name)
             if name in ("href", "src"):
                 self.references.append((self.where(), value))
+            if name == "data-win-download" and value not in DOWNLOAD_ROUTES:
+                self.problems.append(self.where() + ": data-win-download=%r is not a /download/ route" % value)
 
     def handle_startendtag(self, tag, attrs):
         self.handle_starttag(tag, attrs)
@@ -218,6 +234,27 @@ def check_sitemap(site, canonical):
     return problems
 
 
+def check_downloads(site):
+    """downloads.json: the four platforms, each {"tag": a release tag, "url": that release's asset of the expected name}."""
+    try:
+        entries = json.loads((site / "downloads.json").read_text(encoding="utf-8"))
+    except ValueError as error:
+        return ["downloads.json: not valid JSON (%s)" % error]
+    if not isinstance(entries, dict) or set(entries) != set(ASSET_NAME):
+        return ["downloads.json: expected exactly the keys %s" % ", ".join(sorted(ASSET_NAME))]
+    problems = []
+    for platform, entry in sorted(entries.items()):
+        tag = entry.get("tag") if isinstance(entry, dict) else None
+        url = entry.get("url") if isinstance(entry, dict) else None
+        if not isinstance(tag, str) or not RELEASE_TAG.match(tag):
+            problems.append("downloads.json: %s tag %r is not vMAJOR.MINOR.PATCH[-alpha.N|-beta.N|-rc.N]" % (platform, tag))
+            continue
+        want = RELEASE_ASSET + tag + "/" + ASSET_NAME[platform].format(v=tag[1:])
+        if url != want:
+            problems.append("downloads.json: %s url %r, expected %s" % (platform, url, want))
+    return problems
+
+
 def check_security_txt(site, now):
     """RFC 9116: at least one Contact, exactly one Expires (RFC 3339) that has not passed and is less than a year away,
     and, if there is a Canonical, this file's own address."""
@@ -271,10 +308,15 @@ def main(argv):
     local = 0
     for source, page in pages.items():
         for where, reference in page.references:
+            if reference.startswith(RELEASE_ASSET):
+                problems.append("%s: links a release asset directly (%s); use a /download/ route" % (where, reference))
+                continue
             parts = site_path(reference)
             if parts is None:
                 continue  # other hosts, mailto:, data: and other absolute references
             local += 1
+            if parts.path in DOWNLOAD_ROUTES and not parts.query and not parts.fragment:
+                continue  # answered by the Worker (site-worker/index.js), not a file
             if parts.path:
                 target = resolve(site, source.parent, parts.path)
                 if site not in target.parents or not target.is_file():
@@ -302,6 +344,7 @@ def main(argv):
             canonical[page.canonical[1]] = page.name
     problems += check_sitemap(site, canonical)
     problems += check_security_txt(site, datetime.now(timezone.utc))
+    problems += check_downloads(site)
     if (site / "favicon.ico").read_bytes()[:4] != b"\x00\x00\x01\x00":
         problems.append("favicon.ico: not an ICO file")
     if "Content-Security-Policy:" not in (site / "_headers").read_text(encoding="utf-8"):
@@ -311,7 +354,7 @@ def main(argv):
         return 1
     print("site check PASS: %d pages (%s), %d required files, %d local references, no em dash or \"unlimited\", "
           "extensionless page links, %d canonical pages with link previews and in sitemap.xml, security.txt current, "
-          "CSP-compatible markup" % (len(pages), ", ".join(p.name for p in pages.values()), len(REQUIRED), local,
+          "downloads.json valid and downloads through /download/, CSP-compatible markup" % (len(pages), ", ".join(p.name for p in pages.values()), len(REQUIRED), local,
                                      len(canonical)))
     return 0
 

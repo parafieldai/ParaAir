@@ -4,7 +4,9 @@
 // Unknown paths get site/404.html with status 404 (not_found_handling), never the homepage.
 // site-worker/index.js runs before every asset lookup (run_worker_first): plain HTTP gets a 301 to https, and every
 // asset response gets the security headers of site/_headers, which Cloudflare does not apply to responses that pass
-// through Worker code. Check it with `node scripts/check-site-worker.mjs`.
+// through Worker code. It also counts page views, downloads (/download/<platform>, a 302 to the release asset in
+// site/downloads.json) and the Mac app's update checks, in aggregate, in the Workers Analytics Engine dataset
+// "paraair_site" (binding EVENTS; docs/ci-cd.md, "Site counters"). Check it with `node scripts/check-site-worker.mjs`.
 {
   "name": "paraair-site",
   "account_id": "8a8c2293ec2934f604f00baf3dc3e3fc",
@@ -17,6 +19,7 @@
     "html_handling": "auto-trailing-slash",
     "not_found_handling": "404-page"
   },
+  "analytics_engine_datasets": [{ "binding": "EVENTS", "dataset": "paraair_site" }],
   "routes": [{ "pattern": "paraair.parafield.ai", "custom_domain": true }],
   "workers_dev": false,
   "preview_urls": false

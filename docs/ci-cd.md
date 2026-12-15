@@ -115,8 +115,8 @@ Steps on `macos-26` (no build, so no Xcode 27), on top of `main`:
 1. Checks that the release is published and has `ParaAir-<version>.zip`, `.dmg` and their `.sha256`, downloads them, checks the checksums, unzips the app and checks its signature (`codesign --verify --deep --strict`), its stapled ticket and that its team is `STREAMDRIVE_TEAM_ID`.
 2. Turns the release notes into the update window's notes with `scripts/release-notes-html.py`: the list under the "**New in ...**" line, or else every paragraph before the checksums. It refuses release.yml's draft text.
 3. `make-appcast.py --ed-key-file`, with the key in a temporary file deleted afterwards. Then the new entry must be first, and the zip's and the feed's EdDSA signatures must verify with `SUPublicEDKey` from the app (OpenSSL 3), the check the hand-made offers ran. A secret that is not that key's pair fails here, not on users' Macs.
-4. `update-site-release.py` points `site/index.html`, `site/pricing.html` and `site/get-started.html` at the release, Windows links too when the release has the Windows MSI and zip. Then `check-site.py` and `make-appcast.py --check`.
-5. Commits the four files as github-actions[bot] on `site/offer-<tag>`, pushes it (force: the workflow owns these branches, so a re-run replaces the branch) and opens the pull request "Offer ParaAir <version> on the site and in the update feed" into `main`, or reuses the open one.
+4. `update-site-release.py` writes `site/downloads.json` (the release assets the site Worker's `/download/<platform>` routes redirect to; see [Site counters](#site-counters)) and updates the version, size and release-notes links in `site/index.html`, `site/pricing.html` and `site/get-started.html`, Windows too when the release has the Windows MSI and zip. Then `check-site.py`, `check-download.mjs` and `make-appcast.py --check`.
+5. Commits the five files as github-actions[bot] on `site/offer-<tag>`, pushes it (force: the workflow owns these branches, so a re-run replaces the branch) and opens the pull request "Offer ParaAir <version> on the site and in the update feed" into `main`, or reuses the open one.
 6. Starts `ci.yml` on that branch with `workflow_dispatch`. A pull request opened with `GITHUB_TOKEN` starts no `pull_request` workflows; the ruleset's required checks are check runs named `swift`, `native`, `app`, `contract` and `site` from GitHub Actions on the pull request's head commit, whatever event started them, so the dispatched run's checks count.
 
 Before tagging a release, run `scripts/cloud-e2e.sh` from a tree that has the private service beside it (`cloud/`, or `PARAAIR_CLOUD_SOURCE`). CI can't: the service is a private repository, so plain `swift test` skips `ParaAirCloudE2ETests` and the billing catalog parity test (`ParaAirCloudBillingTests` with `PARAAIR_REQUIRE_CLOUD_SOURCE=1`). Both caught real drift in the 2026-12-15 audit (L9, L19).
@@ -129,7 +129,7 @@ The people in the loop, in order:
 4. Read the pull request, especially the notes in `site/appcast.xml`, and merge it once the checks pass. To change the notes, edit the release and run Offer again from the tag; never edit `site/appcast.xml` by hand, which breaks the feed's signature.
 5. Approve `production` for pages.yml, which deploys and checks the live feed.
 
-By hand (the route before this workflow, still valid): from `main`, `python3 -I scripts/make-appcast.py --app <stapled app> --archive ParaAir-X.Y.Z.zip --tag vX.Y.Z --notes notes.html` (Keychain key) and `python3 scripts/update-site-release.py --tag vX.Y.Z --asset ParaAir-X.Y.Z.dmg [--windows-tag vX.Y.Z]`, then a pull request with the four files.
+By hand (the route before this workflow, still valid): from `main`, `python3 -I scripts/make-appcast.py --app <stapled app> --archive ParaAir-X.Y.Z.zip --tag vX.Y.Z --notes notes.html` (Keychain key) and `python3 scripts/update-site-release.py --tag vX.Y.Z --asset ParaAir-X.Y.Z.dmg [--windows-tag vX.Y.Z]`, then a pull request with the five files (`site/appcast.xml`, `site/downloads.json` and the three pages).
 
 ### In-app updates (Sparkle)
 
@@ -164,10 +164,55 @@ Trigger: a push to `main` that changes `site/**`, `site.wrangler.jsonc`, `script
 
 - **Where it runs (since 2026-11-24).** `site/` is the static assets of the Worker `paraair-site` in Parafield's Cloudflare account, at the custom domain `https://paraair.parafield.ai`. Since 2026-12-15 the Worker script `site-worker/index.js` runs first (`run_worker_first`): a plain-HTTP request gets a 301 to HTTPS, and every asset response gets the security headers. Cloudflare does not apply `site/_headers` to responses from Worker code, so the Worker sets the same headers itself; `scripts/check-site-worker.mjs` (in the required `site` check and in pages.yml) fails when the two differ. Every request now runs the Worker and counts against the Cloudflare account's Workers request allowance (100,000 a day on the Free plan, including each installed app's daily appcast check); if traffic nears that, move the account to Workers Paid or switch to the zone's Always Use HTTPS setting and drop the script. Wrangler 4.135 no longer creates Pages projects, so a static-assets Worker replaces the old Pages project `paraair` (`paraair.pages.dev`, the owner's personal account).
 - **By hand.** From public `main`, with the same pinned Wrangler the workflow uses and a wrangler login of Parafield's account: `npm ci --prefix .github/deploy-tools --ignore-scripts --no-audit --no-fund`, then `.github/deploy-tools/node_modules/.bin/wrangler deploy -c site.wrangler.jsonc`. Then check the live pages with curl, and the appcast byte for byte (`curl -fsS -o /tmp/appcast.xml https://paraair.parafield.ai/appcast.xml && cmp /tmp/appcast.xml site/appcast.xml`).
-- **Legal pages.** `/terms`, `/cloud-terms`, `/subscription-policy`, `/privacy`, `/acceptable-use`, `/copyright`, `/law-enforcement`, `/legal` and `404.html` are generated from the markdown in the private repository's `docs/legal/`: `python3 -I scripts/build-legal-pages.py --source <paraair-cloud>/docs/legal --effective "<Month D, YYYY>"`. Change the markdown there, then regenerate. Exception: the Windows wording added in #113 and the 2026-12-15 privacy changes (Windows Credential Manager, "your computer", the `/signup/status` paragraph) were made in the HTML and are not in the private markdown yet; a patch for `docs/legal/privacy.md` is kept outside this repository. Bring the markdown up to date before regenerating, or those changes are lost. `site/code-signing.html` is written by hand; the generator only lists it in `/legal` and the footer. Unknown paths get `404.html` with status 404 (`not_found_handling` in `site.wrangler.jsonc`).
+- **Legal pages.** `/terms`, `/cloud-terms`, `/subscription-policy`, `/privacy`, `/acceptable-use`, `/copyright`, `/law-enforcement`, `/legal` and `404.html` are generated from the markdown in the private repository's `docs/legal/`: `python3 -I scripts/build-legal-pages.py --source <paraair-cloud>/docs/legal --effective "<Month D, YYYY>"`. Change the markdown there, then regenerate. Exception: the Windows wording added in #113 and the 2026-12-15 privacy changes (Windows Credential Manager, "your computer", the `/signup/status` paragraph, and the aggregate counters of [Site counters](#site-counters)) were made in the HTML and are not in the private markdown yet; a patch for `docs/legal/privacy.md` is kept outside this repository. Bring the markdown up to date before regenerating, or those changes are lost. `site/code-signing.html` is written by hand; the generator only lists it in `/legal` and the footer. Unknown paths get `404.html` with status 404 (`not_found_handling` in `site.wrangler.jsonc`).
 - **Links, previews and crawler files.** Pages link each other extensionless and root-relative (`/pricing`, `/terms#5`): the Worker answers `/pricing.html` with a 307 to `/pricing`. Every indexed page has a canonical link to its extensionless address, Open Graph and X card tags, and a line in `sitemap.xml` (named in `robots.txt`; Cloudflare may put its managed content signals above that file). `og-card.png` (1200x630, the shared link preview) and `favicon.ico` come from `scripts/build-site-images.sh`, the card from `scripts/og-card.html`. `.well-known/security.txt` publishes `SECURITY.md`'s private-reporting form; its `Expires` must be renewed before it passes, less than a year ahead. `check-site.py` fails on a `.html` page link, a missing canonical or preview tag, a sitemap that differs from the indexed pages, or an expired `security.txt`.
 - **Sign-up switch.** `signup.js` asks `https://cloud.parafield.ai/signup/status` whether ParaAir Cloud's `SELF_SIGNUP` is on (the only `connect-src` beyond the site in `_headers`) and, if it is, swaps every `data-signup="invite"` element for its `data-signup="open"` twin: "Get started" and the free trial instead of "Ask for an invite". Without an answer the pages stay invite-only as written. `/get-started` is the path itself: download, turn on the drive, make the account, start the plan, sign in.
 - **Old address.** alpha 3 to alpha 6 check `https://paraair.pages.dev/appcast.xml`. The old project must keep answering: with a `_redirects` of `/appcast.xml https://paraair.parafield.ai/appcast.xml 301` and `/* https://paraair.parafield.ai/:splat 301` if Sparkle follows a cross-host redirect for the feed, otherwise with a full copy of `site/`. Only the owner's personal Cloudflare login can deploy there.
+
+#### Site counters
+
+Since 2026-12-15 the site Worker counts three kinds of events, in aggregate, in the Workers Analytics Engine dataset `paraair_site` (binding `EVENTS` in `site.wrangler.jsonc`). No cookies, no tracking script in the pages, no third party: the Worker writes each event with `writeDataPoint`, which returns at once, inside `try`/`catch`, so a failed write never changes a response. `scripts/check-site-worker.mjs` tests all of it with a stub `EVENTS`.
+
+| Event (`blob1`, also `index1`) | When | `blob2` | `blob3` | `blob4` | `blob5` | `blob6` |
+|---|---|---|---|---|---|---|
+| `pageview` | a `GET` answered 200 with `text/html` | the page, extensionless, without query (`/pricing`, `/`) | country (`request.cf.country`) | the referring site's host, only for another http(s) site, else empty | `human` or `bot` | empty |
+| `download` | a `GET` of `/download/mac`, `/download/mac-zip`, `/download/windows` (MSI) or `/download/windows-zip` | the platform | country | the release version (`0.1.0-alpha.23`) | `human` or `bot` | empty |
+| `update_check` | a `GET` of `/appcast.xml` whose user agent is Sparkle's, `ParaAir/<CFBundleShortVersionString> Sparkle/<version>` | the app version | country | the Sparkle version | `app` | the build, from a digits-only `?build=` parameter, else empty |
+
+- **Not counted or stored:** IP addresses, user agent strings, full referrers (path or query), cookies, city or network, or any per-visitor or per-install identifier. The bot flag is a user-agent check (bot, crawl, spider, link-preview fetchers, headless browsers, command-line clients, and no user agent at all); only the flag is kept. Assets (CSS, images, the feed itself for non-Sparkle clients), errors, redirects and `HEAD` requests write nothing. A page served from the browser's cache never reaches the Worker and is not counted.
+- **Downloads.** The pages link `/download/mac` (each button's `href`, so it works without JavaScript), `/download/windows` (`data-win-download`, which `download.js` swaps in on Windows) and `/download/windows-zip`. The Worker answers each with a 302 (`Cache-Control: no-store`) to the matching entry of `site/downloads.json`, which `scripts/update-site-release.py` writes, and follows only `https://github.com/parafieldai/ParaAir/releases/download/...` URLs; anything else, or a missing file, sends the visitor to the releases page and counts nothing. `check-site.py` and `check-download.mjs` fail when `downloads.json` does not name each platform's asset for a release tag, or when a page links a release asset directly.
+- **Update checks** are a proxy for daily active installs: each running Mac app with automatic checks on fetches the feed about once a day (`SUScheduledCheckInterval` 86400), plus manual "Check for Updates". Sparkle sends `CFBundleShortVersionString`, which is `0.1.0` for every alpha so far, not the build. To tell builds apart, the app would have to add the build as a query parameter (Sparkle's `feedParameters(for:sendingSystemProfile:)` delegate); the Worker already stores a digits-only `?build=` in `blob6`. That is an app change and a privacy-policy change, not made yet.
+- **Retention and cost.** Analytics Engine keeps data for three months. Each event is one data point; Workers Paid includes 10 million a month and 1 million SQL queries.
+- **Reading the numbers.** Create a Cloudflare API token (My Profile > API Tokens > Create Custom Token) with **Account > Account Analytics > Read** on Parafield's account, then `CF_ANALYTICS_TOKEN=<token> node scripts/site-metrics.mjs [days]` (default 7). It prints daily page views, the top pages, downloads by platform and version, and update checks by version per day; with no token it says which token to create and exits 1. It reads the account from `CLOUDFLARE_ACCOUNT_ID`, else `site.wrangler.jsonc`. The same queries by hand, always weighting by `_sample_interval` in case Analytics Engine samples:
+
+```bash
+curl -fsS "https://api.cloudflare.com/client/v4/accounts/<account_id>/analytics_engine/sql" \
+  --header "Authorization: Bearer $CF_ANALYTICS_TOKEN" --data "<query>"
+```
+
+```sql
+-- Page views per day, people and bots
+SELECT formatDateTime(timestamp, '%Y-%m-%d') AS day, blob5 AS visitor, SUM(_sample_interval) AS views
+FROM paraair_site WHERE blob1 = 'pageview' AND timestamp > NOW() - INTERVAL '30' DAY
+GROUP BY day, visitor ORDER BY day, visitor
+
+-- Downloads by platform and version
+SELECT blob2 AS platform, blob4 AS version, blob5 AS visitor, SUM(_sample_interval) AS downloads
+FROM paraair_site WHERE blob1 = 'download' AND timestamp > NOW() - INTERVAL '30' DAY
+GROUP BY platform, version, visitor ORDER BY platform, version, visitor
+
+-- Update checks per day by app version and build
+SELECT formatDateTime(timestamp, '%Y-%m-%d') AS day, blob2 AS version, blob6 AS build, SUM(_sample_interval) AS checks
+FROM paraair_site WHERE blob1 = 'update_check' AND timestamp > NOW() - INTERVAL '30' DAY
+GROUP BY day, version, build ORDER BY day, version, build
+
+-- Page views by country, or by referring site (blob4), people only
+SELECT blob3 AS country, SUM(_sample_interval) AS views
+FROM paraair_site WHERE blob1 = 'pageview' AND blob5 = 'human' AND timestamp > NOW() - INTERVAL '30' DAY
+GROUP BY country ORDER BY views DESC LIMIT 20
+```
+
+The dataset is created by the first write after the deploy; until then the SQL API reports an unknown table. `privacy.html` (sections 2, 4.1, 5.5, 5.11, 6, 12 and 16.3), the pricing FAQ and `README.md` describe this counting; change them with it.
 
 ### Secrets and variables
 

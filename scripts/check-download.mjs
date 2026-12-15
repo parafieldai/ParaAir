@@ -2,8 +2,10 @@
 // Verifies site/download.js selects the right OS package (Mac .dmg vs Windows .msi),
 // swaps laptop/panel images and SVG hrefs, updates document.title and aria-labels,
 // and dispatches paraair-os-change events across OS detection, ?os= overrides, and clicks.
-// Also reads site/index.html, pricing.html and get-started.html: each button's data-win-download is the release MSI,
-// the portable ZIP link comes from the same release, and a Windows-only note links to /code-signing.
+// Also reads site/index.html, pricing.html and get-started.html: each button links /download/mac and has
+// data-win-download="/download/windows", the portable ZIP link is /download/windows-zip (the Worker answers each with a
+// 302 to its entry in site/downloads.json and counts it), the version labels match the releases downloads.json names,
+// and a Windows-only note links to /code-signing. downloads.json itself must name a release asset for each platform.
 //
 //   node scripts/check-download.mjs [path/to/download.js]
 import { readFileSync } from "node:fs";
@@ -25,8 +27,8 @@ function makeAttrElement(initialAttrs, dataset = {}) {
 }
 
 function makePage() {
-  const macHref = "https://github.com/parafieldai/ParaAir/releases/download/v0.1.0-alpha.15/ParaAir-0.1.0-alpha.15.dmg";
-  const winHref = "https://github.com/parafieldai/ParaAir/releases/download/v0.1.0-alpha.14/ParaAir-0.1.0-alpha.14-windows-x64.msi";
+  const macHref = "/download/mac";
+  const winHref = "/download/windows";
   const label = { textContent: "Download for Mac" };
   const button = makeAttrElement({ href: macHref }, { winDownload: winHref });
   button.querySelector = (sel) => (sel === "[data-release-button-label]" ? label : null);
@@ -161,34 +163,74 @@ assertState("interactive switched to windows", interactive, "windows");
 interactive.clickSwitch("mac");
 assertState("interactive switched back to mac", interactive, "mac");
 
-// The pages themselves: every download button offers the Mac .dmg by default and the Windows MSI installer
-// as data-win-download, the portable ZIP stays a secondary link from the same release, and the Windows copy
-// near the download says the build isn't code signed yet (with a link to /code-signing).
-const PAGES = ["index.html", "pricing.html", "get-started.html"];
+// The redirect targets: site/downloads.json names, for each /download/<platform> route, a release tag and that
+// release's asset (scripts/update-site-release.py writes it; check-site.py checks the same).
 const RELEASE = "https://github.com/parafieldai/ParaAir/releases/download/";
+const ASSETS = {
+  mac: (v) => `ParaAir-${v}.dmg`,
+  "mac-zip": (v) => `ParaAir-${v}.zip`,
+  windows: (v) => `ParaAir-${v}-windows-x64.msi`,
+  "windows-zip": (v) => `ParaAir-${v}-windows-x64.zip`,
+};
+const TAG = /^v\d+\.\d+\.\d+(?:-(?:win-)?(?:alpha|beta|rc)\.\d+)?$/;
 let pageChecks = 0;
 function pageFail(page, message) {
   failed += 1;
   console.error(`download check FAIL [${page}]: ${message}`);
 }
+let downloads = {};
+try {
+  downloads = JSON.parse(readFileSync(join(root, "site", "downloads.json"), "utf8"));
+} catch (error) {
+  pageFail("downloads.json", `not readable JSON: ${error.message}`);
+}
+for (const [platform, asset] of Object.entries(ASSETS)) {
+  const entry = downloads[platform];
+  if (!entry || !TAG.test(entry.tag ?? "")) {
+    pageFail("downloads.json", `${platform}: no release tag (${JSON.stringify(entry?.tag)})`);
+    continue;
+  }
+  const want = `${RELEASE}${entry.tag}/${asset(entry.tag.slice(1))}`;
+  if (entry.url !== want) pageFail("downloads.json", `${platform}: url ${entry.url}, want ${want}`);
+}
+if (downloads.windows?.tag !== downloads["windows-zip"]?.tag) {
+  pageFail("downloads.json", "the MSI and the portable ZIP come from different releases");
+}
+// "v0.1.0-alpha.23" as the pages label it: "0.1.0&nbsp;alpha&nbsp;23" (scripts/update-site-release.py, label()).
+function label(tag) {
+  const m = (tag ?? "").match(/^v(\d+\.\d+\.\d+)(?:-(win-)?(alpha|beta|rc)\.(\d+))?$/);
+  if (!m) return null;
+  return (m[3] ? `${m[1]} ${m[2] ? "win " : ""}${m[3]} ${m[4]}` : m[1]).replaceAll(" ", "&nbsp;");
+}
+
+// The pages themselves: every download button links /download/mac by default and /download/windows (the MSI
+// installer) as data-win-download, so it works without JavaScript; the portable ZIP stays a secondary link; the
+// version labels name the releases in downloads.json; and the Windows copy near the download says the build isn't
+// code signed yet (with a link to /code-signing).
+const PAGES = ["index.html", "pricing.html", "get-started.html"];
 for (const page of PAGES) {
   const html = readFileSync(join(root, "site", page), "utf8");
+  if (html.includes(RELEASE)) pageFail(page, "links a release asset directly; use the /download/ routes");
   const buttons = html.match(/<a\b[^>]*\bdata-release-download\b[^>]*>/g) ?? [];
   if (!buttons.length) pageFail(page, "no data-release-download button");
-  const winTags = new Set();
   for (const tag of buttons) {
     const href = tag.match(/\bhref="([^"]*)"/)?.[1] ?? "";
     const win = tag.match(/\bdata-win-download="([^"]*)"/)?.[1] ?? "";
-    if (!(href.startsWith(RELEASE) && href.endsWith(".dmg"))) pageFail(page, `button href is not a release .dmg: ${href}`);
-    const m = win.match(/^https:\/\/github\.com\/parafieldai\/ParaAir\/releases\/download\/v([^/]+)\/ParaAir-([^/]+)-windows-x64\.msi$/);
-    if (!m || m[1] !== m[2]) pageFail(page, `data-win-download is not the release MSI: ${win}`);
-    else winTags.add(m[1]);
+    if (href !== "/download/mac") pageFail(page, `button href is ${href}, want /download/mac`);
+    if (win !== "/download/windows") pageFail(page, `data-win-download is ${win}, want /download/windows`);
   }
   const zips = [...html.matchAll(/<a\b[^>]*\bdata-win-zip\b[^>]*\bhref="([^"]*)"/g)].map((z) => z[1]);
   if (!zips.length) pageFail(page, "no data-win-zip link to the portable ZIP");
   for (const zip of zips) {
-    const m = zip.match(/^https:\/\/github\.com\/parafieldai\/ParaAir\/releases\/download\/v([^/]+)\/ParaAir-([^/]+)-windows-x64\.zip$/);
-    if (!m || m[1] !== m[2] || !winTags.has(m[1])) pageFail(page, `data-win-zip is not the portable ZIP from the MSI's release: ${zip}`);
+    if (zip !== "/download/windows-zip") pageFail(page, `data-win-zip href is ${zip}, want /download/windows-zip`);
+  }
+  for (const [marker, platform] of [["data-release-label", "mac"], ["data-win-label", "windows"]]) {
+    const want = label(downloads[platform]?.tag);
+    const found = [...html.matchAll(new RegExp(`<([a-z]+)\\b[^>]*\\b${marker}\\b[^>]*>([^<]*)</\\1>`, "g"))].map((x) => x[2]);
+    if (!found.length) pageFail(page, `no ${marker} element`);
+    for (const text of found) {
+      if (text !== want) pageFail(page, `${marker} says ${text}, but downloads.json offers ${downloads[platform]?.tag}`);
+    }
   }
   const signingNote = /<p\b[^>]*\bdata-os="windows"[^>]*>[^]*?<\/p>/g;
   const notes = [...html.matchAll(signingNote)].filter((p) => /SmartScreen/.test(p[0]) && /href="\/code-signing"/.test(p[0]));
@@ -197,4 +239,4 @@ for (const page of PAGES) {
 }
 
 if (failed > 0) process.exit(1);
-console.log(`download check PASS: ${checks.length} OS detection cases + image/title/aria swaps + interactive switch + ${pageChecks} pages (MSI, ZIP, signing note)`);
+console.log(`download check PASS: ${checks.length} OS detection cases + image/title/aria swaps + interactive switch + downloads.json + ${pageChecks} pages (/download/ links, labels, signing note)`);
