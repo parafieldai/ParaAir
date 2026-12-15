@@ -19,7 +19,7 @@ enum VolumeUnmount {
     static func unmount(_ path: String, timeout: TimeInterval = 30) throws {
         #if canImport(DiskArbitration)
         let isBlockDevice = MountController.mountedVolumes()
-            .first(where: { $0.mountPoint == path })?.source.hasPrefix("/dev/disk") ?? false
+            .first(where: MountedVolume.listed(at: path))?.source.hasPrefix("/dev/disk") ?? false
         guard let session = DASessionCreate(nil),
               let disk = DADiskCreateFromVolumePath(nil, session, URL(fileURLWithPath: path) as CFURL) else {
             throw DriveError(ENODEV, "macOS did not recognize this mounted volume")

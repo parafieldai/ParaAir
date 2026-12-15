@@ -614,6 +614,9 @@ private final class FakeSystem {
     var refreshWrites = false
     var onRefresh: ((String) -> Void)?
     var macOS = 27
+    /// The direct route's /sbin/mount calls (their arguments) and the mount points unmounted; both succeed.
+    var mounts: [[String]] = [], unmounts: [String] = []
+    var onMount: (([String]) -> Void)?, onUnmount: ((String) -> Void)?
     var system: CLISystem {
         CLISystem(appInfo: { [unowned self] _ in installed ? .init(bundleID: "dev.streamdrive.app", version: "0.2.0", build: "42") : nil },
                   isRunning: { [unowned self] _ in running },
@@ -631,7 +634,9 @@ private final class FakeSystem {
                       parentCalls += 1
                       if let gone = parentGoneAtCall, parentCalls >= gone { return 1 }
                       return parent },
-                  outputClosed: { [unowned self] in outputClosed })
+                  outputClosed: { [unowned self] in outputClosed },
+                  mount: { [unowned self] arguments in mounts.append(arguments); onMount?(arguments); return 0 },
+                  unmount: { [unowned self] point in unmounts.append(point); onUnmount?(point) })
     }
 }
 
@@ -840,6 +845,51 @@ extension CLIApplicationTests {
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: point.path), ["existing.txt"])
     }
 
+    /// A mount point typed through a symbolic link (link/mnt) is the mount macOS lists at the resolved path (real/mnt)
+    /// for every check: the direct route confirms the mount, status and a second mount see it, and unmount confirms it
+    /// went away (or refuses while it is still listed).
+    func testMountPointTypedThroughASymbolicLinkIsTheListedMount() throws {
+        try XCTSkipIf(!ProcessInfo.processInfo.isOperatingSystemAtLeast(StandInDiskConfig.minimumMacOS15)
+                      || StandInDiskConfig.isMacOS15StandInPlatform, "The direct mount route runs on macOS 26 and later")
+        let root = try temporaryDirectory()
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let state = root.appendingPathComponent("state"), data = root.appendingPathComponent("data")
+        let real = root.appendingPathComponent("real"), link = root.appendingPathComponent("link")
+        for folder in [data, real] { try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true) }
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: real)
+        let typed = link.appendingPathComponent("mnt").path
+        let listed = CLIApplication.canonicalLocalPath(real.appendingPathComponent("mnt").path)
+        XCTAssertNotEqual(typed, listed)
+
+        let fake = FakeSystem()
+        fake.onMount = { _ in fake.mounted = [MountedVolume(mountPoint: listed, type: "streamdrive")] }
+        fake.onUnmount = { _ in fake.mounted = [] }
+        let app = CLIApplication(environment: ["STREAMDRIVE_HOME": state.path], system: fake.system)
+        XCTAssertEqual(app.run(["connect", "fixture", "--fixture-root", data.path, "--min-free-mib", "0"]).exitCode, 0)
+        let helper = CLIApplication(environment: ["STREAMDRIVE_HOME": state.path, "PARAAIR_MOUNT_ROUTE": "direct"], system: fake.system)
+        let mounted = helper.run(["mount", "fixture", "--mount-point", typed])
+        XCTAssertEqual(mounted.exitCode, 0, mounted.stderr)
+        XCTAssertEqual(fake.mounts.count, 1)
+        XCTAssertEqual(try ProfileStore(root: state).load("fixture").mountPoint, typed)
+        XCTAssertEqual(try object(helper.run(["status", "fixture", "--json"]))["mounted"] as? Bool, true)
+        let again = helper.run(["mount", "fixture", "--mount-point", typed])
+        XCTAssertNotEqual(again.exitCode, 0)
+        XCTAssertTrue(again.stderr.contains("already mounted"), again.stderr)
+        XCTAssertEqual(fake.mounts.count, 1)
+
+        let unmounted = helper.run(["unmount", "fixture"])
+        XCTAssertEqual(unmounted.exitCode, 0, unmounted.stderr)
+        XCTAssertEqual(fake.unmounts, [typed])
+        XCTAssertEqual(try object(helper.run(["status", "fixture", "--json"]))["mounted"] as? Bool, false)
+
+        // A volume still listed at the resolved path after unmounting is still this mount.
+        XCTAssertEqual(helper.run(["mount", "fixture", "--mount-point", typed]).exitCode, 0)
+        fake.onUnmount = nil
+        let busy = helper.run(["unmount", "fixture"])
+        XCTAssertNotEqual(busy.exitCode, 0)
+        XCTAssertTrue(busy.stderr.contains("still mounted"), busy.stderr)
+    }
+
     /// macOS 26: the app's /Volumes helper takes "<name> 2" when another volume has the name, and the CLI follows the
     /// folder the app saved, for this mount and the next.
     func testMountOnMacOS26FollowsTheFolderTheAppChose() throws {
@@ -1018,6 +1068,33 @@ extension CLIApplicationTests {
         let outside = app.run(["versions", "/Volumes/Other/x.json", "--json"])
         XCTAssertEqual(outside.exitCode, 15); XCTAssertEqual(try object(outside)["code"] as? String, "not_mounted")
         XCTAssertEqual(app.run(["versions", "/tmp/x.json"]).exitCode, 15)
+    }
+
+    /// A drive whose saved mount point goes through a symbolic link (link/ParaOS, listed by macOS as real/ParaOS): a
+    /// path spelled either way resolves to it, and a page of changes is refreshed through the mount.
+    func testCollaborationFindsADriveMountedThroughASymbolicLink() throws {
+        let (app, root, fake, _) = try mountedCloud()
+        let real = root.appendingPathComponent("real"), link = root.appendingPathComponent("link")
+        try FileManager.default.createDirectory(at: real.appendingPathComponent("ParaOS"), withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: real)
+        let saved = link.appendingPathComponent("ParaOS").path
+        let listed = CLIApplication.canonicalLocalPath(real.appendingPathComponent("ParaOS").path)
+        XCTAssertNotEqual(saved, listed)
+        let store = ProfileStore(root: root)
+        var profile = try store.load("ParaOS"); profile.mountPoint = saved
+        try store.save(profile, overwrite: true)
+        fake.mounted = [MountedVolume(mountPoint: listed, type: "streamdrive")]
+
+        for path in [saved + "/records/x.json", listed + "/records/x.json"] {
+            let page = app.run(["versions", path, "--json"])
+            XCTAssertEqual(page.exitCode, 0, path + ": " + page.stderr)
+            XCTAssertEqual(try object(page)["path"] as? String, "/records/x.json", path)
+        }
+        XCTAssertEqual(app.run(["versions", link.appendingPathComponent("Other/x.json").path]).exitCode, 15)
+
+        XCTAssertEqual(app.run(["changes", "ParaOS", "--since", "10", "--json"]).exitCode, 0)
+        XCTAssertFalse(fake.refreshed.isEmpty, "the page's folders were refreshed through the mount")
+        XCTAssertEqual(Set(fake.refreshed.map(\.1)), [saved])
     }
 
     func testRestoreVersionReportsConflictsAndTheNewVersion() throws {

@@ -515,11 +515,11 @@ final class CLIApplication {
             }
             guard let requested = wanted else { throw CLIUsageError(message: "Set --mount-point when connecting or mounting this profile") }
             let point = try prepareMountPoint(requested, stateRoot: stateRoot, profile: profile)
-            let output = try SystemCommands.run(executable: "/sbin/mount", arguments: MountController.mountArguments(profile: name, stateRoot: stateRoot.path, mountPoint: point))
-            guard output.exitCode == 0 else {
-                throw DriveError(EIO, "macOS could not mount the profile (exit \(output.exitCode)). Install and enable the signed ParaAir filesystem extension, then run doctor.")
+            let exitCode = try system.mount(MountController.mountArguments(profile: name, stateRoot: stateRoot.path, mountPoint: point))
+            guard exitCode == 0 else {
+                throw DriveError(EIO, "macOS could not mount the profile (exit \(exitCode)). Install and enable the signed ParaAir filesystem extension, then run doctor.")
             }
-            guard MountController.mountedVolumes().contains(where: { $0.mountPoint == point && $0.isStreamDrive }) else {
+            guard streamDriveMounted(at: point) else {
                 throw DriveError(EIO, "macOS returned success, but the ParaAir mount could not be confirmed. Inspect the volume before retrying.")
             }
             profile.mountPoint = point
@@ -528,8 +528,8 @@ final class CLIApplication {
         case .unmount(let name):
             let profile = try store.load(name)
             let point = try mountedPoint(profile)
-            try VolumeUnmount.unmount(point)
-            guard !MountController.mountedVolumes().contains(where: { $0.mountPoint == point && $0.isStreamDrive }) else {
+            try system.unmount(point)
+            guard !streamDriveMounted(at: point) else {
                 throw DriveError(EBUSY, "The ParaAir volume is still mounted")
             }
             return try render(ProfileReference(profile: name, backend: profile.backend.rawValue, mountPoint: point, mounted: false), invocation: invocation, text: "Unmounted '\(name)'.\n")
@@ -663,7 +663,7 @@ final class CLIApplication {
                                   message: ExtensionSetupGuidance.turnOn)
         }
         // FSKit's own mount (macOS 27) uses exactly that name; on macOS 26 the app picks the next free one itself.
-        if system.macOSMajorVersion() >= 27, system.mountedVolumes().contains(where: { $0.mountPoint == point }) {
+        if system.macOSMajorVersion() >= 27, system.mountedVolumes().contains(where: MountedVolume.listed(at: point)) {
             throw DriveError(EBUSY, "Another volume is already mounted at \(point)")
         }
         try system.openURL(app.path, CLISystem.mountURL(profile: profile.name, stateDirectory: stateRoot.standardizedFileURL.path))
@@ -673,7 +673,7 @@ final class CLIApplication {
         let store = ProfileStore(root: stateRoot)
         let mountedAt = { () -> String? in
             guard let saved = (try? store.load(profile.name))?.mountPoint, saved.hasPrefix("/Volumes/") else { return nil }
-            return self.system.mountedVolumes().contains { $0.mountPoint == saved && $0.isStreamDrive } ? saved : nil
+            return self.streamDriveMounted(at: saved) ? saved : nil
         }
         for _ in 0..<waitSeconds {
             if mountedAt() != nil { break }
@@ -702,20 +702,17 @@ final class CLIApplication {
             return ResolvedTarget(profile: try ProfileStore(root: root).load(name), root: root, path: try canonicalPath(path))
         case .mounted(let value):
             let full = URL(fileURLWithPath: (value as NSString).expandingTildeInPath).standardizedFileURL.path
-            let volume = system.mountedVolumes().filter { $0.isStreamDrive && (full == $0.mountPoint || full.hasPrefix($0.mountPoint + "/")) }
-                .max { $0.mountPoint.utf8.count < $1.mountPoint.utf8.count }
-            guard let volume else {
+            guard let (volume, rest) = streamDriveVolume(containing: full) else {
                 throw CLIOutcomeError(outcome: .notMounted, message: "\(displayName(value)) isn’t on a mounted ParaAir drive")
             }
             let candidates = knownRoots(explicit: invocation.stateDirectory).flatMap { root in
                 ((try? ProfileStore(root: root).list()) ?? []).map { (root: root, profile: $0) }
             }
             let volumeName = (volume.mountPoint as NSString).lastPathComponent
-            guard let found = candidates.first(where: { $0.profile.mountPoint == volume.mountPoint })
+            guard let found = candidates.first(where: { $0.profile.mountPoint.map { MountedVolume.listed(at: $0)(volume) } ?? false })
                     ?? candidates.first(where: { ($0.profile.finderName == volumeName || $0.profile.name == volumeName) && $0.profile.mountPoint == nil }) else {
                 throw CLIOutcomeError(outcome: .notMounted, message: "No ParaAir profile in the known state folders is mounted at \(displayName(volume.mountPoint)); pass --state-dir")
             }
-            let rest = String(full.dropFirst(volume.mountPoint.count))
             return ResolvedTarget(profile: found.profile, root: found.root, path: try canonicalPath(rest.isEmpty ? "/" : rest))
         }
     }
@@ -860,7 +857,7 @@ final class CLIApplication {
     /// acts on a line at once could get a file's new bytes cut to its old size until the app's own feed catches up.
     private func refreshMounted(_ folders: [String], engine: Engine, profile: DriveProfile) {
         guard !folders.isEmpty, let point = profile.mountPoint,
-              system.mountedVolumes().contains(where: { $0.mountPoint == point && $0.isStreamDrive }) else { return }
+              streamDriveMounted(at: point) else { return }
         // The extension records its refresh in wall-clock time. At most 60 waits of 50 ms.
         let since = Date()
         let touched = folders.filter { system.refreshFolder($0, point) }
@@ -872,7 +869,33 @@ final class CLIApplication {
     }
     private func mounted(_ profile: DriveProfile) -> Bool {
         guard let point = profile.mountPoint else { return false }
-        return MountController.mountedVolumes().contains { $0.mountPoint == point && $0.isStreamDrive }
+        return streamDriveMounted(at: point)
+    }
+    /// Whether a ParaAir volume is mounted at `point`, however `point` is spelled (MountedVolume.listed(at:)).
+    private func streamDriveMounted(at point: String) -> Bool {
+        let matches = MountedVolume.listed(at: point)
+        return system.mountedVolumes().contains { $0.isStreamDrive && matches($0) }
+    }
+    /// The mounted ParaAir volume a local path is on, and the rest of the path below its mount point ("" at the mount
+    /// point itself). A path spelled through a symbolic link (/tmp/x/a, where macOS lists /private/tmp/x) is matched by
+    /// resolving its leading folders one at a time until one is a mount point, so links inside the drive are never
+    /// followed.
+    private func streamDriveVolume(containing full: String) -> (volume: MountedVolume, rest: String)? {
+        let drives = system.mountedVolumes().filter(\.isStreamDrive)
+        if let volume = drives.filter({ full == $0.mountPoint || full.hasPrefix($0.mountPoint + "/") })
+            .max(by: { $0.mountPoint.utf8.count < $1.mountPoint.utf8.count }) {
+            return (volume, String(full.dropFirst(volume.mountPoint.count)))
+        }
+        let components = Array(URL(fileURLWithPath: full).pathComponents.dropFirst())
+        var prefix = URL(fileURLWithPath: "/")
+        for (index, component) in components.enumerated() {
+            prefix.appendPathComponent(component)
+            let canonical = Self.canonicalLocalPath(prefix.path)
+            if let volume = drives.first(where: { $0.mountPoint == canonical }) {
+                return (volume, components[(index + 1)...].map { "/" + $0 }.joined())
+            }
+        }
+        return nil
     }
     private func mountedPoint(_ profile: DriveProfile) throws -> String {
         guard let point = profile.mountPoint, mounted(profile) else { throw DriveError(ENODEV, "This profile is not mounted as a ParaAir volume") }
@@ -1141,3 +1164,14 @@ private struct FeedStart: Encodable { var following: Bool; var cursor: Int64 }
 private struct FeedReset: Encodable { var reset: Bool; var cursor: Int64 }
 private struct DoctorCheck: Encodable { var name: String; var state: String; var detail: String }
 private struct DoctorResult: Encodable { var stateDirectory: String; var profiles: [String]; var checks: [DoctorCheck] }
+
+extension MountedVolume {
+    /// A test for whether a listed volume is mounted at `point`. macOS lists mount points with symbolic links resolved
+    /// (/private/tmp/x), while a saved or typed point may keep a shorter spelling (/tmp/x), so `point` also matches in
+    /// canonical form. Only `point` is resolved, never the listed volumes, so an unresponsive network volume mounted
+    /// elsewhere can't stall the check.
+    static func listed(at point: String) -> (MountedVolume) -> Bool {
+        let canonical = CLIApplication.canonicalLocalPath(point)
+        return { $0.mountPoint == point || $0.mountPoint == canonical }
+    }
+}

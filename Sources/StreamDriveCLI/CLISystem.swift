@@ -94,6 +94,10 @@ struct CLISystem {
     /// Makes a write to a pipe nobody reads fail with EPIPE instead of killing the process (SIGPIPE), so a follower
     /// whose reader closed exits 0.
     var ignoreBrokenPipe: () -> Void = {}
+    /// Runs /sbin/mount with these arguments (the direct mount route) and returns its exit status.
+    var mount: (_ arguments: [String]) throws -> Int32 = { try SystemCommands.run(executable: "/sbin/mount", arguments: $0).exitCode }
+    /// Unmounts the volume at a mount point (VolumeUnmount.unmount).
+    var unmount: (_ mountPoint: String) throws -> Void = { try VolumeUnmount.unmount($0) }
 
     /// Opens ParaAir's own sign-in (Storage Settings → ParaAir Cloud). The code is typed in the browser, never here.
     static let signInURL = URL(string: "paraair://cloud/sign-in")!
