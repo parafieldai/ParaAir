@@ -1170,23 +1170,24 @@ final class MenuModel: ObservableObject {
             if sidebarAttempts.insert(identity).inserted { addToSidebar(profile, automatically: true) }
         }
     }
-    /// FSKit's own mount (macOS 27 and later, with the entitlement). Without it (macOS 26) the mount helper runs
-    /// /sbin/mount -F, on a folder in /Volumes that ParaAir's /Volumes helper makes (VolumesHelper).
+    /// FSKit's own mount (macOS 27 and later, with the entitlement). Before macOS 27 the mount helper attaches the
+    /// drive's stand-in disk (StandInDiskConfig). On 27 without it, the helper runs /sbin/mount -F, on a folder in
+    /// /Volumes that ParaAir's /Volumes helper makes (VolumesHelper).
     var nativeMountAvailable: Bool {
         if #available(macOS 27.0, *), ParaAirHasNativeMountEntitlement(),
            NativeMountOperation.enabledByConfiguration(Bundle.main.infoDictionary ?? [:]) { return true }
         return false
     }
-    /// macOS 26: the drive goes in /Volumes (its mount point is there, or not chosen yet, which means /Volumes/<name>)
-    /// through ParaAir's /Volumes helper. On macOS 15.6–15.8 Disk Arbitration mounts directly in /Volumes via the
-    /// stand-in disk image with no root helper needed.
+    /// The drive goes in /Volumes (its mount point is there, or not chosen yet, which means /Volumes/<name>) through
+    /// ParaAir's /Volumes helper. On macOS 15.6 to 26 Disk Arbitration mounts directly in /Volumes via the stand-in
+    /// disk image with no root helper needed.
     func usesVolumesHelper(_ profile: DriveProfile) -> Bool {
         guard volumesHelperRoute else { return false }
         return profile.mountPoint.map { $0.hasPrefix("/Volumes/") } ?? true
     }
-    /// This Mac mounts drives in /Volumes through the helper: macOS 26, or 27 without FSKit's own mount.
+    /// This Mac mounts drives in /Volumes through the helper: macOS 27 without FSKit's own mount.
     private var volumesHelperRoute: Bool {
-        !nativeMountAvailable && ProcessInfo.processInfo.isOperatingSystemAtLeast(StandInDiskConfig.macOS26)
+        !nativeMountAvailable && ProcessInfo.processInfo.isOperatingSystemAtLeast(StandInDiskConfig.macOS27)
     }
     /// The FSKit setup step registers the /Volumes helper too, when the drive will need it and it isn't registered yet,
     /// so a first setup asks for both switches in one trip to Login Items & Extensions instead of a second trip after

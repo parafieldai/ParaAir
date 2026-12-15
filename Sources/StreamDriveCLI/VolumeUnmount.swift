@@ -43,7 +43,7 @@ enum VolumeUnmount {
             }
             throw DriveError(EIO, "macOS rejected unmounting (Disk Arbitration status \(status)); pending writes are retained.")
         }
-        // On macOS 15 block-device stand-in mounts, also eject the whole virtual disk so no image lingers in Disk Utility.
+        // On block-device stand-in mounts (macOS 15.6 to 26), also eject the whole virtual disk so no image lingers in Disk Utility.
         if isBlockDevice {
             let ejectTarget = DADiskCopyWholeDisk(disk) ?? disk
             let ejectCompletion = Completion(session: session)

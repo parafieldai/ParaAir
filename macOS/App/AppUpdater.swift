@@ -170,7 +170,7 @@ enum ParaAirVolumes {
     }
 
     /// ParaAir's mounted drives with the state folder each was mounted from: an FSKit mount names it in its source, as a
-    /// file URL (NativeMountOperation.verifyMountedResource) or a plain path; on macOS 15 stand-in mounts (`source` is
+    /// file URL (NativeMountOperation.verifyMountedResource) or a plain path; on stand-in disk mounts (`source` is
     /// `/dev/diskN`), `blockDeviceMap` supplies a pre-fetched device-to-stateRoot map so the main actor never blocks on
     /// `hdiutil`.
     nonisolated static func mountedByStateRoot(blockDeviceMap: [String: String] = [:]) -> [(path: String, stateRoot: String?)] {
@@ -221,7 +221,7 @@ enum ParaAirVolumes {
                 try NSWorkspace.shared.unmountAndEjectDevice(at: URL(fileURLWithPath: path, isDirectory: true))
                 return (name, true)
             } catch {
-                // On macOS 15 stand-in block-device mounts, StorageKit-backed eject can fail with 0x10;
+                // On stand-in block-device mounts, StorageKit-backed eject can fail with 0x10;
                 // fall back to direct Disk Arbitration unmount + eject.
                 if ejectViaDiskArbitration(path) { return (name, true) }
                 AppLog.mount.error("eject failed: \(error.localizedDescription, privacy: .public)")

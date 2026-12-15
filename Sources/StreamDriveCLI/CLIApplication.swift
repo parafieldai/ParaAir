@@ -501,16 +501,7 @@ final class CLIApplication {
                 guard system.extensionEnabledInSettings(ParaAirBundle.filesystemIdentifier(forApp: appID ?? ParaAirBundle.releaseApp)) else {
                     throw CLIOutcomeError(outcome: .extensionDisabled, message: ExtensionSetupGuidance.turnOn)
                 }
-                let point = try StandInMount.mount(
-                    stateRoot: stateRoot,
-                    profile: profile,
-                    timeout: wait.map(TimeInterval.init) ?? StandInMount.defaultTimeout,
-                    fromAppHelper: environment["PARAAIR_MOUNT_ROUTE"] == "direct"
-                )
-                profile.mountPoint = point
-                try store.save(profile, overwrite: true)
-                return try render(ProfileReference(profile: name, backend: profile.backend.rawValue, mountPoint: point, mounted: true),
-                                  invocation: invocation, text: "Mounted '\(name)' at \(point).\n")
+                return try mountStandIn(&profile, at: nil, store: store, stateRoot: stateRoot, wait: wait, invocation: invocation)
             }
             // Without a mount point, or under /Volumes (which only macOS can create folders in), the app mounts the drive
             // through FSKit at /Volumes/<profile>, as its own Connect button does. The app's own mount helper (this CLI,
@@ -518,6 +509,16 @@ final class CLIApplication {
             let wanted = override.map(absolutePath) ?? profile.mountPoint
             if environment["PARAAIR_MOUNT_ROUTE"] != "direct", wanted == nil || wanted!.hasPrefix("/Volumes/") {
                 return try mountThroughApp(profile, stateRoot: stateRoot, requested: wanted, waitSeconds: wait ?? 90, invocation: invocation)
+            }
+            if system.isMacOS26StandInPlatform() {
+                // As on macOS 15: with the switch off, the disk would only show as unreadable.
+                if let app = try? installedApp(), system.extensionState(app.path, app.bundleID) == "disabled" {
+                    throw CLIOutcomeError(outcome: .extensionDisabled, message: ExtensionSetupGuidance.turnOn)
+                }
+                // macOS makes and names the folder in /Volumes itself; any other mount point is an empty folder here.
+                let folder = try wanted.flatMap { $0.hasPrefix("/Volumes/") ? nil : $0 }
+                    .map { try prepareMountPoint($0, stateRoot: stateRoot, profile: profile) }
+                return try mountStandIn(&profile, at: folder, store: store, stateRoot: stateRoot, wait: wait, invocation: invocation)
             }
             guard let requested = wanted else { throw CLIUsageError(message: "Set --mount-point when connecting or mounting this profile") }
             let point = try prepareMountPoint(requested, stateRoot: stateRoot, profile: profile)
@@ -941,6 +942,19 @@ final class CLIApplication {
         return text + ".\n"
     }
 
+    /// Mounts through the stand-in disk (macOS 15.6 to 26) and saves where the drive is.
+    private func mountStandIn(_ profile: inout DriveProfile, at folder: String?, store: ProfileStore, stateRoot: URL, wait: Int?,
+                              invocation: CLIInvocation) throws -> CLIExecution {
+        let listed = try system.standInMount(stateRoot, profile, folder, wait.map(TimeInterval.init) ?? StandInMount.defaultTimeout,
+                                             environment["PARAAIR_MOUNT_ROUTE"] == "direct")
+        // A chosen folder is saved as it was typed, like every other mount; otherwise where macOS lists the drive.
+        let point = folder.flatMap { Self.canonicalLocalPath($0) == Self.canonicalLocalPath(listed) ? $0 : nil } ?? listed
+        profile.mountPoint = point
+        try store.save(profile, overwrite: true)
+        return try render(ProfileReference(profile: profile.name, backend: profile.backend.rawValue, mountPoint: point, mounted: true),
+                          invocation: invocation, text: "Mounted '\(profile.name)' at \(point).\n")
+    }
+
     private func prepareMountPoint(_ requested: String, stateRoot: URL, profile: DriveProfile) throws -> String {
         let point = absolutePath(requested), root = stateRoot.resolvingSymlinksInPath().path
         guard !pathsOverlap(point, root) else { throw DriveError(EINVAL, "Mount point and application state directory must not overlap") }
@@ -1117,9 +1131,9 @@ struct SetupStatus: Encodable {
     var contractVersion = SetupStatus.currentContractVersion
     /// Additions within the contract version that an integration may want to check before using them (open set):
     /// `changes.push`, `changes --follow --push`. `mount.macos26`, the app can open drives in Finder on macOS 26 too (in
-    /// /Volumes, after a one-time OK for its /Volumes helper); reported whatever macOS this runs on. `mount.macos15`, the
-    /// app can open drives on macOS 15.6 to 15.x through the stand-in disk route (StandInMount); also reported whatever
-    /// macOS this runs on. It says nothing about the CPU: Intel support is the CLI bundle's x86_64 slice.
+    /// /Volumes); reported whatever macOS this runs on. `mount.macos15`, the app can open drives on macOS 15.6 to 15.x;
+    /// both use the stand-in disk route (StandInMount). Also reported whatever macOS this runs on. It says nothing about
+    /// the CPU: Intel support is the CLI bundle's x86_64 slice.
     static let currentCapabilities = ["changes.push", "mount.macos26", "mount.macos15"]
     var capabilities = SetupStatus.currentCapabilities
     struct App: Encodable { var installed: Bool; var path: String?; var running: Bool; var version: String?; var build: String? }

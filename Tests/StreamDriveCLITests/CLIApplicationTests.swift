@@ -636,7 +636,10 @@ private final class FakeSystem {
                       return parent },
                   outputClosed: { [unowned self] in outputClosed },
                   mount: { [unowned self] arguments in mounts.append(arguments); onMount?(arguments); return 0 },
-                  unmount: { [unowned self] point in unmounts.append(point); onUnmount?(point) })
+                  unmount: { [unowned self] point in unmounts.append(point); onUnmount?(point) },
+                  // The /sbin/mount route whatever macOS runs the tests; no test ever attaches a real disk.
+                  isMacOS15StandInPlatform: { false }, isMacOS26StandInPlatform: { false },
+                  standInMount: { _, _, _, _, _ in throw DriveError(ENOTSUP, "This test doesn't mount a stand-in disk") })
     }
 }
 
@@ -838,13 +841,74 @@ extension CLIApplicationTests {
         XCTAssertFalse(FileManager.default.fileExists(atPath: StandInDiskConfig.imageURL(stateRoot: state, profileName: "fixture").path))
     }
 
+    /// macOS 26: /sbin/mount can't open a state folder (StandInDiskConfig), so the direct route, which the app's Connect
+    /// button uses, always goes through the stand-in disk. A drive for /Volumes lets macOS choose its folder there, and
+    /// the drive remembers where macOS put it; a folder elsewhere is used as given.
+    func testMacOS26DirectMountUsesTheStandInDisk() throws {
+        let root = try temporaryDirectory(), data = root.appendingPathComponent("data")
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: data, withIntermediateDirectories: true)
+        let state = root.appendingPathComponent("state"), store = ProfileStore(root: state)
+        let fake = FakeSystem()
+        var system = fake.system
+        var asked: [(folder: String?, fromApp: Bool)] = []
+        var lands: (String?) -> String = { $0 ?? "/Volumes/fixture 1" }
+        system.isMacOS15StandInPlatform = { false }
+        system.isMacOS26StandInPlatform = { true }
+        system.standInMount = { folder, profile, point, _, fromApp in
+            XCTAssertEqual(folder.standardizedFileURL.path, state.standardizedFileURL.path)
+            XCTAssertEqual(profile.name, "fixture")
+            asked.append((point, fromApp))
+            return lands(point)
+        }
+        let app = CLIApplication(environment: ["STREAMDRIVE_HOME": state.path], system: system)
+        let helper = CLIApplication(environment: ["STREAMDRIVE_HOME": state.path, "PARAAIR_MOUNT_ROUTE": "direct"], system: system)
+        XCTAssertEqual(app.run(["connect", "fixture", "--fixture-root", data.path, "--min-free-mib", "0"]).exitCode, 0)
+
+        // No mount point yet, then the one saved by the first mount (as after an update from an older version).
+        for saved in [nil, "/Volumes/fixture 1"] {
+            XCTAssertEqual(try store.load("fixture").mountPoint, saved)
+            let mounted = helper.run(["mount", "fixture", "--json"])
+            XCTAssertEqual(mounted.exitCode, 0, mounted.stdout + mounted.stderr)
+            XCTAssertEqual(try object(mounted)["mountPoint"] as? String, "/Volumes/fixture 1")
+        }
+        XCTAssertEqual(asked.map(\.folder), [nil, nil])
+        XCTAssertEqual(asked.map(\.fromApp), [true, true])
+
+        // Outside /Volumes: an empty folder of the person's, made if needed, without asking the app.
+        let point = root.appendingPathComponent("My Drive").path
+        XCTAssertEqual(app.run(["mount", "fixture", "--mount-point", point]).exitCode, 0)
+        XCTAssertEqual(asked.last?.folder, point)
+        XCTAssertEqual(asked.last?.fromApp, false)
+        XCTAssertEqual(try store.load("fixture").mountPoint, point)
+        // A drive found mounted somewhere else is remembered where it really is.
+        lands = { _ in "/Volumes/fixture" }
+        XCTAssertEqual(app.run(["mount", "fixture", "--mount-point", point]).exitCode, 0)
+        XCTAssertEqual(try store.load("fixture").mountPoint, "/Volumes/fixture")
+        // A folder with files in it is never covered.
+        XCTAssertNotEqual(app.run(["mount", "fixture", "--mount-point", data.deletingLastPathComponent().path]).exitCode, 0)
+        XCTAssertEqual(asked.count, 4)
+
+        // With the switch off nothing is attached.
+        fake.extensionState = "disabled"
+        XCTAssertEqual(helper.run(["mount", "fixture"]).exitCode, 13)
+        XCTAssertEqual(asked.count, 4)
+        XCTAssertTrue(fake.mounts.isEmpty && fake.opened.isEmpty)
+    }
+
+    func testStandInDiskAttachArguments() {
+        XCTAssertEqual(StandInMount.attachArguments(imagePath: "/a state/.standin-x.img", mountPoint: nil),
+                       ["attach", "-imagekey", "diskimage-class=CRawDiskImage", "-plist", "/a state/.standin-x.img"])
+        XCTAssertEqual(StandInMount.attachArguments(imagePath: "/a state/.standin-x.img", mountPoint: "/a drive"),
+                       ["attach", "-imagekey", "diskimage-class=CRawDiskImage", "-plist", "-mountpoint", "/a drive", "/a state/.standin-x.img"])
+    }
+
     /// macOS lists a mount with symbolic links resolved (/private/var/folders/…), while the mount point a user types
     /// keeps the short spelling (/var/folders/…). The direct mount route must still see the volume there and refuse
     /// with "busy". The folder holds a file, so if the check ever misses again the request stops at the empty-folder
     /// rule and nothing is mounted.
     func testDirectMountSeesAVolumeListedUnderTheCanonicalPath() throws {
-        try XCTSkipIf(!ProcessInfo.processInfo.isOperatingSystemAtLeast(StandInDiskConfig.minimumMacOS15)
-                      || StandInDiskConfig.isMacOS15StandInPlatform, "The direct mount route runs on macOS 26 and later")
+        try XCTSkipIf(!ProcessInfo.processInfo.isOperatingSystemAtLeast(StandInDiskConfig.minimumMacOS15), "Mounting needs macOS 15.6 or later")
         let root = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
         let state = root.appendingPathComponent("state"), data = root.appendingPathComponent("data")
@@ -874,8 +938,7 @@ extension CLIApplicationTests {
     /// for every check: the direct route confirms the mount, status and a second mount see it, and unmount confirms it
     /// went away (or refuses while it is still listed).
     func testMountPointTypedThroughASymbolicLinkIsTheListedMount() throws {
-        try XCTSkipIf(!ProcessInfo.processInfo.isOperatingSystemAtLeast(StandInDiskConfig.minimumMacOS15)
-                      || StandInDiskConfig.isMacOS15StandInPlatform, "The direct mount route runs on macOS 26 and later")
+        try XCTSkipIf(!ProcessInfo.processInfo.isOperatingSystemAtLeast(StandInDiskConfig.minimumMacOS15), "Mounting needs macOS 15.6 or later")
         let root = try temporaryDirectory()
         addTeardownBlock { try? FileManager.default.removeItem(at: root) }
         let state = root.appendingPathComponent("state"), data = root.appendingPathComponent("data")
@@ -915,7 +978,7 @@ extension CLIApplicationTests {
         XCTAssertTrue(busy.stderr.contains("still mounted"), busy.stderr)
     }
 
-    /// macOS 26: the app's /Volumes helper takes "<name> 2" when another volume has the name, and the CLI follows the
+    /// macOS 26: the drive gets another folder ("<name> 2") when another volume has the name, and the CLI follows the
     /// folder the app saved, for this mount and the next.
     func testMountOnMacOS26FollowsTheFolderTheAppChose() throws {
         let root = try temporaryDirectory(), data = root.appendingPathComponent("data")

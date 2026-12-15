@@ -10,15 +10,16 @@ import ucrt
 #endif
 import StreamDriveCore
 
-/// Mounts a ParaAir drive on macOS 15.6–15.8 by attaching a 1 MiB raw stand-in disk image carrying
-/// the drive's app-group marker so Disk Arbitration probes and mounts it directly at `/Volumes/<name>`.
+/// Mounts a ParaAir drive on macOS 15.6–26.x by attaching a 1 MiB raw stand-in disk image carrying the drive's
+/// marker (StandInDiskConfig), so Disk Arbitration probes and mounts it at `/Volumes/<name>` or at `mountPoint`.
 enum StandInMount {
     /// Default total mount budget (`30`s) including an 8s failure-cleanup reserve, staying strictly below
     /// `StreamDriveApp`'s 40s mount-helper deadline (`runMountHelper`).
     static let defaultTimeout: TimeInterval = 30
     private static let cleanupReserve: TimeInterval = 8
 
-    static func mount(stateRoot: URL, profile: DriveProfile, timeout: TimeInterval = defaultTimeout,
+    /// `mountPoint`: an existing empty folder outside /Volumes to mount on, or nil for `/Volumes/<name>`.
+    static func mount(stateRoot: URL, profile: DriveProfile, mountPoint: String? = nil, timeout: TimeInterval = defaultTimeout,
                       fromAppHelper: Bool = false) throws -> String {
         #if os(macOS)
         // Start a single aggregate deadline before discovery so pre-mount checks, attach, mount polling, and failure
@@ -35,7 +36,8 @@ enum StandInMount {
 
         let canonicalRoot = stateRoot.standardizedFileURL
         try FileManager.default.createDirectory(at: canonicalRoot, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        guard let relativeState = StandInDiskConfig.relativeStatePath(for: canonicalRoot) else {
+        let state = try StandInDiskConfig.stateFolder(for: canonicalRoot)
+        if case .bookmark = state, StandInDiskConfig.isMacOS15StandInPlatform {
             throw DriveError(EINVAL, "On macOS 15, the drive state folder must be inside ParaAir’s app group container (\(StandInDiskConfig.groupContainerURL().path)).")
         }
         let imageURL = StandInDiskConfig.imageURL(stateRoot: canonicalRoot, profileName: profile.name)
@@ -58,7 +60,7 @@ enum StandInMount {
             throw DriveError(ETIMEDOUT, "Timed out cleaning up a previous stand-in disk before mounting.")
         }
 
-        let marker = try StandInDiskConfig.markerData(relativeState: relativeState, profile: profile.name)
+        let marker = try StandInDiskConfig.markerData(state: state, profile: profile.name)
         try marker.write(to: imageURL, options: .atomic)
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: imageURL.path)
 
@@ -66,7 +68,7 @@ enum StandInMount {
         do {
             attach = try SystemCommands.run(
                 executable: "/usr/bin/hdiutil",
-                arguments: ["attach", "-imagekey", "diskimage-class=CRawDiskImage", "-plist", imageURL.path],
+                arguments: attachArguments(imagePath: imageURL.path, mountPoint: mountPoint),
                 timeout: operationRemaining()
             )
         } catch {
@@ -102,9 +104,14 @@ enum StandInMount {
         detachMatchingDevices(canonicalImagePath: canonicalImagePath, deadline: overallDeadline, excluding: dev)
         throw DriveError(ETIMEDOUT, "macOS did not mount the ParaAir drive in time. Check that \(ExtensionSetupGuidance.switchName) is switched on in \(ExtensionSetupGuidance.location).")
         #else
-        _ = stateRoot; _ = profile; _ = timeout; _ = fromAppHelper
-        throw DriveError(ENOTSUP, "Stand-in block-device mounting is only supported on macOS 15.6–15.8")
+        _ = stateRoot; _ = profile; _ = mountPoint; _ = timeout; _ = fromAppHelper
+        throw DriveError(ENOTSUP, "Stand-in block-device mounting is only supported on macOS 15.6–26")
         #endif
+    }
+
+    static func attachArguments(imagePath: String, mountPoint: String?) -> [String] {
+        ["attach", "-imagekey", "diskimage-class=CRawDiskImage", "-plist"]
+            + (mountPoint.map { ["-mountpoint", $0] } ?? []) + [imagePath]
     }
 
     #if os(macOS)

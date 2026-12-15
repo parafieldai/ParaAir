@@ -98,8 +98,14 @@ struct CLISystem {
     var mount: (_ arguments: [String]) throws -> Int32 = { try SystemCommands.run(executable: "/sbin/mount", arguments: $0).exitCode }
     /// Unmounts the volume at a mount point (VolumeUnmount.unmount).
     var unmount: (_ mountPoint: String) throws -> Void = { try VolumeUnmount.unmount($0) }
-    /// macOS 15.6–15.8, where drives mount through a stand-in disk image (StandInMount).
+    /// macOS 15.6–15.x, where this CLI always mounts drives itself, through a stand-in disk image (StandInMount).
     var isMacOS15StandInPlatform: () -> Bool = { StandInDiskConfig.isMacOS15StandInPlatform }
+    /// macOS 26, where the direct mount route uses the stand-in disk image too instead of /sbin/mount.
+    var isMacOS26StandInPlatform: () -> Bool = { StandInDiskConfig.isMacOS26StandInPlatform }
+    /// Mounts a drive through its stand-in disk and returns where it is. `mountPoint`: nil for /Volumes.
+    var standInMount: (_ stateRoot: URL, _ profile: DriveProfile, _ mountPoint: String?, _ timeout: TimeInterval, _ fromAppHelper: Bool) throws -> String = {
+        try StandInMount.mount(stateRoot: $0, profile: $1, mountPoint: $2, timeout: $3, fromAppHelper: $4)
+    }
     /// Whether FSKit's enabled list holds this file system extension: the switch in the File System Extensions list,
     /// read from one small file (MacOS15ExtensionDiscovery.isEnabledInSettings), without running pluginkit.
     var extensionEnabledInSettings: (_ filesystemBundleID: String) -> Bool = {
