@@ -158,6 +158,9 @@ struct CloudAccountSection: View {
                 NoticeRow(notice: .init(id: "throttled", text: notice, tone: .attention))
             }
             CloudBillingRows(billing: billing)
+            if let note = billing.planNote {
+                Text(note).font(.caption).foregroundStyle(Air.quiet).fixedSize(horizontal: false, vertical: true)
+            }
             if let notice = billing.notice { NoticeRow(notice: notice) }
         } else if usage.unpaid {
             // No storage until a free trial or plan starts: say so, and let the notice and button below lead.

@@ -108,10 +108,12 @@ final class SocketLoopbackOAuthListener: @unchecked Sendable {
         let sock = listenSocket
         listenSocket = Self.invalidSocket
         closeSocket(sock)
+        // Only shut the other connections down: each one's `handleClient` thread still owns its handle and closes it when
+        // it returns. Closing it here would let that thread send its 400 reply to a handle the system may already have
+        // given to a new socket, such as the token exchange's (audit 2026-12-15 OAUTH-4).
         for client in activeClients where client != accepted {
-            closeSocket(client)
+            shutdownSocket(client)
         }
-        activeClients = accepted.map { [$0] } ?? []
         let waiter = callbackWaiter; callbackWaiter = nil
         waiter?.resume(with: result)
         state = nil
@@ -303,12 +305,21 @@ final class SocketLoopbackOAuthListener: @unchecked Sendable {
 
     private func closeSocket(_ sock: SocketHandle) {
         guard sock != Self.invalidSocket else { return }
+        shutdownSocket(sock)
         #if os(Windows)
-        _ = shutdown(sock, SD_BOTH)
         _ = closesocket(sock)
         #else
-        _ = shutdown(sock, Int32(SHUT_RDWR))
         _ = close(sock)
+        #endif
+    }
+
+    /// Ends both directions but keeps the handle: a blocked `recv` returns and a `send` fails, on this socket only.
+    private func shutdownSocket(_ sock: SocketHandle) {
+        guard sock != Self.invalidSocket else { return }
+        #if os(Windows)
+        _ = shutdown(sock, SD_BOTH)
+        #else
+        _ = shutdown(sock, Int32(SHUT_RDWR))
         #endif
     }
 }

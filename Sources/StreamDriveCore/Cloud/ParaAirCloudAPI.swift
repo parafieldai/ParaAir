@@ -385,8 +385,10 @@ public final class ParaAirCloudAPI: @unchecked Sendable {
             text = kind == .portal ? "This workspace has no paid plan to manage" : "Paid plans aren’t available for this workspace right now"
         case .forbidden?: text = "Only the workspace owner can change its plan"
         case .busy?:
-            // A live subscription, or an earlier checkout that was paid while its subscription has not arrived yet.
-            text = "This workspace already has a paid plan or a payment that is still going through. Check again in a few minutes, or use Manage Plan"
+            // A live subscription, or an earlier checkout that was paid while its subscription has not arrived yet. Manage
+            // Plan can't switch plans (the processor's portal has plan changes off, subscription policy 12.1 and 12.2), so
+            // this says what does (audit PAY-6, AB-6).
+            text = ParaAirCloudBillingCopy.busy
         case .invalidRequest?: text = "ParaAir Cloud didn’t accept that plan. For Team, choose at least one seat per member"
         case .disclosureOutdated?: text = "The plan terms changed. Read them again and agree to continue"
         case .billingUnavailable?: text = "Paid plans can’t be bought right now. Try again later"

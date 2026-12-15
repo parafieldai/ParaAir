@@ -19,6 +19,25 @@ public struct ParaAirCloudBilling: Codable, Equatable, Sendable {
     }
     public enum Plan: String, Codable, Sendable, CaseIterable { case personal, team }
     public enum Interval: String, Codable, Sendable, CaseIterable { case month, year }
+    /// Why the workspace is read-only (`readOnlyReason`, added 2026-12-15). A struct rather than an enum so a reason a
+    /// newer service adds still decodes: the app then shows its generic read-only wording.
+    public struct ReadOnlyReason: RawRepresentable, Codable, Hashable, Sendable {
+        public var rawValue: String
+        public init(rawValue: String) { self.rawValue = rawValue }
+        /// The first charge after checkout (or after the free trial) was declined.
+        public static let firstChargeDeclined = ReadOnlyReason(rawValue: "first_charge_declined")
+        /// A renewal failed and its grace period ended.
+        public static let paymentFailed = ReadOnlyReason(rawValue: "payment_failed")
+        /// A payment of this workspace is disputed (a chargeback) and waits for review.
+        public static let dispute = ReadOnlyReason(rawValue: "dispute")
+        /// The plan was cancelled and its paid period ended.
+        public static let cancelled = ReadOnlyReason(rawValue: "cancelled")
+        /// The owner's account deletion closed the workspace (its own status is then `suspended`).
+        public static let accountDeletion = ReadOnlyReason(rawValue: "account_deletion")
+        /// The reasons this app words specifically; any other is shown generically.
+        public static let known: [ReadOnlyReason] = [.firstChargeDeclined, .paymentFailed, .dispute, .cancelled, .accountDeletion]
+        public var isKnown: Bool { Self.known.contains(self) }
+    }
 
     public var provider: Provider
     public var status: Status
@@ -40,21 +59,25 @@ public struct ParaAirCloudBilling: Codable, Equatable, Sendable {
     public var trialDays: Int?
     /// While the subscription is in its free trial (status `active`): when the trial ends and the first charge falls.
     public var trialEndsAt: Date?
+    /// Why the workspace is read-only (added 2026-12-15): nil while it isn't, or from a service before the field. The
+    /// workspace can be read-only while `status` stays `active` (an open dispute), so this is read with the workspace's
+    /// own `status`, not instead of it.
+    public var readOnlyReason: ReadOnlyReason?
 
     public init(provider: Provider, status: Status, plan: Plan? = nil, interval: Interval? = nil, seats: Int? = nil,
                 extraStorageTb: Int = 0, currentPeriodEnd: Date? = nil, cancelAtPeriodEnd: Bool = false, graceEndsAt: Date? = nil,
                 readOnlyAt: Date? = nil, deletionAt: Date? = nil, checkoutAvailable: Bool = false, portalAvailable: Bool = false,
-                trialDays: Int? = nil, trialEndsAt: Date? = nil) {
+                trialDays: Int? = nil, trialEndsAt: Date? = nil, readOnlyReason: ReadOnlyReason? = nil) {
         self.provider = provider; self.status = status; self.plan = plan; self.interval = interval; self.seats = seats
         self.extraStorageTb = extraStorageTb; self.currentPeriodEnd = currentPeriodEnd; self.cancelAtPeriodEnd = cancelAtPeriodEnd
         self.graceEndsAt = graceEndsAt; self.readOnlyAt = readOnlyAt; self.deletionAt = deletionAt
         self.checkoutAvailable = checkoutAvailable; self.portalAvailable = portalAvailable
-        self.trialDays = trialDays; self.trialEndsAt = trialEndsAt
+        self.trialDays = trialDays; self.trialEndsAt = trialEndsAt; self.readOnlyReason = readOnlyReason
     }
 
     enum CodingKeys: String, CodingKey {
         case provider, status, plan, interval, seats, extraStorageTb, currentPeriodEnd, cancelAtPeriodEnd, graceEndsAt, readOnlyAt,
-             deletionAt, checkoutAvailable, portalAvailable, trialDays, trialEndsAt
+             deletionAt, checkoutAvailable, portalAvailable, trialDays, trialEndsAt, readOnlyReason
     }
 
     /// Longest free trial the app shows: anything longer is a malformed reply (the service offers at most 30 days).
@@ -78,6 +101,10 @@ public struct ParaAirCloudBilling: Codable, Equatable, Sendable {
         // A service from before free trials omits both.
         trialDays = try c.decodeIfPresent(Int.self, forKey: .trialDays)
         trialEndsAt = try c.decodeIfPresent(Date.self, forKey: .trialEndsAt)
+        // Optional and only ever worded by the app, never shown as sent: a value that isn't a string, or is empty, reads as
+        // none rather than dropping the whole billing object; a string this app doesn't know is kept as an unknown reason.
+        readOnlyReason = ((try? c.decodeIfPresent(String.self, forKey: .readOnlyReason)) ?? nil)
+            .flatMap { $0.isEmpty ? nil : ReadOnlyReason(rawValue: $0) }
         guard seats.map({ $0 >= 0 }) ?? true, extraStorageTb >= 0, trialDays.map({ (1...Self.maxTrialDays).contains($0) }) ?? true,
               provider != .none || (!checkoutAvailable && !portalAvailable),
               status != .none || (plan == nil && interval == nil) else {
@@ -89,6 +116,22 @@ public struct ParaAirCloudBilling: Codable, Equatable, Sendable {
     public var isLive: Bool { status == .active || status == .pastDue || status == .deleting }
     /// The subscription is in its free trial: nothing is charged before `trialEndsAt`.
     public var inTrial: Bool { status == .active && trialEndsAt != nil }
+}
+
+/// Billing sentences the core and the apps share, so the error a refused checkout gives and the line under Billing say
+/// the same thing.
+public enum ParaAirCloudBillingCopy {
+    /// What the processor's portal behind Manage Plan does today. Plan changes are off there (subscription policy 12.1
+    /// and 12.2; the live Stripe portal has `subscription_update` disabled), so it never promises a switch (audit PAY-6,
+    /// AB-6). The service's `scripts/stripe_setup.py` can turn on a Personal monthly and yearly switch; once that runs
+    /// live, say so here and in `planChange`.
+    public static let portal = "Manage Plan updates your payment method, cancels or resumes the plan, and shows invoices."
+    /// How to move to another plan or billing period while one is paid for.
+    public static let planChange = "To switch to another plan or billing period, cancel this plan in Manage Plan, then choose a new one when it ends."
+    /// 409 `busy` on checkout: a live subscription, or an earlier checkout paid while its subscription hasn't arrived. A
+    /// phrase like the other core messages: the app adds the final period.
+    public static let busy = "This workspace already has a paid plan or a payment that is still going through. Check again in a few minutes. "
+        + String(planChange.dropLast())
 }
 
 /// Limits and units the checkout request and the plan cards use. Prices are not here: they come from the service's

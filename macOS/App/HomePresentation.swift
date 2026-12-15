@@ -666,7 +666,8 @@ enum UploadNotices {
         count == 1 ? "1 file is waiting to upload." : "\(count) files are waiting to upload."
     }
     static func quota(_ count: Int) -> String {
-        "Your ParaAir Cloud storage is full. \(files(count)) will upload when space is available."
+        // Plans can't be switched while one is paid for (subscription policy 12.2), so freeing space is the next step (audit AB-6).
+        "Your ParaAir Cloud storage is full. \(files(count)) will upload when space is available. Delete files to make room."
     }
     static func signIn(_ count: Int) -> String { "Sign in to ParaAir Cloud to upload \(files(count))." }
     static func conflicts(_ count: Int) -> String {

@@ -37,6 +37,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0 # the Windows build number is the commit count (scripts/windows/build.ps1), so it only ever increases
 
       - name: Install WinFsp 2.2 SDK (Core + Developer features)
         shell: pwsh

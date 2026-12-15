@@ -33,6 +33,9 @@ public struct WinAppSnapshot: Equatable, Sendable {
     public static let driveLetterChoices: [String?] = [nil, "P:", "Q:", "R:", "S:", "Z:"]
 
     /// Computes the UI snapshot from current controller state.
+    /// `billing`: the plan state of the drive's workspace (the connected drive's while connected, else the selected one's).
+    /// `uploads`: the connected drive's pending changes by why they wait; nil counts all `pendingUploads` as uploading.
+    /// `reconnectToWrite`: the drive is connected read-only, and its workspace now takes changes again.
     public static func make(winFspInstalled: Bool,
                             signedInEmail: String?,
                             drives: [String],
@@ -43,7 +46,10 @@ public struct WinAppSnapshot: Equatable, Sendable {
                             busyMessage: String?,
                             errorMessage: String?,
                             autostartEnabled: Bool,
-                            selectedDriveStorageStep: ParaAirCloudStorageStep = .ready) -> WinAppSnapshot {
+                            selectedDriveStorageStep: ParaAirCloudStorageStep = .ready,
+                            billing: WinBillingStatus? = nil,
+                            uploads: WinUploadSummary? = nil,
+                            reconnectToWrite: Bool = false) -> WinAppSnapshot {
         let clampedDrive = drives.isEmpty ? 0 : min(max(selectedDriveIndex, 0), drives.count - 1)
         let clampedLetter = min(max(selectedLetterIndex, 0), driveLetterChoices.count - 1)
         let selectedName = drives.isEmpty ? "ParaAir" : drives[clampedDrive]
@@ -118,13 +124,44 @@ public struct WinAppSnapshot: Equatable, Sendable {
         }
 
         if let mountPoint = activeMountPoint {
-            let status: String
+            // Problems first, and only changes still on their way count as uploading: a read-only or full workspace
+            // refuses the rest, which then wait here (audit 2026-12-15 AB-1).
+            let waiting = uploads ?? WinUploadSummary(uploading: pendingUploads)
+            var status = "Connected at \(mountPoint)"
+            var tooltip = "ParaAir - \(selectedName) (\(mountPoint))"
+            var attention = true
             if let errorMessage {
                 status = errorMessage
-            } else if pendingUploads > 0 {
-                status = "Connected (\(mountPoint)) - Uploading \(pendingUploads) file\(pendingUploads == 1 ? "" : "s")"
+            } else if let billing, billing.readOnly {
+                status = "\(billing.status) (\(mountPoint))"
+                tooltip = billing.tooltip
+            } else if waiting.readOnly > 0 {
+                status = "Read-only: \(WinUploadSummary.changes(waiting.readOnly)) can't upload (\(mountPoint))"
+                tooltip = "ParaAir - This workspace is read-only, so \(WinUploadSummary.changes(waiting.readOnly)) made here won't upload. They stay on this PC."
+            } else if reconnectToWrite {
+                status = "Reconnect to make changes (\(mountPoint))"
+                tooltip = "ParaAir - This drive is connected read-only. Disconnect and connect again to make changes."
+            } else if waiting.quota > 0 {
+                status = "Storage full: \(WinUploadSummary.files(waiting.quota)) waiting (\(mountPoint))"
+                tooltip = "ParaAir - Your ParaAir Cloud storage is full. \(WinUploadSummary.files(waiting.quota)) will upload when space is available."
+            } else if waiting.signIn > 0 {
+                status = "Sign in to upload \(WinUploadSummary.files(waiting.signIn)) (\(mountPoint))"
+                tooltip = "ParaAir - Sign in to ParaAir Cloud to upload \(WinUploadSummary.files(waiting.signIn))."
+            } else if let billing, billing.problem {
+                // The plan needs attention but still takes changes: uploads on their way keep the line, the plan's
+                // sentence goes in the tooltip.
+                status = waiting.uploading > 0
+                    ? "Connected (\(mountPoint)) - Uploading \(WinUploadSummary.files(waiting.uploading))"
+                    : "\(billing.status) (\(mountPoint))"
+                tooltip = billing.tooltip
+            } else if waiting.uploading > 0 {
+                status = "Connected (\(mountPoint)) - Uploading \(WinUploadSummary.files(waiting.uploading))"
+                attention = false
+            } else if waiting.refused > 0 {
+                status = "Connected (\(mountPoint)) - \(WinUploadSummary.changes(waiting.refused)) can't upload"
+                tooltip = "ParaAir - \(WinUploadSummary.changes(waiting.refused)) won't upload: the files changed elsewhere, or you may not change them. They stay on this PC."
             } else {
-                status = "Connected at \(mountPoint)"
+                attention = false
             }
             return WinAppSnapshot(
                 title: selectedName,
@@ -134,9 +171,9 @@ public struct WinAppSnapshot: Equatable, Sendable {
                 secondaryLabel: "Disconnect",
                 secondaryEnabled: true,
                 accountText: accountText,
-                trayTooltip: "ParaAir - \(selectedName) (\(mountPoint))",
+                trayTooltip: tooltip,
                 mountPoint: mountPoint,
-                tone: errorMessage != nil ? .warning : .connected,
+                tone: attention ? .warning : .connected,
                 isMounted: true,
                 isSignedIn: isSignedIn,
                 winFspInstalled: true,
@@ -236,6 +273,31 @@ public struct WinAppSnapshot: Equatable, Sendable {
             case .ready:
                 break
             }
+        }
+
+        // The plan's state when it needs saying (past due, read-only, cancelled, a trial's end), with its one action on the
+        // main button; Connect stays on the second one (a read-only workspace connects read-only).
+        if hasDrives, let billing {
+            let connectLabel = billing.readOnly ? "Connect Read-Only" : "Connect Drive"
+            return WinAppSnapshot(
+                title: selectedName,
+                statusText: errorMessage ?? billing.status,
+                primaryLabel: billing.action?.label ?? connectLabel,
+                primaryEnabled: true,
+                secondaryLabel: "Connect",
+                secondaryEnabled: true,
+                accountText: accountText,
+                trayTooltip: billing.tooltip,
+                mountPoint: nil,
+                tone: errorMessage != nil || billing.problem ? .warning : .idle,
+                isMounted: false,
+                isSignedIn: isSignedIn,
+                winFspInstalled: true,
+                autostartEnabled: autostartEnabled,
+                driveNames: drives,
+                selectedDriveIndex: clampedDrive,
+                selectedLetterIndex: clampedLetter
+            )
         }
 
         return WinAppSnapshot(
@@ -366,6 +428,9 @@ public final class WinAppController: @unchecked Sendable {
 
     public static let winFspDownloadURL = URL(string: "https://github.com/winfsp/winfsp/releases/tag/v2.2")!
     public static let accountPortalURL = URL(string: "https://cloud.parafield.ai/account")!
+    /// How often the tray re-reads the account's plans while it runs, besides Connect and Refresh: a trial that ends, a
+    /// failed renewal or a read-only workspace shows within this long.
+    public static let summaryRefreshInterval: TimeInterval = 300
 
     @discardableResult
     public static func cleanupForUninstall() -> Int32 {
@@ -374,6 +439,9 @@ public final class WinAppController: @unchecked Sendable {
 
     private let lock = NSLock()
     private let workQueue = DispatchQueue(label: "dev.streamdrive.winapp.work", qos: .userInitiated)
+    /// The five-minute plan read (`refreshAccountSummaryIfDue`): its own queue, so a slow network never holds Connect,
+    /// Disconnect, Refresh or Sign out on `workQueue`.
+    private let summaryQueue = DispatchQueue(label: "dev.streamdrive.winapp.summary", qos: .utility)
     private let defaultStateRoot: URL
     private let dependencies: Dependencies
     private var uiHandle: OpaquePointer?
@@ -391,7 +459,14 @@ public final class WinAppController: @unchecked Sendable {
     private var activeHost: WinFspHost?
     private var activeEngine: Engine?
     private var activeMountPoint: String?
-    private var pendingUploads: Int = 0
+    /// The connected drive's account and workspace, and whether it was connected read-only.
+    private var activeWorkspace: (accountID: String, workspaceID: String?)?
+    private var activeMountReadOnly = false
+    private var uploadSummary = WinUploadSummary()
+    /// When `GET /v1/me` was last read, so the plan's state is re-read every `summaryRefreshInterval` (AB-1).
+    private var lastSummaryRefresh: Date?
+    /// A background plan read is on its way.
+    private var summaryRefreshInFlight = false
     private var busyMessage: String?
     private var errorMessage: String?
     private var autostartEnabled: Bool
@@ -456,10 +531,33 @@ public final class WinAppController: @unchecked Sendable {
         return (ParaAirCloudStorageStep.of(workspace), summary.issuer)
     }
 
+    /// A workspace in the last `GET /v1/me` of `accountID`. Without a workspace ID (a drive set up before profiles kept
+    /// one), the account's only workspace when it has just one.
+    private func cachedWorkspaceLocked(accountID: String?, workspaceID: String?) -> ParaAirCloudMe.Workspace? {
+        guard let accountID, let me = cachedSummaries[accountID]?.me else { return nil }
+        guard let workspaceID else { return me.workspaces.count == 1 ? me.workspaces.first : nil }
+        return me.workspaces.first { $0.id == workspaceID }
+    }
+
+    /// The workspace the tray talks about: the connected drive's while one is connected, else the selected drive's.
+    private func shownWorkspaceLocked() -> ParaAirCloudMe.Workspace? {
+        if activeMountPoint != nil {
+            return activeWorkspace.flatMap { cachedWorkspaceLocked(accountID: $0.accountID, workspaceID: $0.workspaceID) }
+        }
+        guard !drives.isEmpty else { return nil }
+        let choice = drives[min(max(selectedDriveIndex, 0), drives.count - 1)]
+        return cachedWorkspaceLocked(accountID: choice.accountID, workspaceID: choice.workspaceID)
+    }
+
     public func currentSnapshot() -> WinAppSnapshot {
         lock.lock()
         defer { lock.unlock() }
         let step = selectedStorageStepLocked().step
+        let workspace = shownWorkspaceLocked()
+        // Connected read-only (no storage yet, or a read-only plan) to a workspace that takes changes again.
+        let reconnectToWrite = activeMountPoint != nil && activeMountReadOnly && workspace.map {
+            !WinBillingStatus.refusesChanges($0) && ParaAirCloudStorageStep.of($0) == .ready
+        } == true
         return WinAppSnapshot.make(
             winFspInstalled: winFspInstalled,
             signedInEmail: signedInAccount?.account.email,
@@ -467,11 +565,14 @@ public final class WinAppController: @unchecked Sendable {
             selectedDriveIndex: selectedDriveIndex,
             selectedLetterIndex: selectedLetterIndex,
             activeMountPoint: activeMountPoint,
-            pendingUploads: pendingUploads,
+            pendingUploads: uploadSummary.total,
             busyMessage: busyMessage,
             errorMessage: errorMessage,
             autostartEnabled: autostartEnabled,
-            selectedDriveStorageStep: step
+            selectedDriveStorageStep: step,
+            billing: WinBillingStatus.make(workspace),
+            uploads: uploadSummary,
+            reconnectToWrite: reconnectToWrite
         )
     }
 
@@ -486,7 +587,7 @@ public final class WinAppController: @unchecked Sendable {
     private func startStatusTimer() {
         let timer = DispatchSource.makeTimerSource(queue: workQueue)
         timer.schedule(deadline: .now() + .seconds(3), repeating: .seconds(3), leeway: .seconds(1))
-        timer.setEventHandler { [weak self] in self?.pollMountStatus() }
+        timer.setEventHandler { [weak self] in self?.statusTick(now: Date()) }
         timer.resume()
         lock.lock()
         if isQuitting {
@@ -498,21 +599,74 @@ public final class WinAppController: @unchecked Sendable {
         }
     }
 
+    /// One tick of the status timer: the connected drive's pending changes, and the account's plans when they are due to
+    /// be read again.
+    private func statusTick(now: Date) {
+        pollMountStatus()
+        refreshAccountSummaryIfDue(now: now)
+    }
+
+    /// Runs one status timer tick at `now` on the calling thread (the tray's timer runs it on its work queue). A plan
+    /// read it starts runs in the background; `waitForBackgroundRefreshForTesting` waits for it.
+    public func statusTickForTesting(now: Date) {
+        statusTick(now: now)
+    }
+
+    public func waitForBackgroundRefreshForTesting() {
+        summaryQueue.sync {}
+    }
+
     private func pollMountStatus() {
         lock.lock()
         let engine = activeEngine
         let quitting = isQuitting
         lock.unlock()
         guard !quitting, let engine else { return }
-        let count = (try? engine.status().pendingUploads) ?? 0
+        let summary = (try? engine.uploads()).map(WinUploadSummary.init) ?? WinUploadSummary()
         var changed = false
         lock.lock()
-        if pendingUploads != count {
-            pendingUploads = count
+        if uploadSummary != summary {
+            uploadSummary = summary
             changed = true
         }
         lock.unlock()
         if changed { pushSnapshot() }
+    }
+
+    /// Re-reads `GET /v1/me` once `summaryRefreshInterval` has passed since the last read, so the tray shows a plan that
+    /// changed while it runs (a failed renewal, a read-only or deleted workspace) without Refresh. Unlike Refresh it
+    /// keeps the drive list and any message on screen; a failed read waits for the next interval. The read runs on
+    /// `summaryQueue`, not on the caller's `workQueue`; it waits while the tray is busy (connecting, signing in or out),
+    /// and its answer is dropped if the account signed out or changed meanwhile.
+    private func refreshAccountSummaryIfDue(now: Date) {
+        lock.lock()
+        guard !isQuitting, !summaryRefreshInFlight, busyMessage == nil, signInTask == nil,
+              let current = signedInAccount else { lock.unlock(); return }
+        if let last = lastSummaryRefresh, now.timeIntervalSince(last) < Self.summaryRefreshInterval, now >= last {
+            lock.unlock(); return
+        }
+        lastSummaryRefresh = now
+        summaryRefreshInFlight = true
+        let generation = signInGeneration
+        lock.unlock()
+        summaryQueue.async { [weak self] in
+            guard let self else { return }
+            let read: (CloudAccount, URL, ParaAirCloudMe)? = {
+                guard let (account, api) = try? CloudDriveSetup.api(accountID: current.account.id, stateRoot: current.root,
+                                                                     dependencies: self.dependencies.cloud) else { return nil }
+                api.cancellation = self.apiCancellation
+                let issuer = (try? ParaAirCloudIssuer.validate(account.issuer)) ?? Self.accountPortalURL
+                guard let me = try? api.me() else { return nil }
+                return (account, issuer, me)
+            }()
+            self.lock.lock()
+            self.summaryRefreshInFlight = false
+            guard let (account, issuer, me) = read, !self.isQuitting, self.signInGeneration == generation,
+                  self.signedInAccount?.account.id == account.id else { self.lock.unlock(); return }
+            self.cachedSummaries[account.id] = (issuer, me)
+            self.lock.unlock()
+            self.pushSnapshot()
+        }
     }
 
     // MARK: - Actions
@@ -583,10 +737,23 @@ public final class WinAppController: @unchecked Sendable {
             try? dependencies.openBrowser(Self.accountPortalURL)
             return
         }
-        let (step, issuer) = { () -> (ParaAirCloudStorageStep, URL?) in
+        let (step, issuer, billing) = { () -> (ParaAirCloudStorageStep, URL?, WinBillingStatus?) in
             lock.lock(); defer { lock.unlock() }
-            return selectedStorageStepLocked()
+            let (step, issuer) = selectedStorageStepLocked()
+            return (step, issuer, WinBillingStatus.make(shownWorkspaceLocked()))
         }()
+        // The plan's action that the main button shows (WinAppSnapshot.make): Choose a Plan or Update Payment.
+        if case .ready = step, let action = billing?.action {
+            switch action {
+            case .choosePlan(let wsID):
+                try? dependencies.openBrowser(ParaAirCloudStorageStep.planPage(issuer: issuer ?? Self.accountPortalURL, workspaceID: wsID))
+                setError("Finish choosing a plan in the browser, then click Refresh")
+            case .updatePayment:
+                try? dependencies.openBrowser(issuer.map { $0.appendingPathComponent("account") } ?? Self.accountPortalURL)
+                setError("Update your payment method in the browser, then click Refresh")
+            }
+            return
+        }
         switch step {
         case .startTrial(let wsID, _), .choosePlan(let wsID):
             let targetURL = ParaAirCloudStorageStep.planPage(issuer: issuer ?? Self.accountPortalURL, workspaceID: wsID)
@@ -823,6 +990,7 @@ public final class WinAppController: @unchecked Sendable {
         guard !isQuitting, signInGeneration == generation else { lock.unlock(); return }
         signInTask = nil
         cachedSummaries[account.id] = (issuer, me)
+        lastSummaryRefresh = Date()
         cachedRemoteDrives[account.id] = drives
         signedInAccount = (account, stateRoot)
         busyMessage = nil
@@ -989,6 +1157,14 @@ public final class WinAppController: @unchecked Sendable {
 
             // Check `/v1/me` before mounting a cloud drive so unpaid 0-byte workspaces offer the free trial instead of
             // mounting a 0-byte volume; offline / transient errors proceed so cached files remain readable.
+            // A workspace the service takes no changes for (no storage yet and not the owner, or a read-only, ended or
+            // suspended plan) mounts read-only: Windows has no review sheet for refused changes, so Explorer refuses
+            // them instead of keeping them on this PC with no way to upload (audit 2026-12-15 AB-1).
+            func mountsReadOnly(_ workspace: ParaAirCloudMe.Workspace) -> Bool {
+                if case .askOwner = ParaAirCloudStorageStep.of(workspace) { return true }
+                return WinBillingStatus.refusesChanges(workspace)
+            }
+            var mountWorkspaceID = profile.cloudWorkspaceID
             var mountReadOnly: Bool = {
                 guard profile.backend == .paraairCloud,
                       let accountID = profile.cloudAccountID,
@@ -996,8 +1172,7 @@ public final class WinAppController: @unchecked Sendable {
                 lock.lock(); defer { lock.unlock() }
                 guard let cachedMe = cachedSummaries[accountID]?.me,
                       let cachedWS = cachedMe.workspaces.first(where: { $0.id == wsID }) else { return false }
-                if case .askOwner = ParaAirCloudStorageStep.of(cachedWS) { return true }
-                return false
+                return mountsReadOnly(cachedWS)
             }()
             if profile.backend == .paraairCloud, let accountID = profile.cloudAccountID {
                 lock.lock(); let quittingBeforeCheck = isQuitting; lock.unlock()
@@ -1009,7 +1184,9 @@ public final class WinAppController: @unchecked Sendable {
                     let wsID = profile.cloudWorkspaceID ?? profile.cloudDriveID.flatMap { try? api.drive($0).drive.workspaceId }
                     lock.lock()
                     cachedSummaries[accountID] = (issuer, me)
+                    if accountID == signedInAccount?.account.id { lastSummaryRefresh = Date() }
                     lock.unlock()
+                    mountWorkspaceID = wsID ?? mountWorkspaceID
                     if let wsID, let workspace = me.workspaces.first(where: { $0.id == wsID }) {
                         let step = ParaAirCloudStorageStep.of(workspace)
                         if step.offersCheckout {
@@ -1017,11 +1194,7 @@ public final class WinAppController: @unchecked Sendable {
                             setError("Start your free trial in the browser first, then click Refresh to connect")
                             return
                         }
-                        if case .askOwner = step {
-                            mountReadOnly = true
-                        } else {
-                            mountReadOnly = false
-                        }
+                        mountReadOnly = mountsReadOnly(workspace)
                     }
                 }
             }
@@ -1051,6 +1224,8 @@ public final class WinAppController: @unchecked Sendable {
             activeEngine = engine
             activeHost = host
             activeMountPoint = mountedAt
+            activeWorkspace = profile.cloudAccountID.map { (accountID: $0, workspaceID: mountWorkspaceID) }
+            activeMountReadOnly = mountReadOnly
             busyMessage = nil
             errorMessage = nil
             lock.unlock()
@@ -1067,7 +1242,9 @@ public final class WinAppController: @unchecked Sendable {
         activeHost = nil
         activeEngine = nil
         activeMountPoint = nil
-        pendingUploads = 0
+        activeWorkspace = nil
+        activeMountReadOnly = false
+        uploadSummary = WinUploadSummary()
         lock.unlock()
         // Close the engine first so in-flight cloud calls in WinFsp dispatcher threads abort immediately instead of
         // stalling FspFileSystemStopDispatcher during host.unmount().
@@ -1125,7 +1302,10 @@ public final class WinAppController: @unchecked Sendable {
         pushSnapshot()
 
         guard fetchRemoteDrives, let currentAccount else { return }
-        lock.lock(); let quittingBeforeFetch = isQuitting; lock.unlock()
+        lock.lock()
+        let quittingBeforeFetch = isQuitting
+        lastSummaryRefresh = Date()
+        lock.unlock()
         guard !quittingBeforeFetch else { return }
         if let (account, api) = try? CloudDriveSetup.api(
             accountID: currentAccount.account.id,

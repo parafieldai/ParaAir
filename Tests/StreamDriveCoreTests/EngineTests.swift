@@ -765,7 +765,8 @@ final class EngineTests: XCTestCase {
         var probe = try XCTUnwrap(journal("/file"))
         XCTAssertEqual(probe.failures, 1)
         var next = try XCTUnwrap(probe.nextAttemptAt)
-        XCTAssertGreaterThanOrEqual(next, start + 2_000_000_000)
+        // Up to a quarter earlier, so files that failed together don't come due together (retryDelay).
+        XCTAssertGreaterThanOrEqual(next, start + 1_500_000_000)
         XCTAssertLessThanOrEqual(next, nanoseconds() + 2_000_000_000)
         // The schedule survives a restart: background passes leave the file alone.
         drive = nil; drive = try engine()
@@ -778,16 +779,46 @@ final class EngineTests: XCTestCase {
         probe = try XCTUnwrap(journal("/file"))
         XCTAssertEqual(probe.failures, 2)
         next = try XCTUnwrap(probe.nextAttemptAt)
-        XCTAssertGreaterThanOrEqual(next, start + 4_000_000_000)
+        XCTAssertGreaterThanOrEqual(next, start + 3_000_000_000)
         XCTAssertLessThanOrEqual(next, nanoseconds() + 4_000_000_000)
         for _ in 0..<10 { _ = try drive!.flushUploads() }
         probe = try XCTUnwrap(journal("/file"))
         XCTAssertEqual(probe.failures, 12)
         XCTAssertLessThanOrEqual(try XCTUnwrap(probe.nextAttemptAt), nanoseconds() + 900_000_000_000, "The delay is capped at 15 minutes")
-        XCTAssertGreaterThan(try XCTUnwrap(probe.nextAttemptAt), nanoseconds() + 800_000_000_000)
+        XCTAssertGreaterThan(try XCTUnwrap(probe.nextAttemptAt), nanoseconds() + 600_000_000_000)
         backend.failNotDispatched = nil
         XCTAssertTrue(try drive!.flushUploads().isEmpty)
         XCTAssertNil(try journal("/file"))
+    }
+
+    /// Files that failed together get spread-out retry times, so they don't all come due in the same pass again
+    /// (audit DE-1: a small file stayed in step with a large one that didn't fit).
+    func testRetryTimesOfFilesThatFailedTogetherAreSpread() throws {
+        let drive = try engine(journal: 4 << 20)
+        for index in 0..<8 { _ = try drive.create("/f\(index)", directory: false); _ = try drive.write("/f\(index)", offset: 0, data: Data("x".utf8)) }
+        backend.failNotDispatched = EAGAIN
+        let start = nanoseconds()
+        XCTAssertEqual(try drive.flushUploads().count, 8)
+        let times = try (0..<8).map { try XCTUnwrap(journal("/f\($0)")?.nextAttemptAt) }
+        for time in times {
+            XCTAssertGreaterThanOrEqual(time, start + 1_500_000_000)
+            XCTAssertLessThanOrEqual(time, nanoseconds() + 2_000_000_000)
+        }
+        XCTAssertGreaterThan(times.max()! - times.min()!, 100_000_000)
+    }
+
+    /// A full drive is tried again within two minutes however long it has been full, so an upgrade or freed space
+    /// takes effect soon even without a capacity read (audit DE-3; other failures back off to 15 minutes).
+    func testFullDriveRetriesWithinTwoMinutes() throws {
+        try seed(Data("old".utf8))
+        let drive = try engine()
+        _ = try drive.write("/file", offset: 0, data: Data("one".utf8))
+        backend.failNotDispatched = EDQUOT
+        for _ in 0..<12 { _ = try drive.flushUploads() }
+        let probe = try XCTUnwrap(journal("/file"))
+        XCTAssertEqual(probe.failures, 12)
+        XCTAssertLessThanOrEqual(try XCTUnwrap(probe.nextAttemptAt), nanoseconds() + 120_000_000_000)
+        XCTAssertGreaterThan(try XCTUnwrap(probe.nextAttemptAt), nanoseconds() + 60_000_000_000)
     }
 
     func testMixedVersionLegacyLockExcludesOldBinary() throws {
@@ -2483,16 +2514,18 @@ final class EngineTests: XCTestCase {
         XCTAssertEqual(backend.committedPaths.count, 4, "failed attempts that couldn't connect spent the change budget")
     }
 
-    /// A3: a full drive (EDQUOT) ends a side-by-side pass too: every upload after it would be refused the same way.
-    func testAFullDriveEndsASideBySidePass() throws {
+    /// A full drive (EDQUOT) doesn't end a side-by-side pass: a file that doesn't fit says nothing about a smaller one
+    /// that does (audit DE-1). Only the refused file waits.
+    func testAFullDriveDoesNotEndASideBySidePass() throws {
         let drive = try sideBySideEngine(lanes: 4)
         for index in 0..<20 {
             _ = try drive.create("/f\(index)", directory: false)
             _ = try drive.write("/f\(index)", offset: 0, data: Data("f".utf8))
         }
         backend.failNotDispatched = EDQUOT
-        XCTAssertEqual(try drive.flushUploads(policy: backgroundNow).count, 20)
-        XCTAssertLessThanOrEqual(backend.commits, 4, "the pass went on with the drive full")
+        backend.failNotDispatchedPath = "/f0"
+        XCTAssertEqual(try drive.flushUploads(policy: backgroundNow).map(\.path), ["/f0"])
+        XCTAssertEqual(backend.committedPaths.count, 19)
     }
 
     /// A3: one file's failure that says nothing about the others (a 5xx or short read before the commit, reported as EIO

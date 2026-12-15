@@ -7,6 +7,7 @@ import Glibc
 import Musl
 #elseif os(Windows)
 import ucrt
+import WinSDK
 #endif
 
 /// Which service addresses this build may contact. Release builds reach HTTPS only;
@@ -87,21 +88,29 @@ public enum ParaAirCloudConfiguration {
         #endif
     }
 
-    /// Full `X-ParaAir-Client` header value. On macOS this is `mac/<version>`. On Windows/Linux
-    /// it is omitted by default until `cloud.parafield.ai` accepts `win/` and `linux/` headers
-    /// (live `checkClient` permits an absent header and rejects unknown prefixes with 400).
-    /// Set `PARAAIR_CLOUD_CLIENT_HEADER=win/<version>` when testing against a service build that
-    /// supports Windows client version floors.
+    /// Full `X-ParaAir-Client` header value: `mac/<version>` on macOS. Windows sends `win/<version>` once the service
+    /// accepts it (`serviceAcceptsWindowsHeader`), so the service's version floors can stop a broken Windows build too
+    /// (audit 2026-12-15 AB-2). Linux, which ships nothing yet, sends none.
     public static var clientHeader: String? {
-        #if os(macOS)
-        return "\(clientPlatform)/\(clientVersion)"
-        #else
-        if let override = ProcessInfo.processInfo.environment["PARAAIR_CLOUD_CLIENT_HEADER"] {
+        clientHeader(platform: clientPlatform, version: clientVersion, environment: ProcessInfo.processInfo.environment)
+    }
+
+    /// Whether `cloud.parafield.ai` accepts `X-ParaAir-Client: win/<version>`. Its `checkClient` refuses every prefix but
+    /// `mac/` with 400 and accepts a request without the header, so until the service change that accepts `win/` (with
+    /// its own Windows version floor) is deployed, Windows sends none. Turn this on in the release after that deploy.
+    static let serviceAcceptsWindowsHeader = false
+
+    /// Off macOS, `PARAAIR_CLOUD_CLIENT_HEADER` replaces the header for testing against another service build: `none` or
+    /// empty sends none, `auto` sends this build's own `<platform>/<version>`, anything else is sent as given.
+    static func clientHeader(platform: String, version: String, environment: [String: String],
+                             windowsAccepted: Bool = serviceAcceptsWindowsHeader) -> String? {
+        let own = "\(platform)/\(version)"
+        if platform != "mac", let override = environment["PARAAIR_CLOUD_CLIENT_HEADER"] {
             if override.lowercased() == "none" || override.isEmpty { return nil }
-            return override
+            return override.lowercased() == "auto" ? own : override
         }
+        if platform == "mac" || (platform == "win" && windowsAccepted) { return own }
         return nil
-        #endif
     }
 
     public static let scopes = ["drive", "offline_access"]
@@ -113,11 +122,12 @@ public enum ParaAirCloudConfiguration {
     /// (cloud `B2Store.putIdleTimeoutMs`), so the Mac waits longer than that: when it gives up, the service has too, and a
     /// new PUT of the chunk isn't refused as busy. A slow or buffering uplink can hold a 4 MiB body well past 30 s.
     static let chunkUploadTimeout: TimeInterval = 75
-    /// How long the service may keep a chunk for a PUT that stopped without an answer (cloud `LEASE_MS`): until then
-    /// another PUT of it is refused as `chunk_busy`.
+    /// The longest the client waits out a run of `chunk_busy` answers, and the cap on its busy-retry backoff. The service's
+    /// own lease after a PUT that stopped without an answer is shorter (`LEASE_MS`, 15 s; 90 s for a slow PUT): see
+    /// `ParaAirCloudBackend.serviceChunkLease`.
     static let chunkLease: TimeInterval = 120
 
-    /// Sent as `X-ParaAir-Client: mac/<version>`. The service accepts `major[.minor[.patch]]` (up to 6 digits each) and
+    /// Sent as `X-ParaAir-Client: mac/<version>` (or `win/<version>`). The service accepts `major[.minor[.patch]]` (up to 6 digits each) and
     /// refuses anything older than its `MIN_CLIENT_VERSION` (426 `client_too_old`), comparing the three numbers in order.
     /// Every 0.1.0 alpha sent `mac/0.1.0`, so the service couldn't tell them apart. The third number is now the build
     /// (`CFBundleVersion`), which grows with every release whatever the marketing version: `mac/0.1.72` is 0.1.x build
@@ -130,9 +140,53 @@ public enum ParaAirCloudConfiguration {
     enum VersionInfo {
         private static let lock = NSLock()
         nonisolated(unsafe) private static var replacement: [String: String]?
+        #if os(Windows)
+        static var current: [String: Any] { lock.withLock { replacement } ?? executable }
+        /// Windows has no Info.plist: the executable's VERSIONINFO, read once.
+        private static let executable: [String: String] = windowsInfo(productVersion: ParaAirCloudConfiguration.windowsProductVersion())
+        #else
         static var current: [String: Any] { lock.withLock { replacement } ?? Bundle.main.infoDictionary ?? [:] }
+        #endif
         static func replace(_ value: [String: String]?) { lock.withLock { replacement = value } }
+
+        /// The Info.plist keys `clientVersion(info:)` reads, from a Windows executable's four-part product version.
+        /// `scripts/windows/build.ps1` writes the release's major.minor.patch and then the build number, the commit count
+        /// (as the Mac's `CFBundleVersion`), for every build: `0.1.0-alpha.23` built at commit 140 is 0.1.0.140 and
+        /// sends `win/0.1.140`, and every later build sends a larger version whatever its marketing or prerelease
+        /// number. A fourth number of 0 (a hand build without git history) sends the first three. No VERSIONINFO (a
+        /// plain `swift build`) is `dev`, as on the Mac.
+        static func windowsInfo(productVersion: [Int]?) -> [String: String] {
+            guard let v = productVersion, v.count == 4, v.allSatisfy({ (0...65_535).contains($0) }) else { return [:] }
+            var info = ["CFBundleShortVersionString": "\(v[0]).\(v[1]).\(v[2])"]
+            if v[3] > 0 { info["CFBundleVersion"] = "\(v[3])" }
+            return info
+        }
     }
+
+    #if os(Windows)
+    /// The running executable's VERSIONINFO product version (`VS_FIXEDFILEINFO`), or nil without one.
+    fileprivate static func windowsProductVersion() -> [Int]? {
+        var path = [WCHAR](repeating: 0, count: 32_768)
+        let length = Int(GetModuleFileNameW(nil, &path, DWORD(path.count)))
+        guard length > 0, length < path.count else { return nil }
+        var ignored: DWORD = 0
+        let size = GetFileVersionInfoSizeW(path, &ignored)
+        guard size > 0 else { return nil }
+        var data = [UInt8](repeating: 0, count: Int(size))
+        return data.withUnsafeMutableBytes { raw -> [Int]? in
+            guard GetFileVersionInfoW(path, 0, size, raw.baseAddress) else { return nil }
+            var value: LPVOID?
+            var valueLength: UINT = 0
+            let root = Array("\\".utf16) + [0]
+            guard VerQueryValueW(raw.baseAddress, root, &value, &valueLength), let block = value,
+                  Int(valueLength) >= MemoryLayout<VS_FIXEDFILEINFO>.size else { return nil }
+            let fixed = block.assumingMemoryBound(to: VS_FIXEDFILEINFO.self).pointee
+            guard fixed.dwSignature == 0xFEEF_04BD else { return nil }
+            return [Int(fixed.dwProductVersionMS >> 16), Int(fixed.dwProductVersionMS & 0xFFFF),
+                    Int(fixed.dwProductVersionLS >> 16), Int(fixed.dwProductVersionLS & 0xFFFF)]
+        }
+    }
+    #endif
 
     static func clientVersion(info: [String: Any]) -> String {
         guard let marketing = info["CFBundleShortVersionString"] as? String,

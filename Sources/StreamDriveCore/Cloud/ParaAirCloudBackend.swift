@@ -24,7 +24,12 @@ import ucrt
 public final class ParaAirCloudBackend: StorageBackend, @unchecked Sendable {
     public struct Options: Sendable {
         public var maxConcurrentChunkUploads = 4
+        /// After the service refused a change as over the quota, a change of the same growth or more is refused here
+        /// for this long without asking it (`commit`). Smaller ones, and any that don't grow the drive, still go.
         public var quotaCooldown: TimeInterval = 60
+        /// While that holds, how old a capacity answer may be to decide whether a change fits: an upgrade or space freed
+        /// elsewhere shows within this long.
+        public var quotaRecheck: TimeInterval = 5
         public var maxListEntries = 500_000
         public var manifestCacheEntries = 64
         public var manifestPage = 4096
@@ -36,17 +41,26 @@ public final class ParaAirCloudBackend: StorageBackend, @unchecked Sendable {
         /// rounds of PUTs included, before it ends with the last refusal; the engine tries the file again later, and other
         /// files upload meanwhile. Each wait is for a chunk that may go again within `longestChunkWait`.
         public var chunkWaitBudget: TimeInterval = 30
-        public var longestChunkWait: TimeInterval = 10
+        /// At least `cutOffChunkWait`, so an upload waits out a cut-off chunk's lease instead of ending and starting over.
+        public var longestChunkWait: TimeInterval = 15
         /// The wait before a refused chunk (`chunk_busy`, throttled, a service error) goes again when the service names a
         /// shorter one or none, doubled for each refusal in a row, up to the service's chunk lease. More than zero.
         public var chunkRetryFloor: TimeInterval = 5
         /// A chunk whose PUT stopped without an answer isn't sent again for this long, unless the service lists it as
-        /// stored: the service may keep it for that PUT until its lease runs out.
-        public var cutOffChunkWait: TimeInterval = ParaAirCloudConfiguration.chunkLease
+        /// stored: the service may keep it for that PUT until its lease runs out (`serviceChunkLease`). A PUT that had
+        /// run for `slowPutSeconds` or more is held for `slowServiceChunkLease` instead.
+        public var cutOffChunkWait: TimeInterval = ParaAirCloudBackend.serviceChunkLease
         public init() {}
     }
 
     public static func volumeIdentity(driveID: String) -> String { "paraair-cloud:v1:" + driveID }
+
+    /// How long the service keeps a chunk for a PUT that stopped without an answer (cloud `LEASE_MS`, src/api/chunks.ts):
+    /// until then another PUT of it is refused as `chunk_busy`.
+    static let serviceChunkLease: TimeInterval = 15
+    /// A PUT that ran this long keeps its chunk for `slowServiceChunkLease` (cloud `SLOW_PUT_AFTER_MS`, `SLOW_LEASE_MS`).
+    static let slowPutSeconds: TimeInterval = 60
+    static let slowServiceChunkLease: TimeInterval = 90
 
     public let driveID: String
     /// The service, known before connecting: a refusal another drive of this process heard covers this one too.
@@ -60,7 +74,15 @@ public final class ParaAirCloudBackend: StorageBackend, @unchecked Sendable {
     private var manifests: [String: ParaAirCloudManifestPage] = [:]
     private var manifestOrder: [String] = []
     private var token: (workspaceID: String, token: String, expiresAt: Date)?
-    private var quotaBlockedUntil: Date?
+    /// The service refused a change of `growth` bytes as over the quota, with `room` free bytes as it said right after
+    /// (nil when that couldn't be had); until `until`, one growing the drive by as much or more is refused here without
+    /// asking it (`refusedForQuota`). Only more free space than `room` ends it early (`remember`): the service also
+    /// refuses on its own check of the bytes it holds, which its free bytes don't show.
+    private var quotaBlock: (until: Date, growth: Int64, room: Int64?)?
+    /// The service refused a new file as one too many (`node_limit`); until `until`, new files are refused here. A delete,
+    /// or more free space than `room` (a plan started or grew), ends it early. A byte capacity says nothing about files,
+    /// so this never touches `quotaBlock`.
+    private var createBlock: (until: Date, room: Int64?)?
     private var cachedCapacity: (value: VolumeCapacity, at: Date)?
     /// Transactions whose open upload could not be fenced yet (see `abandon`), and those currently being fenced.
     private var unfenced = Set<String>()
@@ -88,7 +110,7 @@ public final class ParaAirCloudBackend: StorageBackend, @unchecked Sendable {
         guard ParaAirCloudIDs.isDriveID(driveID) else { throw DriveError(EINVAL, "Invalid ParaAir Cloud drive identifier") }
         guard options.maxConcurrentChunkUploads > 0, options.manifestCacheEntries > 0, (1...4096).contains(options.manifestPage),
               options.maxListEntries > 0, options.chunkRetryFloor > 0, options.cutOffChunkWait >= 0, options.longestChunkWait >= 0,
-              options.chunkWaitBudget >= 0 else { throw DriveError(EINVAL, "Invalid ParaAir Cloud backend options") }
+              options.chunkWaitBudget >= 0, options.quotaRecheck >= 0 else { throw DriveError(EINVAL, "Invalid ParaAir Cloud backend options") }
         self.driveID = driveID; self.issuer = issuer; self.options = options; self.makeAPI = api; self.now = now
         try bindVolume(Self.volumeIdentity(driveID: driveID))
     }
@@ -161,20 +183,92 @@ public final class ParaAirCloudBackend: StorageBackend, @unchecked Sendable {
 
     public func commit(_ commit: FileCommit) throws -> FileEntry {
         let api = try api()
-        lock.lock(); let blocked = quotaBlockedUntil.map { now() < $0 } ?? false; lock.unlock()
-        if blocked { throw DriveError(EDQUOT, "Your ParaAir Cloud storage is full", disposition: .attemptNotDispatched) }
         guard (try? canonicalPath(commit.path)) == commit.path, commit.path != "/" else {
             throw DriveError(EINVAL, "Invalid file path", disposition: .attemptNotDispatched)
         }
+        if commit.expectedVersion == nil, lock.withLock({ createBlock.map { now() < $0.until } ?? false }) {
+            throw DriveError(EDQUOT, ParaAirCloudErrorCode.nodeLimit.message, disposition: .attemptNotDispatched)
+        }
+        if refusedForQuota(commit, api: api) {
+            throw DriveError(EDQUOT, "Your ParaAir Cloud storage is full", disposition: .attemptNotDispatched)
+        }
+        let refusal = Refusal()
         do {
-            return try publish(commit, api: api)
+            return try publish(commit, api: api, refusal: refusal)
         } catch let error as DriveError {
-            if error.code == EDQUOT {
-                // The rejection proves the cached capacity wrong; the volume's next ask goes to the service.
-                lock.lock(); quotaBlockedUntil = now().addingTimeInterval(options.quotaCooldown); cachedCapacity = nil; lock.unlock()
-            }
+            if error.code == EDQUOT { noteRefusal(of: commit, code: refusal.code, api: api) }
             throw error
         }
+    }
+
+    /// The code of the service's last refusal in one upload (`publish`), which its DriveError doesn't carry.
+    private final class Refusal { var code: ParaAirCloudErrorCode? }
+
+    /// After the service refused `commit` as full: the cached capacity is proved wrong and dropped, and the free space is
+    /// asked once per cooldown as the bar `remember` measures an upgrade against. A refusal for too many files holds
+    /// back new files only; one for bytes holds back changes as large (a smaller one within the cooldown lowers the
+    /// bar, none raises it). A change that doesn't grow the drive sets no bar: the engine's backoff paces it.
+    private func noteRefusal(of commit: FileCommit, code: ParaAirCloudErrorCode?, api: ParaAirCloudAPI) {
+        let files = code == .nodeLimit
+        let refused = files ? 0 : growth(of: commit, api: api) ?? commit.finalSize
+        guard files || refused > 0 else { lock.withLock { cachedCapacity = nil }; return }
+        let at = now()
+        let known = lock.withLock { () -> Int64? in
+            files ? createBlock.flatMap { at < $0.until ? $0.room : nil } : quotaBlock.flatMap { at < $0.until ? $0.room : nil }
+        }
+        var room = known
+        if room == nil, let detail = try? api.drive(driveID, attempts: 1, timeout: options.capacityTimeout) {
+            room = Self.volumeCapacity(detail.capacity).availableBytes
+        }
+        lock.lock()
+        // Not kept as the cached capacity: the next check asks again, so an upgrade right after shows at once.
+        cachedCapacity = nil
+        let until = now().addingTimeInterval(options.quotaCooldown)
+        if files {
+            createBlock = (until, room)
+        } else {
+            let current = quotaBlock.flatMap { now() < $0.until ? $0 : nil }
+            quotaBlock = (until, min(current?.growth ?? refused, refused), current?.room ?? room)
+        }
+        lock.unlock()
+    }
+
+    /// Whether `commit` is refused here as over the quota, without asking the service to reserve it: only within the
+    /// cooldown after a refusal, only for a change that grows the drive, and only if it doesn't fit the capacity the
+    /// service last gave (no older than `quotaRecheck`), or, when that can't be had, grows the drive at least as much as
+    /// the change the service refused. A capacity with room for the refused change ends the cooldown: the plan grew or
+    /// space was freed. One large file that doesn't fit never holds back the small ones that do (audit DE-1, DE-3).
+    private func refusedForQuota(_ commit: FileCommit, api: ParaAirCloudAPI) -> Bool {
+        guard let block = lock.withLock({ quotaBlock.flatMap { now() < $0.until ? $0 : nil } }) else { return false }
+        // Same size or smaller: the service always allows it, even over the limit.
+        guard let growth = growth(of: commit, api: api), growth > 0 else { return false }
+        guard let available = recentAvailableBytes(api) else { return growth >= block.growth }
+        // No more free space than when the service refused: its free bytes didn't explain that refusal, so a change as
+        // large is refused too.
+        if let room = block.room, available <= room, growth >= block.growth { return true }
+        return growth > available
+    }
+
+    /// How many bytes `commit` adds to the drive: its size less the size of the version it replaces. Nil when that
+    /// version's size can't be read (the upload then finds out). The manifest page read here is cached, and the upload
+    /// reads it anyway.
+    private func growth(of commit: FileCommit, api: ParaAirCloudAPI) -> Int64? {
+        guard let expected = commit.expectedVersion else { return commit.finalSize }
+        guard expected.range(of: "^pv:[1-9][0-9]{0,15}$", options: .regularExpression) != nil,
+              let base = try? page(api, version: expected, start: 0) else { return nil }
+        return commit.finalSize - base.size
+    }
+
+    /// Free bytes as the service last said, asking again when that is older than `quotaRecheck`. Nil when it can't be
+    /// had.
+    private func recentAvailableBytes(_ api: ParaAirCloudAPI) -> Int64? {
+        lock.lock()
+        if let cached = cachedCapacity, now().timeIntervalSince(cached.at) < min(options.quotaRecheck, options.capacityLifetime) {
+            lock.unlock(); return cached.value.availableBytes
+        }
+        lock.unlock()
+        guard let detail = try? api.drive(driveID, attempts: 1, timeout: options.capacityTimeout) else { return nil }
+        return remember(detail.capacity).availableBytes
     }
 
     public func commitStatus(transactionID: String, path: String, expectedVersion: String?) throws -> CommitStatus {
@@ -197,7 +291,7 @@ public final class ParaAirCloudBackend: StorageBackend, @unchecked Sendable {
 
     public func remove(_ path: String, directory: Bool) throws {
         try api().remove(driveID: driveID, path: canonicalPath(path), directory: directory, idempotencyKey: UUID())
-        lock.lock(); quotaBlockedUntil = nil; cachedCapacity = nil; lock.unlock()
+        lock.lock(); quotaBlock = nil; createBlock = nil; cachedCapacity = nil; lock.unlock()
     }
 
     /// Quota-style size from `GET /v1/drives/{id}`, reused for `capacityLifetime`.
@@ -251,11 +345,21 @@ public final class ParaAirCloudBackend: StorageBackend, @unchecked Sendable {
 
     // MARK: Reads
 
+    /// Every capacity the service gives (the drive's details, a commit's reply) is remembered, and one with more free
+    /// space than at the last refusal ends that cooldown, if it has room for the refused change: an upgrade, or space
+    /// freed, takes effect at once. The same free space as then never does (`quotaBlock`).
     @discardableResult
     private func remember(_ capacity: ParaAirCloudCapacity) -> VolumeCapacity {
-        let value = VolumeCapacity(totalBytes: max(0, capacity.quotaBytes), availableBytes: max(0, capacity.availableBytes))
-        lock.lock(); cachedCapacity = (value, now()); lock.unlock()
+        let value = Self.volumeCapacity(capacity), free = value.availableBytes
+        lock.lock()
+        cachedCapacity = (value, now())
+        if let block = quotaBlock, free >= block.growth, block.room.map({ free > $0 }) ?? true { quotaBlock = nil }
+        if let room = createBlock?.room, free > room { createBlock = nil }
+        lock.unlock()
         return value
+    }
+    private static func volumeCapacity(_ capacity: ParaAirCloudCapacity) -> VolumeCapacity {
+        VolumeCapacity(totalBytes: max(0, capacity.quotaBytes), availableBytes: max(0, capacity.availableBytes))
     }
 
     private func page(_ api: ParaAirCloudAPI, version: String, containing index: Int64) throws -> ParaAirCloudManifestPage {
@@ -407,8 +511,9 @@ public final class ParaAirCloudBackend: StorageBackend, @unchecked Sendable {
         lock.lock(); if commitsInFlight[transaction] === running { commitsInFlight[transaction] = nil }; lock.unlock()
     }
 
-    /// Records that the service didn't take `sha`, and returns when it may be sent again.
-    private func hold(_ sha: String, after error: ParaAirCloudCallError, as refusal: ChunkRefusal) -> Date {
+    /// Records that the service didn't take `sha`, and returns when it may be sent again. `ran`: how long the refused PUT
+    /// had been going, which sets the lease the service keeps a cut-off chunk for.
+    private func hold(_ sha: String, after error: ParaAirCloudCallError, as refusal: ChunkRefusal, ran: TimeInterval = 0) -> Date {
         let at = now()
         lock.lock(); defer { lock.unlock() }
         // A refusal long after the last one starts a new streak.
@@ -417,7 +522,7 @@ public final class ParaAirCloudBackend: StorageBackend, @unchecked Sendable {
         let growing = min(options.chunkRetryFloor * pow(2, Double(min(streak - 1, 16))), ParaAirCloudConfiguration.chunkLease)
         let wait: TimeInterval
         switch refusal {
-        case .cutOff: wait = options.cutOffChunkWait
+        case .cutOff: wait = ran >= Self.slowPutSeconds ? max(options.cutOffChunkWait, Self.slowServiceChunkLease) : options.cutOffChunkWait
         case .busy, .throttled, .serviceError: wait = max(TimeInterval(error.retryAfterSeconds ?? 0), growing)
         }
         let until = at.addingTimeInterval(wait)
@@ -431,8 +536,9 @@ public final class ParaAirCloudBackend: StorageBackend, @unchecked Sendable {
     /// Spec 2.4: failures before the commit POST is handed to URLSession are
     /// `.attemptNotDispatched`; fencing codes are `.transactionAbsent`; a 5xx or
     /// transport failure of the commit POST itself stays `.ambiguous`.
-    private func publish(_ commit: FileCommit, api: ParaAirCloudAPI) throws -> FileEntry {
+    private func publish(_ commit: FileCommit, api: ParaAirCloudAPI, refusal: Refusal) throws -> FileEntry {
         func notDispatched(_ error: Error) -> DriveError {
+            if let code = (error as? ParaAirCloudCallError)?.code { refusal.code = code }
             let drive = (error as? ParaAirCloudCallError).map(Self.writeError) ?? (error as? DriveError) ?? DriveError(EIO, "ParaAir Cloud upload failed")
             return drive.disposition == .transactionAbsent ? drive : drive.with(.attemptNotDispatched)
         }
@@ -522,6 +628,7 @@ public final class ParaAirCloudBackend: StorageBackend, @unchecked Sendable {
                         if let replayed = try reserve() { return replayed }
                         continue
                     }
+                    refusal.code = error.code
                     throw Self.writeError(error)
                 }
             }
@@ -638,6 +745,7 @@ public final class ParaAirCloudBackend: StorageBackend, @unchecked Sendable {
                         guard ParaAirCloudAPI.hex(SHA256.hash(data: bytes)) == hashes[index] else {
                             throw DriveError(EIO, "Pending local data changed during upload")
                         }
+                        let sent = now()
                         do {
                             try api.rawPutChunk(driveID: driveID, uploadID: upload, sha256: hashes[index], body: bytes, cancellation: cancellation)
                             lock.lock(); holds[hashes[index]] = nil; lock.unlock()
@@ -645,7 +753,7 @@ public final class ParaAirCloudBackend: StorageBackend, @unchecked Sendable {
                         } catch let error as ParaAirCloudCallError {
                             if [.sizeMismatch, .chunkHashMismatch].contains(error.code), !resent { resent = true; continue }
                             guard let refusal = Self.chunkRefusal(error) else { throw UploadFailure(error: error) }
-                            let refused = now(), until = hold(hashes[index], after: error, as: refusal)
+                            let refused = now(), until = hold(hashes[index], after: error, as: refusal, ran: refused.timeIntervalSince(sent))
                             state.lock(); leave(until, error, at: refused); if refusal.stopsOtherChunks { serviceRefused = true }; state.unlock()
                             break
                         }

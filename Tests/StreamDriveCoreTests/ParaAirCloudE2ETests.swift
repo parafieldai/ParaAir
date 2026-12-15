@@ -263,7 +263,10 @@ final class ParaAirCloudE2ETests: XCTestCase {
             let old = try XCTUnwrap(try vault.load(id: signedIn.account.id).oauth)
             Thread.sleep(forTimeInterval: 6)
             let refreshing = try Engine.open(profile: profile, stateRoot: rootA, dependencies: dependencies(vault, minimumValidity: 115))
-            _ = try refreshing.stat("/")
+            // A path this Mac has never listed, so the lookup goes to the service and needs a token. The root is
+            // answered locally since #118, and stat("/") then refreshed nothing (audit OAUTH-2, DE-6). The path
+            // doesn't exist; only the request matters, and cloud-e2e.sh checks it never reaches the Worker log.
+            _ = try? refreshing.stat("/never-cached-refresh-probe")
             let renewed = try XCTUnwrap(try vault.load(id: signedIn.account.id).oauth)
             XCTAssertNotEqual(renewed.refreshToken, old.refreshToken)
             var request = URLRequest(url: issuer.appendingPathComponent("oauth/token"))

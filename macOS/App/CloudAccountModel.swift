@@ -55,8 +55,10 @@ final class CloudAccountModel: ObservableObject {
         var trialDays = 0
     }
 
-    /// The service refused the address: no account, and sign-up closed or no invite (SELF_SIGNUP off).
-    nonisolated static let inviteOnly = "ParaAir Cloud couldn’t sign you in with that email address. If you were invited, use the address your invite was sent to."
+    /// The browser came back with an OAuth `error`. The service sends one only when the person clicks Deny (it answers an
+    /// address it won't sign in with a decoy code, never an error), so this reads as a cancelled sign-in, not as an
+    /// invite problem (audit OAUTH-3).
+    nonisolated static let signInCancelled = "Sign-in was cancelled in the browser. Sign in again when you’re ready."
 
     @Published private(set) var phase: Phase = .signedOut
     @Published private(set) var summary: ParaAirCloudMe?
@@ -591,6 +593,7 @@ final class CloudAccountModel: ObservableObject {
         switch action {
         case .choosePlan: presentPlans()
         case .updatePayment, .managePlan: openPortal()
+        case .contactSupport: _ = openURL(Self.billingSupportEmail)
         }
     }
 
@@ -915,9 +918,13 @@ final class CloudAccountModel: ObservableObject {
         return "\(list) \(drives.count == 1 ? "is" : "are") in use, so you’re still signed in. Close the files open on \(drives.count == 1 ? "it" : "them"), then sign out again."
     }
 
+    /// An email to Parafield support about a read-only workspace (an open payment dispute, say). It names no account
+    /// details: support asks for what it needs.
+    nonisolated static let billingSupportEmail = URL(string: "mailto:\(SupportLinks.email)?subject=ParaAir%20Cloud%20read-only%20workspace")!
+
     nonisolated static func message(_ error: Error) -> String {
         if let error = error as? OAuthError {
-            return error == .authorizationDenied ? inviteOnly : error.localizedDescription
+            return error == .authorizationDenied ? signInCancelled : error.localizedDescription
         }
         if let error = error as? DriveError { return sentence(error.localizedDescription) }
         return "ParaAir Cloud couldn’t finish that. Try again."

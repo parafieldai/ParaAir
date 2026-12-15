@@ -24,7 +24,9 @@ coreLinkerSettings += [
     .linkedLibrary("crypt32"),
     .linkedLibrary("shell32"),
     .linkedLibrary("ws2_32"),
-    .linkedLibrary("sqlite3")
+    .linkedLibrary("sqlite3"),
+    // GetFileVersionInfoW: the executable's version for X-ParaAir-Client (ParaAirCloudConfiguration).
+    .linkedLibrary("version")
 ]
 winTrayUILinkerSettings += [
     .linkedLibrary("user32"),

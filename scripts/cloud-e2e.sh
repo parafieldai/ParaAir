@@ -1,5 +1,6 @@
 #!/bin/bash
-# End-to-end check of the Mac client against a local ParaAir Cloud service (spec 9, A9).
+# End-to-end check of the Mac client against a local ParaAir Cloud service (spec 9, A9). Part of every release:
+# CI can't run it (the service is a private repository), so run it from the integrated tree before tagging.
 # Starts `wrangler dev` with throwaway local D1/R2 state and dev-only secrets, invites
 # one test address, runs ParaAirCloudE2ETests, checks the Worker log for leaked
 # secrets (A12), then stops the service and removes only what this run created.
@@ -114,8 +115,11 @@ fi
 
 cd "$root"
 set +e
+# The fake service's catalog and billing object are compared with this service source too (audit AB-7): required here,
+# so the release check fails rather than skips when they drift.
 PARAAIR_E2E_BASE_URL="$base" PARAAIR_E2E_ADMIN_TOKEN="$ADMIN" PARAAIR_E2E_EMAIL="$email" PARAAIR_CLOUD_ALLOW_LOOPBACK_HTTP=1 \
-  swift test --build-system native --jobs 4 --filter ParaAirCloudE2ETests
+  PARAAIR_CLOUD_SOURCE="$root/cloud" PARAAIR_REQUIRE_CLOUD_SOURCE=1 \
+  swift test --build-system native --jobs 4 --filter 'ParaAirCloudE2ETests|testFakeCatalogMatchesTheServiceCatalog'
 result=$?
 set -e
 

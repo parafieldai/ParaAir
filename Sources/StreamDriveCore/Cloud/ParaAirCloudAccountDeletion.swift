@@ -33,7 +33,8 @@ public struct ParaAirCloudAccountDeletion: Codable, Equatable, Sendable {
     }
 
     /// Something to change before the account can be deleted: `reason` "sole_owner" (the only owner of a workspace
-    /// with other members) or "subscription_active" (a workspace that would be deleted has a plan that renews).
+    /// with other members), "subscription_active" (a workspace that would be deleted has a plan that renews) or
+    /// "payment_pending" (its first payment is still going through, for example 3-D Secure; added 2026-12-15).
     public struct Blocker: Codable, Equatable, Sendable {
         public var workspaceId: String
         public var reason: String

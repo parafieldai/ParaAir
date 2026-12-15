@@ -119,6 +119,8 @@ Steps on `macos-26` (no build, so no Xcode 27), on top of `main`:
 5. Commits the four files as github-actions[bot] on `site/offer-<tag>`, pushes it (force: the workflow owns these branches, so a re-run replaces the branch) and opens the pull request "Offer ParaAir <version> on the site and in the update feed" into `main`, or reuses the open one.
 6. Starts `ci.yml` on that branch with `workflow_dispatch`. A pull request opened with `GITHUB_TOKEN` starts no `pull_request` workflows; the ruleset's required checks are check runs named `swift`, `native`, `app`, `contract` and `site` from GitHub Actions on the pull request's head commit, whatever event started them, so the dispatched run's checks count.
 
+Before tagging a release, run `scripts/cloud-e2e.sh` from a tree that has the private service beside it (`cloud/`, or `PARAAIR_CLOUD_SOURCE`). CI can't: the service is a private repository, so plain `swift test` skips `ParaAirCloudE2ETests` and the billing catalog parity test (`ParaAirCloudBillingTests` with `PARAAIR_REQUIRE_CLOUD_SOURCE=1`). Both caught real drift in the 2026-12-15 audit (L9, L19).
+
 The people in the loop, in order:
 
 1. Approve `release` for release.yml (tag push).

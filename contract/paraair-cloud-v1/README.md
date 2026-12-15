@@ -142,7 +142,7 @@ The example is the service as it ships: Stripe Managed Payments, so no Team pric
 | `disclosureVersion` | the current disclosure version; send it back as checkout's `disclosureVersion` |
 | `currency` | the catalog currency (prices are before tax; the processor may charge local currency, shown at its checkout) |
 | `prices` | the catalog items this server sells: those in its price map, without Team under Stripe Managed Payments and without storage unless added storage is on. `unitAmountCents` per unit per interval, `perMember` for Team |
-| `quote` | with `plan` and `interval`: the amount of the first charge before tax, `trialDays` (the free trial before it, null for none) and `firstChargeAt` (when it falls: now, or when the trial ends, which is `trialDays` days and one hour after the quote, rounded up to the hour, so the quote and a checkout minutes later name the same instant), and the disclosure (Appendix A): `summary` (added 2026-10-27: three or four sentences the app's checkout screen leads with, namely the price and automatic renewal, how to cancel, the refund, and with a trial what a failed first payment does), `terms` (a heading, the price line, then bullets prefixed `- `; the app shows them behind "Show full terms") and the `consent` sentences (one box in the app covers both), exactly what the checkout records under `disclosureVersion`; null without them, when that plan is not sold, or when it asks for added storage that is not sold. Links in `consent` are Markdown `[label](url)` |
+| `quote` | with `plan` and `interval`: the amount of the first charge before tax, `trialDays` (the free trial before it, null for none) and `firstChargeAt` (when it falls: now, or when the trial ends, which is `trialDays` days and one hour after the quote, rounded up to the hour, so the quote and a checkout minutes later name the same instant), and the disclosure (Appendix A): `summary` (added 2026-10-27: three or four sentences the app's checkout screen leads with, namely the price and automatic renewal, how to cancel, the refund, and with a trial what a failed first payment does), `terms` (a heading, the price line, then bullets prefixed `- `; the app shows them behind "Show full terms") and the `consent` sentences (one box in the app covers both), exactly what the checkout records under `disclosureVersion`; null without them, when that plan is not sold, or when it asks for added storage that is not sold. Links in `consent` are Markdown `[label](url)` `paidUntil` (added 2026-12-15, optional ISO time or null): the end of time already paid on a subscription that was ended at once outside the app; when set, `summary` starts with a sentence naming that date, so a buyer can wait until then instead of paying for the same time twice |
 
 Errors: 401 `unauthorized`; 404 `not_found` when billing is off; 400 `invalid_request` for bad query values; 503 `billing_unavailable` as for checkout.
 
@@ -162,7 +162,7 @@ Every entry of `workspaces[]` gains:
 "billing":{"provider":"stripe","status":"past_due","plan":"team","interval":"year","seats":3,"extraStorageTb":1,
            "currentPeriodEnd":"2027-10-12T00:00:00.000Z","cancelAtPeriodEnd":false,"graceEndsAt":"2026-10-26T00:00:00.000Z",
            "readOnlyAt":"2026-10-26T00:00:00.000Z","deletionAt":"2026-11-25T00:00:00.000Z","checkoutAvailable":false,"portalAvailable":true,
-           "trialDays":null,"trialEndsAt":null}
+           "trialDays":null,"trialEndsAt":null,"readOnlyReason":null}
 ```
 
 | Field | Meaning |
@@ -181,6 +181,7 @@ Every entry of `workspaces[]` gains:
 | `portalAvailable` | the caller is the owner and the workspace has a customer with the configured processor |
 | `trialDays` | added 2026-10-27: the free trial this workspace's next checkout starts with; null when there is none or `checkoutAvailable` is false |
 | `trialEndsAt` | added 2026-10-27: while the subscription is in its free trial (`status` `active`), when the trial ends and the first charge falls; null otherwise |
+| `readOnlyReason` | added 2026-12-15, optional string: why billing made the workspace read-only; null when it isn't read-only for a billing reason. One of `first_charge_declined` (the first charge, after checkout or the free trial, was declined), `payment_failed` (a renewal failed and its grace period ended), `dispute` (a payment is disputed and waits for review; `status` can stay `active`), `cancelled` (the plan was cancelled, refunded or otherwise ended), `account_deletion` (the owner's account deletion closed the workspace). Clients must accept values not listed here and show them as a plain read-only state |
 
 While `status` is `read_only` (and later), the workspace's own `status` is `read_only` when billing set it: uploads, commits and mkdir answer 403 `read_only` (fencing as in `errors.json`); reads, deletes (`POST …/remove`), moves (`POST …/move`) and restores from the trash keep working (subscription policy 16.1). A full refund ends the plan the same way (`read_only`). An open dispute or chargeback makes the workspace's own `status` `read_only` while `billing.status` can stay `active`, until an operator reviews it.
 

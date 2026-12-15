@@ -266,7 +266,9 @@ final class ParaAirCloudBillingTests: XCTestCase {
             _ = try api(for: member).billingPortal(workspaceID: account.workspaceID)
         }
         fake.setBilling(workspaceID: account.workspaceID, .init(state: "past_due"))
-        expectBillingError(EBUSY, "This workspace already has a paid plan or a payment that is still going through") {
+        // The whole message: Manage Plan can't switch plans, so it says how to (audit PAY-6, AB-6).
+        expectBillingError(EBUSY, "This workspace already has a paid plan or a payment that is still going through. Check again in a few minutes. "
+                           + "To switch to another plan or billing period, cancel this plan in Manage Plan, then choose a new one when it ends") {
             _ = try api().billingCheckout(agreed(ParaAirCloudCheckoutRequest(workspaceID: account.workspaceID, plan: .personal, interval: .month)))
         }
         fake.setStatus(workspaceID: account.workspaceID, "suspended")
@@ -406,7 +408,7 @@ final class ParaAirCloudBillingTests: XCTestCase {
 
     func testOfferDecodesTheContractExample() throws {
         let example = Data("""
-        {"provider":"paddle","merchantOfRecord":{"name":"Paddle","reseller":true},"disclosureVersion":"A-draft-2026-11-26","currency":"USD",
+        {"provider":"paddle","merchantOfRecord":{"name":"Paddle","reseller":true},"disclosureVersion":"A-2026-11-27","currency":"USD",
          "prices":[{"item":"personal_month","kind":"plan","plan":"personal","interval":"month","unitAmountCents":1000,"perMember":false},
                    {"item":"team_year","kind":"plan","plan":"team","interval":"year","unitAmountCents":16000,"perMember":true},
                    {"item":"storage_month","kind":"storage","plan":null,"interval":"month","unitAmountCents":1000,"perMember":false},
@@ -418,7 +420,7 @@ final class ParaAirCloudBillingTests: XCTestCase {
         let offer = try ParaAirCloudJSON.decode(ParaAirCloudBillingOffer.self, from: example)
         XCTAssertEqual(offer.provider, .paddle)
         XCTAssertEqual(offer.merchant, .init(name: "Paddle", reseller: true))
-        XCTAssertEqual(offer.disclosureVersion, "A-draft-2026-11-26")
+        XCTAssertEqual(offer.disclosureVersion, "A-2026-11-27")
         XCTAssertEqual(offer.prices.map(\.item), ["personal_month", "team_year", "storage_month"], "an unknown kind of item is skipped")
         XCTAssertEqual(offer.unitAmountCents(.personal, .month), 1_000)
         XCTAssertNil(offer.unitAmountCents(.personal, .year), "only what the price map sells")
@@ -610,7 +612,7 @@ final class ParaAirCloudBillingTests: XCTestCase {
         _ = try api().billingCheckout(ParaAirCloudCheckoutRequest(workspaceID: account.workspaceID, plan: .personal, interval: .year, consent: consent))
         let body = try XCTUnwrap(try JSONSerialization.jsonObject(with: try XCTUnwrap(fake.requests("POST /v1/billing/checkout").last).body) as? [String: Any])
         XCTAssertEqual(Set(body.keys), ["workspaceId", "plan", "interval", "extraStorageTb", "disclosureVersion", "consent"])
-        XCTAssertEqual(body["disclosureVersion"] as? String, "A-draft-2026-11-26")
+        XCTAssertEqual(body["disclosureVersion"] as? String, "A-2026-11-27")
         XCTAssertEqual(body["consent"] as? [String: Bool], ["autoRenew": true, "terms": true])
         XCTAssertEqual(fake.checkouts.last?["disclosureVersion"] as? String, offer.disclosureVersion, "the service recorded the version shown")
 
@@ -660,7 +662,7 @@ final class ParaAirCloudBillingTests: XCTestCase {
     func testMalformedOffersAreRefused() throws {
         fake.billingProvider = "paddle"
         let valid: [String: Any] = [
-            "provider": "paddle", "merchantOfRecord": ["name": "Paddle", "reseller": true], "disclosureVersion": "A-draft-2026-11-26",
+            "provider": "paddle", "merchantOfRecord": ["name": "Paddle", "reseller": true], "disclosureVersion": "A-2026-11-27",
             "currency": "USD", "prices": [["item": "personal_month", "kind": "plan", "plan": "personal", "interval": "month",
                                            "unitAmountCents": 1000, "perMember": false]],
             "quote": ["plan": "personal", "interval": "month", "seats": 1, "extraStorageTb": 0, "amountCents": 1000, "currency": "USD",
@@ -738,6 +740,10 @@ final class ParaAirCloudBillingTests: XCTestCase {
             ?? packageRoot.appendingPathComponent("cloud", isDirectory: true)
         let file = cloud.appendingPathComponent("src/billing/catalog.ts")
         guard let source = try? String(contentsOf: file, encoding: .utf8) else {
+            // scripts/cloud-e2e.sh sets this, so the release check can't pass without comparing (audit AB-7).
+            if ProcessInfo.processInfo.environment["PARAAIR_REQUIRE_CLOUD_SOURCE"] == "1" {
+                return XCTFail("cloud/src/billing/catalog.ts is absent at \(cloud.path), and PARAAIR_REQUIRE_CLOUD_SOURCE=1 requires it")
+            }
             throw XCTSkip("cloud/src/billing/catalog.ts is absent; this check is mandatory after integration")
         }
         let pattern = try NSRegularExpression(pattern: #"\b([a-z]+_(?:month|year)): \{[^}]*unitAmountCents: ([0-9_]+)"#)
@@ -761,5 +767,14 @@ final class ParaAirCloudBillingTests: XCTestCase {
         let text = FakeParaAirCloud.disclosure(plan: "personal", interval: "month", seats: 1, storageTb: 0, unit: 1_000, block: 1_000, total: 1_000,
                                                now: Date(), accountURL: "https://account.example", seller: "link", termsURL: nil, policyURL: nil)
         XCTAssertTrue(text.terms.contains { $0.contains("first payment (once per person)") } && text.summary.contains { $0.contains("(once per person)") })
+        // The billing object's `readOnlyReason` (added 2026-12-15): the service names it and every reason the app words.
+        let billingDir = cloud.appendingPathComponent("src/billing", isDirectory: true)
+        let billingSource = try FileManager.default.contentsOfDirectory(at: billingDir, includingPropertiesForKeys: nil)
+            .filter { $0.pathExtension == "ts" }.map { try String(contentsOf: $0, encoding: .utf8) }.joined(separator: "\n")
+        let api = try String(contentsOf: billingDir.appendingPathComponent("api.ts"), encoding: .utf8)
+        XCTAssertTrue(api.contains("readOnlyReason"), "BillingView has readOnlyReason")
+        for reason in ParaAirCloudBilling.ReadOnlyReason.known {
+            XCTAssertTrue(billingSource.contains("\"\(reason.rawValue)\""), "the service can send \(reason.rawValue)")
+        }
     }
 }
