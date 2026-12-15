@@ -98,9 +98,10 @@ struct DriveNotices: Equatable, Sendable {
     var ownedElsewhere: OwnedElsewhere?
 }
 
-/// Polls the selected drive's upload journal every 30 seconds. One `Engine` is kept per
-/// state folder and profile. Only `uploads()` runs: it is a short local read under the
-/// state lock, while `status()` walks the whole cache under the lock FSKit calls need.
+/// Polls the selected drive's upload journal every 30 seconds while it is mounted, every 5 minutes while it isn't
+/// (nothing uploads then; ParaAir's own actions ask `refreshNow`, and `watch` polls at once when the drive is mounted
+/// or unmounted). One `Engine` is kept per state folder and profile. Only `uploads()` runs: it is a short local read
+/// under the state lock, while `status()` walks the whole cache under the lock FSKit calls need.
 /// No network or Keychain access happens here, and the work runs off the main actor.
 @MainActor
 final class DriveActivityMonitor: ObservableObject {
@@ -117,34 +118,52 @@ final class DriveActivityMonitor: ObservableObject {
 
     private let log = Logger(subsystem: "dev.streamdrive.app", category: "activity")
     private let interval: UInt64
+    private let unmountedInterval: UInt64
     private let notify: Bool
+    private let isMounted: @MainActor (DriveProfile) -> Bool
     private var target: Target?
     private var engines: [String: EngineBox] = [:]
     private var loop: Task<Void, Never>?
     private var polling = false
-    private var askedForNotifications = false
+    /// Whether the drive was mounted at the last poll, which sets the pace of the next.
+    private var polledMounted: Bool?
 
-    /// `notify` is false in tests and snapshots: notifications need a bundled app.
-    init(interval: TimeInterval = 30, notify: Bool = true) {
+    /// `notify` is false in tests and snapshots: notifications need a bundled app. `isMounted` reads the mount table
+    /// (the app passes ParaAirVolumes); the default treats every drive as mounted.
+    init(interval: TimeInterval = 30, unmountedInterval: TimeInterval = 300, notify: Bool = true,
+         isMounted: @escaping @MainActor (DriveProfile) -> Bool = { _ in true }) {
         self.interval = UInt64(interval * 1_000_000_000)
+        self.unmountedInterval = UInt64(max(interval, unmountedInterval) * 1_000_000_000)
         self.notify = notify
+        self.isMounted = isMounted
     }
 
-    /// Starts or retargets polling. `nil` stops it and clears the published state.
+    /// Starts or retargets polling. `nil` stops it and clears the published state. MenuModel calls it on every mount
+    /// and unmount: a drive mounted or unmounted since the last poll is polled at once, at its new pace.
     func watch(stateRoot: URL, profile: DriveProfile?) {
         let next = profile.map { Target(stateRoot: stateRoot.standardizedFileURL, profile: $0) }
-        guard next != target else { return }
+        guard next != target else {
+            if let target, loop != nil, let polled = polledMounted, polled != isMounted(target.profile) { startLoop() }
+            return
+        }
         stop()
         guard let next else { return }
         target = next
+        startLoop()
+    }
+
+    private func startLoop() {
+        loop?.cancel()
         loop = Task { [weak self] in
             while !Task.isCancelled {
                 await self?.poll()
-                guard let interval = self?.interval else { return }
-                try? await Task.sleep(nanoseconds: interval)
+                guard let wait = self?.nextWait else { return }
+                try? await Task.sleep(nanoseconds: wait)
             }
         }
     }
+
+    private var nextWait: UInt64 { polledMounted == false ? unmountedInterval : interval }
 
     /// An immediate poll, for example before confirming sign-out.
     func refreshNow() async -> UploadActivity? {
@@ -153,13 +172,14 @@ final class DriveActivityMonitor: ObservableObject {
     }
 
     func stop() {
-        target = nil; activity = nil; notices = nil; engines = [:]
+        target = nil; activity = nil; notices = nil; engines = [:]; polledMounted = nil
         loop?.cancel(); loop = nil
     }
 
     private func poll() async {
         guard let target, !polling else { return }
         polling = true; defer { polling = false }
+        polledMounted = isMounted(target.profile)
         let key = target.stateRoot.path + "\0" + target.profile.name
         let existing = engines[key].flatMap { $0.profile == target.profile ? $0 : nil }
         let result: Result<(UploadActivity, DriveNotices, EngineBox), Error> = await Task.detached(priority: .utility) {
@@ -199,18 +219,32 @@ final class DriveActivityMonitor: ObservableObject {
         // Once per run of failures: a notification when files start failing, none while they keep failing.
         if previous.failing == 0, let failure = next.failure { messages.append(UploadNotices.failing(failure, cloud: cloud, now: nil)) }
         guard notify, !messages.isEmpty, Self.canPostNotifications else { return }
-        let center = UNUserNotificationCenter.current()
-        let post = {
-            for message in messages {
-                let content = UNMutableNotificationContent()
-                content.title = "ParaAir"
-                content.body = message
-                center.add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
+        let log = self.log
+        // What the person allows now (it may have changed in System Settings), not what was asked once.
+        UNUserNotificationCenter.current().getNotificationSettings { settings in
+            switch settings.authorizationStatus {
+            case .authorized, .provisional:
+                Self.post(messages)
+            case .notDetermined:
+                // Provisional: delivered quietly to Notification Center without a prompt; the person can keep them
+                // there, show them as alerts or turn them off.
+                UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .provisional]) { granted, _ in
+                    if granted { Self.post(messages) }
+                }
+            default:
+                log.notice("upload notice not posted: notifications are off for ParaAir")
             }
         }
-        if askedForNotifications { post(); return }
-        askedForNotifications = true
-        center.requestAuthorization(options: [.alert]) { granted, _ in if granted { post() } }
+    }
+
+    nonisolated private static func post(_ messages: [String]) {
+        let center = UNUserNotificationCenter.current()
+        for message in messages {
+            let content = UNMutableNotificationContent()
+            content.title = "ParaAir"
+            content.body = message
+            center.add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
+        }
     }
 
     /// UNUserNotificationCenter requires a bundled app; a bare test binary would crash.

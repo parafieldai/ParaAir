@@ -152,6 +152,9 @@ final class CloudAccountModel: ObservableObject {
     private var signInTask: Task<Void, Never>?
     private var summaryTask: Task<Void, Never>?
     private var summaryLoadedAt: Date?
+    /// After a failed summary, how long the background sweep waits before asking again (30 s, doubling to 30 minutes);
+    /// a request from the person (`maxAge` 0) asks at once.
+    private var summaryRetry = BackgroundRetry()
     private let log = Logger(subsystem: "dev.streamdrive.app", category: "cloud")
 
     init(stateRoot: URL, dependencies: EngineOpenDependencies = .live, baseURL: (@MainActor (URL) -> URL?)? = nil,
@@ -250,6 +253,7 @@ final class CloudAccountModel: ObservableObject {
         if phase != next { phase = next }
         if signedInAccount == nil, summary != nil || summaryState != .idle {
             summary = nil; summaryState = .idle; summaryLoadedAt = nil; workspaceID = nil
+            summaryRetry = BackgroundRetry()
         }
         if signedInAccount == nil { endBilling(); members.hide(); deletion.hide() }
         else if pendingCheckout == nil, let key = pendingKey, let saved = Self.pendingCheckouts[key] { pendingCheckout = saved }
@@ -294,7 +298,7 @@ final class CloudAccountModel: ObservableObject {
                 }
                 self.signInTask = nil
                 self.authorizationURL = nil
-                self.summary = result.me; self.summaryState = .loaded; self.summaryLoadedAt = Date()
+                self.summary = result.me; self.summaryState = .loaded; self.summaryLoadedAt = Date(); self.summaryRetry.succeeded()
                 self.signedInFolder?(result.stateRoot)
                 self.log.notice("cloud sign-in finished drives=\(result.drives.count) hasDrive=\(driveExists) newFolder=\(result.createdStateRoot)")
                 if driveExists {
@@ -345,7 +349,7 @@ final class CloudAccountModel: ObservableObject {
             do {
                 let (drives, me) = try await ParaAirCloudBlocking.run { try lister(root, account) }
                 guard signedInAccount == account else { return }
-                summary = me; summaryState = .loaded; summaryLoadedAt = Date()
+                summary = me; summaryState = .loaded; summaryLoadedAt = Date(); summaryRetry.succeeded()
                 phase = .choosingDrive(drives)
             } catch { message = Self.message(error) }
         }
@@ -442,6 +446,8 @@ final class CloudAccountModel: ObservableObject {
         // read at most every 5 minutes.
         deletion.show(account: account)
         if maxAge > 0, summaryState == .loaded, let loaded = summaryLoadedAt, Date().timeIntervalSince(loaded) < maxAge { return }
+        // A failed (often offline) summary was asked again at every sweep; now it backs off.
+        if maxAge > 0, summaryState == .failed, !summaryRetry.allows(now: Date()) { return }
         guard summaryTask == nil else { return }
         if summary == nil || summaryState != .loaded { summaryState = .loading }
         let request = SummaryRequest(stateRoot: stateRoot, account: account, driveID: profile?.cloudDriveID, workspaceID: driveWorkspaceID)
@@ -458,10 +464,12 @@ final class CloudAccountModel: ObservableObject {
                 self.summary = value.me
                 if let id = value.workspaceID { self.workspaceID = id }
                 self.summaryState = .loaded; self.summaryLoadedAt = Date()
+                self.summaryRetry.succeeded()
                 self.settlePendingCheckout()
             case .failure(let error):
                 // Refused as too old: ParaAirCloudVersionGate logged it once and the home window says to update.
                 if !Self.isUpdateRequired(error) { self.log.error("cloud summary failed errno=\(Self.code(error))") }
+                self.summaryRetry.failed(now: Date())
                 self.summaryState = .failed
             }
         }

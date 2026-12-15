@@ -24,7 +24,13 @@ public struct ConnectionRenewalReport: Sendable, Equatable {
     public var outcomes: [String: RenewalOutcome] = [:]
     /// Connection records skipped because they could not be decoded or validated.
     public var unreadableRecords = 0
+    /// The earliest credential expiry among the records that weren't due or were renewed: when a pass is next needed.
+    public var earliestExpiry: Date?
     public init() {}
+    mutating func noteExpiry(_ date: Date?) {
+        guard let date else { return }
+        earliestExpiry = earliestExpiry.map { min($0, date) } ?? date
+    }
 }
 
 /// Retains previous credentials on transient failures and never changes a storage target.
@@ -74,6 +80,7 @@ public actor ConnectionRenewal {
                 if record.provider == .cloudflareR2 { registration = try? CloudflareClientRegistration.load(stateRoot: root) }
                 let dates = [secrets.storageExpiresAt, record.provider == .cloudflareR2 ? secrets.oauth?.expiresAt : nil].compactMap { $0 }
                 guard let expiry = dates.min(), expiry <= now().addingTimeInterval(120) else {
+                    report.noteExpiry(dates.min())
                     if record.provider == .cloudflareR2, registration == nil {
                         report.errors[record.id] = sanitized(RenewalError.registrationMissing)
                         report.outcomes[record.id] = .registrationMissingNotYetDue
@@ -93,6 +100,7 @@ public actor ConnectionRenewal {
                     updated.storageExpiresAt = refreshed.expiresAt ?? now()
                     try saveIfUnchanged(updated, expected: secrets, record: record)
                     guard refreshed.expiresAt != nil else { throw OAuthError.invalidTokenResponse }
+                    report.noteExpiry(updated.storageExpiresAt)
                 case .awsS3:
                     guard let data = secrets.providerSession, data.count <= 131072,
                           var session = try? JSONDecoder().decode(AWSAccessSession.self, from: data),
@@ -112,6 +120,7 @@ public actor ConnectionRenewal {
                     var updated = expected
                     updated.s3 = credentials.credentials; updated.storageExpiresAt = credentials.expiresAt
                     try saveIfUnchanged(updated, expected: expected, record: record)
+                    report.noteExpiry(updated.storageExpiresAt)
                 case .backblazeB2, .customS3:
                     throw RenewalError.manualCredentials
                 }

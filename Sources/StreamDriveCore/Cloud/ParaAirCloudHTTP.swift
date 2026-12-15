@@ -12,7 +12,7 @@ import Musl
 import ucrt
 #endif
 
-/// One hardened URLSession per ParaAir Cloud session. Requests never follow
+/// A ParaAir Cloud client on the process's hardened URLSession for its configuration. Requests never follow
 /// redirects, never use cookies, caches or stored credentials, and responses are
 /// bounded. Blocking callers use `sendSync`; never call it from the main queue
 /// of the app or from the delegate queue.
@@ -55,9 +55,11 @@ public final class ParaAirCloudHTTP: NSObject, URLSessionDataDelegate, @unchecke
     var offlineBackoffInterval: TimeInterval = 5
     /// What the service said about this version of ParaAir; a refused call gets its 426 again without the network.
     var versionGate: ParaAirCloudVersionGate = .shared
-    private let queue = DispatchQueue(label: "dev.streamdrive.cloud.http")
+    /// The shared session's delegate queue (`SharedSession`), also this client's path monitor's.
+    private let queue: DispatchQueue
     private let lock = NSLock()
-    private var session: URLSession!
+    private let shared: SharedSession
+    private var session: URLSession { shared.session }
     private var pending: [Int: Pending] = [:]
     private var closed = false
     private var offlineUntil: Date?
@@ -74,6 +76,8 @@ public final class ParaAirCloudHTTP: NSObject, URLSessionDataDelegate, @unchecke
         let path: String
         let probe: Bool
         var cancellation: ParaAirCloudCancellation?
+        /// For `invalidate`, which cancels only this client's requests on the shared session.
+        weak var task: URLSessionTask?
         let started = DispatchTime.now()
         var response: HTTPURLResponse?
         var body = Data()
@@ -87,54 +91,105 @@ public final class ParaAirCloudHTTP: NSObject, URLSessionDataDelegate, @unchecke
         }
     }
 
-    /// Keeps the session from retaining this object; the session retains its delegate until invalidated.
-    private final class DelegateProxy: NSObject, URLSessionDataDelegate {
-        weak var owner: ParaAirCloudHTTP?
+    /// One URLSession per URL configuration object in the process, shared by every client made from it: each ParaAir
+    /// Cloud session (every state folder and account, the renewal sweep, the plan summary, another folder's storage
+    /// step) sends through the same pool of kept-alive connections instead of opening (and verifying) a new TLS
+    /// connection for each short-lived client. Each client keeps its own requests, offline backoff and version gate;
+    /// this only routes the session's callbacks to the client that started the task. It lives while its configuration
+    /// does (the app's lives for the process).
+    private final class SharedSession: NSObject, URLSessionDataDelegate {
+        weak var configuration: URLSessionConfiguration?
+        let queue = DispatchQueue(label: "dev.streamdrive.cloud.http")
+        private(set) var session: URLSession!
+        private let lock = NSLock()
+        private struct Owner { weak var client: ParaAirCloudHTTP? }
+        private var owners: [Int: Owner] = [:]
+
+        init(configuration: URLSessionConfiguration, hardened: URLSessionConfiguration) {
+            self.configuration = configuration
+            super.init()
+            let delegateQueue = OperationQueue()
+            delegateQueue.underlyingQueue = queue; delegateQueue.maxConcurrentOperationCount = 1
+            session = URLSession(configuration: hardened, delegate: self, delegateQueue: delegateQueue)
+        }
+
+        func register(_ task: URLSessionTask, to client: ParaAirCloudHTTP) {
+            lock.lock(); owners[task.taskIdentifier] = Owner(client: client); lock.unlock()
+        }
+        private func owner(_ task: URLSessionTask, finished: Bool = false) -> ParaAirCloudHTTP? {
+            lock.lock(); defer { lock.unlock() }
+            return finished ? owners.removeValue(forKey: task.taskIdentifier)?.client : owners[task.taskIdentifier]?.client
+        }
+
         func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
                         completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
-            guard let owner else { completionHandler(.cancel); return }
+            guard let owner = owner(dataTask) else { completionHandler(.cancel); return }
             owner.urlSession(session, dataTask: dataTask, didReceive: response, completionHandler: completionHandler)
         }
         func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-            owner?.urlSession(session, dataTask: dataTask, didReceive: data)
+            owner(dataTask)?.urlSession(session, dataTask: dataTask, didReceive: data)
         }
         func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                         newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
-            guard let owner else { completionHandler(nil); return }
+            guard let owner = owner(task) else { completionHandler(nil); task.cancel(); return }
             owner.urlSession(session, task: task, willPerformHTTPRedirection: response, newRequest: request, completionHandler: completionHandler)
         }
         func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-            owner?.urlSession(session, task: task, didCompleteWithError: error)
+            owner(task, finished: true)?.urlSession(session, task: task, didCompleteWithError: error)
         }
+    }
+    private static let sharedSessionsLock = NSLock()
+    private static var sharedSessions: [ObjectIdentifier: SharedSession] = [:]
+
+    /// The process's session for `configuration`; the identifier of a configuration that died may name a new one, so
+    /// its session is let go (after its last task) when it is found dead.
+    private static func sharedSession(for configuration: URLSessionConfiguration,
+                                      hardened: () -> URLSessionConfiguration) -> SharedSession {
+        sharedSessionsLock.lock(); defer { sharedSessionsLock.unlock() }
+        for (key, entry) in sharedSessions where entry.configuration == nil {
+            entry.session.finishTasksAndInvalidate()
+            sharedSessions[key] = nil
+        }
+        let key = ObjectIdentifier(configuration)
+        if let existing = sharedSessions[key], existing.configuration === configuration { return existing }
+        let made = SharedSession(configuration: configuration, hardened: hardened())
+        sharedSessions[key] = made
+        return made
     }
 
     public init(baseURL: URL, policy: ParaAirCloudTransportPolicy = .current, configuration: URLSessionConfiguration = .ephemeral) throws {
         let issuer = try ParaAirCloudIssuer.validate(baseURL.absoluteString)
         try policy.validate(issuer)
         self.baseURL = issuer; self.policy = policy
-        defaultTimeout = min(configuration.timeoutIntervalForRequest, ParaAirCloudConfiguration.requestTimeout)
+        let defaultTimeout = min(configuration.timeoutIntervalForRequest, ParaAirCloudConfiguration.requestTimeout)
+        self.defaultTimeout = defaultTimeout
+        shared = Self.sharedSession(for: configuration) {
+            let config = configuration.copy() as! URLSessionConfiguration
+            config.httpCookieStorage = nil; config.urlCredentialStorage = nil; config.urlCache = nil
+            config.httpShouldSetCookies = false; config.httpCookieAcceptPolicy = .never
+            config.requestCachePolicy = .reloadIgnoringLocalCacheData
+            #if canImport(Darwin)
+            config.waitsForConnectivity = false
+            #endif
+            // URLSession applies the shorter of the session's and the request's timeout, so the session allows the longest
+            // any request asks for and every request sets its own (`start`).
+            config.timeoutIntervalForRequest = max(defaultTimeout, ParaAirCloudConfiguration.chunkUploadTimeout)
+            config.timeoutIntervalForResource = min(config.timeoutIntervalForResource, 600)
+            config.httpMaximumConnectionsPerHost = 8
+            return config
+        }
+        queue = shared.queue
         super.init()
-        let config = configuration.copy() as! URLSessionConfiguration
-        config.httpCookieStorage = nil; config.urlCredentialStorage = nil; config.urlCache = nil
-        config.httpShouldSetCookies = false; config.httpCookieAcceptPolicy = .never
-        config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        #if canImport(Darwin)
-        config.waitsForConnectivity = false
-        #endif
-        // URLSession applies the shorter of the session's and the request's timeout, so the session allows the longest
-        // any request asks for and every request sets its own (`start`).
-        config.timeoutIntervalForRequest = max(defaultTimeout, ParaAirCloudConfiguration.chunkUploadTimeout)
-        config.timeoutIntervalForResource = min(config.timeoutIntervalForResource, 600)
-        config.httpMaximumConnectionsPerHost = 8
-        let delegateQueue = OperationQueue()
-        delegateQueue.underlyingQueue = queue; delegateQueue.maxConcurrentOperationCount = 1
-        let proxy = DelegateProxy(); proxy.owner = self
-        session = URLSession(configuration: config, delegate: proxy, delegateQueue: delegateQueue)
         self.monitor = PlatformPathMonitor(queue: queue) { [weak self] satisfied in
             self?.pathChanged(satisfied: satisfied)
         }
     }
-    deinit { monitor?.cancel(); session?.invalidateAndCancel() }
+    /// The shared session stays for the other clients; every request of this one has completed (each holds it).
+    deinit { monitor?.cancel() }
+
+    /// The URLSession every request of this client goes through, shared with every client made from the same
+    /// configuration object (tests check it).
+    var urlSession: URLSession { session }
 
     /// A copy of this session's configuration (proxies, protocol classes), for a connection that needs its own session.
     var configuration: URLSessionConfiguration { session.configuration }
@@ -162,11 +217,12 @@ public final class ParaAirCloudHTTP: NSObject, URLSessionDataDelegate, @unchecke
         }, onCancel: { holder.cancel() })
     }
 
-    /// Cancels in-flight requests (they fail with EBADF) and rejects later calls with EBADF.
+    /// Cancels in-flight requests (they fail with EBADF) and rejects later calls with EBADF. Only this client's: the
+    /// URLSession is shared.
     public func invalidate() {
-        lock.lock(); closed = true; lock.unlock()
+        lock.lock(); closed = true; let running = pending.values.compactMap(\.task); lock.unlock()
         monitor?.cancel()
-        session.invalidateAndCancel()
+        for task in running { task.cancel() }
     }
 
     /// Strict query encoding: only `A–Z a–z 0–9 - . _ ~ /` stay literal; "+" is always %2B.
@@ -278,7 +334,9 @@ public final class ParaAirCloudHTTP: NSObject, URLSessionDataDelegate, @unchecke
         let entry = Pending(limit: request.maxResponseBytes, route: route, path: request.path, probe: probe, signpost: state, completion: completion)
         entry.owner = self
         entry.cancellation = request.cancellation
+        entry.task = task
         pending[task.taskIdentifier] = entry
+        shared.register(task, to: self)
         lock.unlock()
         // A cancel from here on cancels the task, before or after it starts; its completion reports ECANCELED.
         request.cancellation?.register(task)

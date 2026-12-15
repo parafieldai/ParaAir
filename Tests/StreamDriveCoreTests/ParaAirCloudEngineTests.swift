@@ -415,6 +415,9 @@ final class ParaAirCloudEngineTests: XCTestCase {
                        id: record.id)
         var options = ParaAirCloudSession.Options(); options.minimumValidity = 30
         options.reloadInterval = 1
+        // The edit above stands for another process's save; a session in this process would start from the tokens
+        // this process last read (still valid), so open as a new process would.
+        ParaAirCloudSession.forgetRemembered()
         let reopened = try open(options)
         XCTAssertEqual(try reopened.list("/").map(\.name), ["after-401"], "the mkdir is in the saved listing")
         XCTAssertEqual(try reopened.statFromStorage("/after-401").kind, .directory)

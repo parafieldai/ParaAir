@@ -156,12 +156,15 @@ final class ParaAirCloudSessionTests: XCTestCase {
         clock.advance(61)
         vault.failLoads = true
         XCTAssertEqual(try session.accessToken(), token)
-        XCTAssertEqual(vault.loads, 2)
+        XCTAssertEqual(vault.loads, 1, "a cached token that isn't due needs no Keychain read, locked or not")
+        // Due (within minimumValidity of expiry): the Keychain is read and can't be, and the token still works.
+        clock.advance(3600 - 61 - 20)
         XCTAssertEqual(try session.accessToken(), token)
-        XCTAssertEqual(vault.loads, 2, "reloads back off after a failure")
-        clock.advance(6)
+        let afterFailure = vault.loads
+        XCTAssertGreaterThan(afterFailure, 1)
         XCTAssertEqual(try session.accessToken(), token)
-        XCTAssertEqual(vault.loads, 3)
+        XCTAssertEqual(vault.loads, afterFailure + 1, "the reload backs off after a failure; only the refresh reads")
+        XCTAssertEqual(fake.tokenRequests, 0)
         clock.advance(3600)
         XCTAssertThrowsError(try session.accessToken())
         XCTAssertEqual(fake.tokenRequests, 0)

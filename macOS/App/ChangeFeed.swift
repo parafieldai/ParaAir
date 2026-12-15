@@ -17,7 +17,9 @@ import StreamDriveCore
 /// (before it first connects, offline, during a service deploy) the drive falls back to FeedPollSchedule: every 3 s
 /// while changes arrive and for a minute after, then backing off to once a minute; it reconnects after 2 s, doubling
 /// up to five minutes. A drive that has just been mounted (seen in the mount table, checked every second without the
-/// network) reads its feed at once. Streams close before the Mac sleeps and reconnect when it wakes.
+/// network) reads its feed at once. Streams close before the Mac sleeps and reconnect when it wakes. While none of the
+/// drives is mounted the loop ends instead of reading the mount table every second; MenuModel calls `watch` again on
+/// every mount and unmount (and at each renewal sweep), which starts it.
 @MainActor
 final class ChangeFeedMonitor {
     private struct Drive: Equatable { let stateRoot: URL; let profile: DriveProfile; var key: String { stateRoot.path + "\0" + profile.name } }
@@ -74,11 +76,19 @@ final class ChangeFeedMonitor {
     func watch(_ drives: [(stateRoot: URL, profile: DriveProfile)]) {
         let cloud = drives.filter { $0.profile.backend == .paraairCloud }.map { Drive(stateRoot: $0.stateRoot.standardizedFileURL, profile: $0.profile) }
         let next = cloud.isEmpty ? nil : cloud
-        guard next != target else { return }
+        guard next != target else {
+            // The same drives, and the loop ended because none was mounted: one may be now.
+            if target != nil, loop == nil { startLoop() }
+            return
+        }
         stop()
         guard next != nil else { return }
         target = next
         observeSleep()
+        startLoop()
+    }
+
+    private func startLoop() {
         loop = Task { [weak self] in
             while !Task.isCancelled {
                 guard await self?.tick() == true else { return }
@@ -172,10 +182,23 @@ final class ChangeFeedMonitor {
     }
 
     /// Once a second: notes which drives are mounted (a newly mounted one is due at once), keeps each mounted drive's
-    /// stream connected, then reads the feeds whose time has come. False to stop.
+    /// stream connected, then reads the feeds whose time has come. False to stop: no target, or none of its drives is
+    /// mounted (`watch` starts the loop again).
     private func tick() async -> Bool {
         guard let target else { return false }
         let mounted = Set(ParaAirVolumes.mountedPaths())
+        guard target.contains(where: { $0.profile.mountPoint.map(mounted.contains) == true }) else {
+            for drive in target {
+                guard var state = states[drive.key] else { continue }
+                engines[drive.key] = nil
+                closeStream(&state); heard[drive.key] = nil
+                state.mounted = false; state.push = FeedPushSchedule(now: Self.now)
+                states[drive.key] = state
+            }
+            // A cancelled loop's last tick leaves `loop` to the one that replaced it.
+            if !Task.isCancelled { loop = nil; woke = false }
+            return false
+        }
         for drive in target {
             let key = drive.key, profile = drive.profile, root = drive.stateRoot
             guard let mount = profile.mountPoint, mounted.contains(mount) else {

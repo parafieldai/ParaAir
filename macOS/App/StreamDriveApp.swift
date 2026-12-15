@@ -3,6 +3,7 @@ import AppKit
 import Combine
 import FSKit
 import os
+import Network
 import StreamDriveCore
 import CFinderSidebar
 
@@ -100,7 +101,9 @@ final class MenuModel: ObservableObject {
     @Published private var cloudOutcomes: [String: RenewalOutcome] = [:]
     /// The selected folder's ParaAir Cloud account, shared with Storage Settings.
     @Published private(set) var cloudAccount: CloudAccountModel
-    let activity = DriveActivityMonitor()
+    let activity = DriveActivityMonitor(isMounted: { profile in
+        profile.mountPoint.map { ParaAirVolumes.mountedPaths().contains($0) } ?? false
+    })
     /// Other devices' changes reach Finder and FSEvents watchers through refresh markers.
     let changeFeed = ChangeFeedMonitor()
     let loginItem = LoginItemModel(service: SystemLoginItemService())
@@ -156,6 +159,16 @@ final class MenuModel: ObservableObject {
     /// The last results of every other known folder, renewed in its own task.
     @Published private var otherRenewals: [String: FolderRenewal] = [:]
     private var otherRenewalTask: Task<Void, Never>?
+    /// Other folders' storage steps (/v1/me), asked only for a drive waiting to mount: fresh for 10 minutes, and after
+    /// a failure asked again 30 s, 1, 2… up to 30 minutes later.
+    private var storageSteps = BackgroundCheckCache<ParaAirCloudStorageStep>(freshFor: 600)
+    /// The earliest connection credential expiry per folder, from its last renewal pass.
+    private var connectionExpiries: [String: Date] = [:]
+    /// The renewal loop's sleep, cancelled to wake it early (`wakeRenewal`).
+    private var renewalSleep: Task<Void, Never>?
+    /// Set by `wakeRenewal`: the next turn of the loop renews (and plans its next sleep) whether or not anything is due.
+    private var renewalRequested = false
+    private var renewalPath: NWPathMonitor?
     /// Drives of other folders that didn't connect at login, by folder path.
     @Published private var otherDriveIssues: [String: String] = [:]
     /// A cloud drive's folder that became ready during a mount or drive creation.
@@ -280,6 +293,7 @@ final class MenuModel: ObservableObject {
         observeActivation()
         reload()
         logLifecycle("launch")
+        observeRenewalTriggers()
         startRenewal()
         updater.$pendingUpdateTitle.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &observations)
         NotificationCenter.default.publisher(for: ParaAirCloudVersionGate.didChange).receive(on: DispatchQueue.main)
@@ -579,10 +593,11 @@ final class MenuModel: ObservableObject {
             while !Task.isCancelled {
                 guard let self else { return }
                 var renewed = false
-                if Date() >= nextRenewal {
+                if Date() >= nextRenewal || self.renewalRequested {
+                    self.renewalRequested = false
                     renewed = await self.renewSelected(root)
                     guard !Task.isCancelled else { return }
-                    nextRenewal = Date().addingTimeInterval(renewed ? 30 : 1)
+                    nextRenewal = Date().addingTimeInterval(renewed ? await self.nextRenewalDelay() : 1)
                 }
                 if renewed, self.profiles.first?.backend == .paraairCloud {
                     self.cloudAccount.reloadSummary(maxAge: 300)
@@ -605,9 +620,62 @@ final class MenuModel: ObservableObject {
                     self.renewOtherRootsInBackground(excluding: root)
                 }
                 let delay = max(1, nextRenewal.timeIntervalSinceNow)
-                try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                await self.sleepUntilRenewal(delay)
             }
         }
+    }
+
+    /// Until the sweep is next needed (RenewalSweepSchedule): 30 s while something waits on it, else when the earliest
+    /// cached token or connection credential of any known folder comes due, at most 5 minutes.
+    private func nextRenewalDelay() async -> TimeInterval {
+        var expiries = Array(connectionExpiries.values)
+        for services in renewals.values { if let expiry = await services.cloud.earliestExpiry() { expiries.append(expiry) } }
+        let failedForNow = cloudOutcomes.values.contains(.transientFailure) || connectionOutcomes.values.contains(.transientFailure)
+            || otherRenewals.values.contains { $0.cloud.values.contains(.transientFailure) || $0.outcomes.values.contains(.transientFailure) }
+        let pending = waitsForMount || pendingAdoption != nil || mounting || creatingDrive || failedForNow
+        return RenewalSweepSchedule.delay(now: Date(), earliestExpiry: expiries.min(), pending: pending)
+    }
+
+    /// Sleeps `seconds`, or less when `wakeRenewal` is called meanwhile (or was, during this turn of the loop).
+    private func sleepUntilRenewal(_ seconds: TimeInterval) async {
+        let nanoseconds = UInt64(max(0, renewalRequested ? min(seconds, 1) : seconds) * 1_000_000_000)
+        let sleep = Task<Void, Never> { try? await Task.sleep(nanoseconds: nanoseconds) }
+        renewalSleep = sleep
+        await withTaskCancellationHandler { await sleep.value } onCancel: { sleep.cancel() }
+        if renewalSleep == sleep { renewalSleep = nil }
+    }
+
+    /// Wakes the renewal loop for a pass now: something started waiting on it (a mount, a folder switch), which brings
+    /// back the 30 s cadence, or tokens may need renewing sooner than it planned (the Mac woke, the network came back).
+    /// A pass when nothing is due reads only the account and connection records.
+    private func wakeRenewal(reason: String) {
+        renewalRequested = true
+        guard let sleep = renewalSleep else { return }
+        AppLog.renewal.notice("renewal woken reason=\(reason, privacy: .public)")
+        renewalSleep = nil
+        sleep.cancel()
+    }
+
+    /// The sweep sleeps until a token is due, which a sleeping Mac or a lost network can make late or futile: renew on
+    /// waking and when the network comes back. A mount starting to wait also wakes it (`waitsForMount`).
+    private func observeRenewalTriggers() {
+        NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification).receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.wakeRenewal(reason: "wake") }.store(in: &observations)
+        $pendingLoginMounts.receive(on: RunLoop.main).sink { [weak self] pending in
+            if !pending.isEmpty { self?.wakeRenewal(reason: "login-mount") }
+        }.store(in: &observations)
+        // Read and written only on the monitor's serial queue.
+        final class PathState: @unchecked Sendable { var satisfied: Bool? }
+        let state = PathState()
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            let now = path.status == .satisfied
+            defer { state.satisfied = now }
+            guard now, state.satisfied == false else { return }
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.wakeRenewal(reason: "network") } }
+        }
+        monitor.start(queue: DispatchQueue(label: "dev.streamdrive.app.renewal-path"))
+        renewalPath = monitor
     }
 
     private func renewalServices(for root: URL) -> (connections: ConnectionRenewal, cloud: CloudAccountRenewal) {
@@ -630,6 +698,7 @@ final class MenuModel: ObservableObject {
         guard !Task.isCancelled, root == stateRoot else { return false }
         logRenewal(root: root, report: report, cloud: cloud, started: started, selected: true)
         guard !report.alreadyRunning else { return false }
+        connectionExpiries[root.path] = report.earliestExpiry
         connectionErrors = report.errors
         connectionOutcomes = report.outcomes
         cloudOutcomes = cloud
@@ -663,7 +732,8 @@ final class MenuModel: ObservableObject {
             let cloud = await services.cloud.renewDue()
             logRenewal(root: root, report: report, cloud: cloud, started: started, selected: false)
             guard !report.alreadyRunning, isKnown(root) else { continue }
-            let step = await Self.otherFolderStorageStep(root: root)
+            connectionExpiries[root.path] = report.earliestExpiry
+            let step = await storageStep(root, force: false)
             guard isKnown(root) else { continue }
             otherRenewals[root.path] = FolderRenewal(errors: report.errors, outcomes: report.outcomes, cloud: cloud, storageStep: step)
             resumeLoginMounts()
@@ -672,6 +742,21 @@ final class MenuModel: ObservableObject {
         let paths = Set(knownStateRoots().map(\.path))
         renewals = renewals.filter { paths.contains($0.key) }
         otherRenewals = otherRenewals.filter { paths.contains($0.key) }
+        connectionExpiries = connectionExpiries.filter { paths.contains($0.key) }
+        storageSteps.retain(paths)
+    }
+
+    /// Another folder's storage step. Only a drive still waiting to mount reads it, and the answer is kept 10 minutes
+    /// (failures back off), instead of /v1/me and a drive lookup for every folder at every sweep. `force`: asked for
+    /// now (a mount another app or the Connect button asked for), whatever is cached.
+    private func storageStep(_ root: URL, force: Bool) async -> ParaAirCloudStorageStep {
+        let key = root.path
+        let previous = storageSteps.value(key) ?? otherRenewals[key]?.storageStep ?? .ready
+        let waiting = pendingLoginMounts.contains { $0.path == key }
+        guard force || (waiting && storageSteps.isDue(key, now: Date())) else { return previous }
+        let (step, checked) = await Self.otherFolderStorageStep(root: root)
+        storageSteps.record(key, value: step, succeeded: checked, now: Date())
+        return step
     }
 
     /// Renews one other folder now, for a mount another app asked for, instead of waiting for the next pass over them.
@@ -686,7 +771,8 @@ final class MenuModel: ObservableObject {
             let cloud = await services.cloud.renewDue()
             self.logRenewal(root: root, report: report, cloud: cloud, started: started, selected: false)
             guard !report.alreadyRunning, self.isKnown(root) else { return }
-            let step = await Self.otherFolderStorageStep(root: root)
+            self.connectionExpiries[root.path] = report.earliestExpiry
+            let step = await self.storageStep(root, force: true)
             guard self.isKnown(root) else { return }
             self.otherRenewals[root.path] = FolderRenewal(errors: report.errors, outcomes: report.outcomes, cloud: cloud, storageStep: step)
             self.resumeLoginMounts()
@@ -694,18 +780,19 @@ final class MenuModel: ObservableObject {
     }
 
     /// Checks whether another folder's ParaAir Cloud drive is still waiting for its free trial or plan before mounting.
-    /// Offline or unresolved checks return `.ready` so cached drives keep mounting offline.
-    nonisolated private static func otherFolderStorageStep(root: URL) async -> ParaAirCloudStorageStep {
-        (try? await ParaAirCloudBlocking.run {
+    /// Offline or unresolved checks return `.ready` so cached drives keep mounting offline; `checked` is false when
+    /// the service couldn't be asked (so the next check backs off).
+    nonisolated private static func otherFolderStorageStep(root: URL) async -> (step: ParaAirCloudStorageStep, checked: Bool) {
+        (try? await ParaAirCloudBlocking.run { () -> (step: ParaAirCloudStorageStep, checked: Bool) in
             guard let profile = (try? ProfileStore(root: root).list())?.first,
                   profile.backend == .paraairCloud,
-                  let accountID = profile.cloudAccountID,
-                  let (_, api) = try? CloudDriveSetup.api(accountID: accountID, stateRoot: root),
-                  let me = try? api.me() else { return .ready }
+                  let accountID = profile.cloudAccountID else { return (.ready, true) }
+            guard let (_, api) = try? CloudDriveSetup.api(accountID: accountID, stateRoot: root),
+                  let me = try? api.me() else { return (.ready, false) }
             let wsID = profile.cloudWorkspaceID ?? profile.cloudDriveID.flatMap { try? api.drive($0).drive.workspaceId }
-            guard let wsID else { return .ready }
-            return ParaAirCloudStorageStep.of(me, workspaceID: wsID)
-        }) ?? .ready
+            guard let wsID else { return (.ready, false) }
+            return (ParaAirCloudStorageStep.of(me, workspaceID: wsID), true)
+        }) ?? (.ready, false)
     }
 
     /// A mount waits on the extension: the selected folder's continuation or a kept folder's login mount.
@@ -785,7 +872,9 @@ final class MenuModel: ObservableObject {
         if isMounted(profile) { reveal(profile); return }
         setOtherDriveIssue(nil, root: root)
         if !pendingLoginMounts.contains(where: { $0.path == root.path }) { pendingLoginMounts.append(root) }
-        if otherRenewals[root.path]?.storageStep.offersCheckout == true {
+        // Not asked while it wasn't waiting to mount (storageStep): ask now, as before it was asked every sweep.
+        if otherRenewals[root.path]?.storageStep.offersCheckout == true
+            || (profile.backend == .paraairCloud && storageSteps.isDue(root.path, now: Date())) {
             otherRenewals[root.path] = nil
         }
         if otherRenewals[root.path] == nil {
@@ -877,7 +966,9 @@ final class MenuModel: ObservableObject {
 
     private func logRenewal(root: URL, report: ConnectionRenewalReport, cloud: [String: RenewalOutcome], started: Date, selected: Bool) {
         let milliseconds = Int(Date().timeIntervalSince(started) * 1000)
-        AppLog.renewal.notice("pass folder=\(root.path, privacy: .private(mask: .hash)) selected=\(selected) durationMs=\(milliseconds) renewed=\(report.renewed.count) errors=\(report.errors.count) alreadyRunning=\(report.alreadyRunning) unreadable=\(report.unreadableRecords) cloudAccounts=\(cloud.count)")
+        // `renewed` counts ParaAir Cloud sign-ins too (it used to count connections only, so it read 0 beside cloud renewals).
+        let cloudRenewed = cloud.values.filter { $0 == .renewed }.count
+        AppLog.renewal.notice("pass folder=\(root.path, privacy: .private(mask: .hash)) selected=\(selected) durationMs=\(milliseconds) renewed=\(report.renewed.count + cloudRenewed) connectionsRenewed=\(report.renewed.count) cloudRenewed=\(cloudRenewed) errors=\(report.errors.count) alreadyRunning=\(report.alreadyRunning) unreadable=\(report.unreadableRecords) cloudAccounts=\(cloud.count)")
         for (id, outcome) in report.outcomes.sorted(by: { $0.key < $1.key }) {
             AppLog.renewal.notice("record=\(id, privacy: .private(mask: .hash)) kind=connection outcome=\(outcome.rawValue, privacy: .public)")
         }
@@ -893,6 +984,7 @@ final class MenuModel: ObservableObject {
         finderSetup.requestContinuation(for: setupTarget(profile))
         AppLog.setup.notice("continuation requested reason=\(reason, privacy: .public)")
         updatePermissionWatch()
+        wakeRenewal(reason: "continuation")
     }
 
     /// Switches to a folder whose drive just became ready (a ParaAir Cloud drive choice),
@@ -915,6 +1007,7 @@ final class MenuModel: ObservableObject {
             AppLog.lifecycle.notice("adopt-folder deferred creating=\(self.creatingDrive) mounting=\(self.mounting)")
             pendingAdoption = root
             adoptionNotice = "Your ParaAir Cloud drive is saved. ParaAir switches to it when the current drive finishes connecting."
+            wakeRenewal(reason: "adoption")
             return
         }
         pendingAdoption = nil; adoptionNotice = nil

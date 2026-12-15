@@ -69,6 +69,14 @@ public final class ParaAirCloudSession: ParaAirCloudTokenProvider, @unchecked Se
     private static let registryLock = NSLock()
     private static var registry: [Key: WeakSession] = [:]
 
+    /// The tokens this process last read from the Keychain or saved there, per state folder and account. A session
+    /// made by `shared` starts from them, so a check made now and then with a session of its own (the plan summary,
+    /// another folder's storage step) reads the Keychain only when they come due, not each time.
+    private struct Remembered { var account: CloudAccount; var tokens: OAuthTokens; var loadedAt: Date }
+    private static let rememberedLock = NSLock()
+    private static var remembered: [String: Remembered] = [:]
+    private let rememberedKey: String
+
     /// One live session per (state root, account, URL configuration, policy, options) in this process.
     public static func shared(root: URL, accountID: String, vault: any ConnectionVault, configuration: URLSessionConfiguration,
                               policy: ParaAirCloudTransportPolicy, options: Options = .init()) throws -> ParaAirCloudSession {
@@ -80,9 +88,31 @@ public final class ParaAirCloudSession: ParaAirCloudTokenProvider, @unchecked Se
         if let existing = registry[key]?.value { return existing }
         let session = try ParaAirCloudSession(root: root, accountID: accountID, vault: vault, configuration: configuration,
                                               policy: policy, options: options)
+        session.startFromRemembered()
         let box = WeakSession(); box.value = session
         registry[key] = box
         return session
+    }
+
+    private func startFromRemembered() {
+        Self.rememberedLock.lock(); let known = Self.remembered[rememberedKey]; Self.rememberedLock.unlock()
+        guard let known else { return }
+        condition.lock(); account = known.account; tokens = known.tokens; loadedAt = known.loadedAt; condition.unlock()
+    }
+
+    /// Tests: start the next sessions as a new process would, from the Keychain.
+    static func forgetRemembered() {
+        rememberedLock.lock(); remembered = [:]; rememberedLock.unlock()
+    }
+
+    /// Called with `condition` held, for tokens the Keychain holds (read, or saved by this session).
+    private func remember() {
+        Self.rememberedLock.lock(); defer { Self.rememberedLock.unlock() }
+        if let account, let tokens, let loadedAt, pendingSave == nil, rejected != tokens.accessToken {
+            Self.remembered[rememberedKey] = Remembered(account: account, tokens: tokens, loadedAt: loadedAt)
+        } else {
+            Self.remembered[rememberedKey] = nil
+        }
     }
 
     init(root: URL, accountID: String, vault: any ConnectionVault, configuration: URLSessionConfiguration,
@@ -93,6 +123,7 @@ public final class ParaAirCloudSession: ParaAirCloudTokenProvider, @unchecked Se
         }
         self.store = CloudAccountStore(root: root); self.accountID = accountID; self.vault = vault
         self.configuration = configuration; self.policy = policy; self.options = options; self.now = now
+        rememberedKey = root.standardizedFileURL.path + "\0" + accountID
     }
 
     /// The account's issuer never changes (it is part of the binding), so a loaded record suffices.
@@ -103,7 +134,8 @@ public final class ParaAirCloudSession: ParaAirCloudTokenProvider, @unchecked Se
         return try ParaAirCloudIssuer.validate(account.issuer)
     }
 
-    /// One HTTP client per session, sharing its configuration and transport policy.
+    /// One HTTP client per session, sharing its configuration and transport policy, and through them the process's
+    /// URLSession and its open connections.
     public func http() throws -> ParaAirCloudHTTP {
         let issuer = try self.issuer()
         condition.lock(); defer { condition.unlock() }
@@ -116,7 +148,7 @@ public final class ParaAirCloudSession: ParaAirCloudTokenProvider, @unchecked Se
     public func accessToken() throws -> String { try token(validFor: options.minimumValidity, keepWorkingToken: true).token }
 
     public func tokenRejected(_ token: String) {
-        condition.lock(); rejected = token; condition.unlock()
+        condition.lock(); rejected = token; remember(); condition.unlock()
     }
 
     /// Refreshes when the token expires within `within` seconds; true when it refreshed.
@@ -163,6 +195,7 @@ public final class ParaAirCloudSession: ParaAirCloudTokenProvider, @unchecked Se
             switch outcome {
             case .success(let renewed):
                 tokens = renewed.tokens; rejected = nil; lastRefreshFailure = nil
+                remember()
                 return (renewed.tokens.accessToken, renewed.refreshed)
             case .failure(let error):
                 lastRefreshFailure = (generation, error)
@@ -175,31 +208,49 @@ public final class ParaAirCloudSession: ParaAirCloudTokenProvider, @unchecked Se
         }
     }
 
-    /// Reload when nothing is cached, after `reloadInterval`, near expiry, or after a rejection.
+    /// The cached access token's expiry, without reading anything: when this session's token next comes due.
+    public var cachedExpiry: Date? {
+        condition.lock(); defer { condition.unlock() }
+        return tokens?.expiresAt
+    }
+
+    /// Reads the Keychain when nothing is cached, near expiry, after a rejection (a 401), or when the account record
+    /// changed (a new sign-in or a sign-out). Otherwise the account record alone (a file, no Keychain) is read again
+    /// after `reloadInterval`, for a sign-out. Tokens another process renewed meanwhile are read when this copy comes
+    /// due or is rejected, and the refresh itself reads the Keychain under the account lock first (performRefresh).
     /// Keychain or I/O failures keep a still-valid cached token and back off 5 s → 60 s.
     private func reloadIfNeeded(force: Bool) throws {
         let date = now()
-        let due = force || tokens == nil || loadedAt.map { date.timeIntervalSince($0) >= options.reloadInterval } ?? true
-            || !valid(tokens, for: options.minimumValidity) || (tokens != nil && rejected == tokens!.accessToken)
-        guard due else { return }
+        // `loadedAt == nil`: invalidated (another process saved newer tokens, the cooldown ended, a pending save went stale).
+        let tokensDue = force || tokens == nil || account == nil || loadedAt == nil || !valid(tokens, for: options.minimumValidity)
+            || (tokens != nil && rejected == tokens!.accessToken)
+        let recordDue = loadedAt.map { date.timeIntervalSince($0) >= options.reloadInterval } ?? true
+        guard tokensDue || recordDue else { return }
         if let retryAt = reloadRetryAt, date < retryAt, tokens != nil, valid(tokens, for: 0) { return }
         let record: CloudAccount, secrets: ConnectionSecrets
         do {
             record = try store.load(accountID)
         } catch let error as DriveError where error.code == ENOENT {
-            account = nil; tokens = nil; throw signedOut()
+            account = nil; tokens = nil; remember(); throw signedOut()
         } catch { try reloadFailed(error) ; return }
-        guard record.state == .signedIn else { account = nil; tokens = nil; pendingSave = nil; throw signedOut() }
+        guard record.state == .signedIn else { account = nil; tokens = nil; pendingSave = nil; remember(); throw signedOut() }
+        // The same sign-in and a cached token that isn't due: nothing in the Keychain is newer that this copy needs.
+        if !tokensDue, let cached = account, cached.updatedAt == record.updatedAt, cached.binding == record.binding {
+            account = record; loadedAt = date
+            remember()
+            return
+        }
         // The Keychain reports every failure as EACCES; locked or unavailable is not sign-out (spec D9).
         do { secrets = try vault.load(id: accountID) } catch { try reloadFailed(unreadableCredentials()); return }
         guard secrets.binding == record.binding, let stored = secrets.oauth, !(stored.refreshToken ?? "").isEmpty else {
-            account = nil; tokens = nil; pendingSave = nil; throw signedOut()
+            account = nil; tokens = nil; pendingSave = nil; remember(); throw signedOut()
         }
         account = record; loadedAt = date; reloadRetryAt = nil; reloadDelay = 0
         // Unsaved rotated tokens are newer than the vault unless another process saved since they began.
         if let pending = pendingSave, pending.recordUpdatedAt == record.updatedAt, stored.refreshToken == pending.vaultBase { return }
         pendingSave = nil
         tokens = stored
+        remember()
     }
 
     private func reloadFailed(_ error: Error) throws {

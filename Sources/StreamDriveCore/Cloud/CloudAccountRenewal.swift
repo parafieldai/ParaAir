@@ -21,6 +21,8 @@ public actor CloudAccountRenewal {
     private let policy: ParaAirCloudTransportPolicy
     private let now: @Sendable () -> Date
     private var sessions: [String: ParaAirCloudSession] = [:]
+    /// Each account's outcome in the last pass, so a sign-in that ended doesn't keep the sweep at its retry pace.
+    private var lastOutcomes: [String: RenewalOutcome] = [:]
 
     private struct Configuration: @unchecked Sendable { let value: URLSessionConfiguration }
 
@@ -61,6 +63,15 @@ public actor CloudAccountRenewal {
                 }
             } catch { outcomes[account.id] = .failed }
         }
+        lastOutcomes = outcomes
         return outcomes
+    }
+
+    /// The earliest expiry among the access tokens the last pass left cached (no Keychain or network): the sweep need
+    /// not run again before it, less the renewal window. Nil before a pass or without a signed-in account. A sign-in
+    /// that ended (or failed for good) waits for the person, not for its expiry, and doesn't count.
+    public func earliestExpiry() -> Date? {
+        sessions.filter { id, _ in lastOutcomes[id] != .authorizationEnded && lastOutcomes[id] != .failed }
+            .values.compactMap(\.cachedExpiry).min()
     }
 }
