@@ -3,9 +3,24 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
 --><rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0">
   <channel>
     <title>ParaAir</title>
-    <link>https://paraair.pages.dev/appcast.xml</link>
+    <link>https://paraair.parafield.ai/appcast.xml</link>
     <description>ParaAir updates</description>
     <language>en</language>
+    <item>
+      <title>ParaAir 0.1.0 alpha 22</title>
+      <pubDate>Tue, 15 Dec 2026 04:46:53 GMT</pubDate>
+      <sparkle:version>132</sparkle:version>
+      <sparkle:shortVersionString>0.1.0</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>15.6</sparkle:minimumSystemVersion>
+      <sparkle:fullReleaseNotesLink>https://github.com/parafieldai/ParaAir/releases/tag/v0.1.0-alpha.22</sparkle:fullReleaseNotesLink>
+      <description><![CDATA[<ul>
+<li><strong>The <code>paraair</code> command line on Mac recognizes drives mounted through a symbolic link.</strong> If you mount with <code>--mount-point</code> in a folder such as <code>/tmp</code>, macOS lists the drive under its real path, <code>/private/tmp/...</code>. The command line treated the two spellings as different places, so the mount could fail with "macOS returned success, but the ParaAir mount could not be confirmed", <code>status</code> and <code>unmount</code> could say it wasn't mounted, and <code>versions</code>, <code>changes</code> and the other commands that take a path on the drive could say the path wasn't on a mounted drive. They now accept either spelling. Drives in the usual <code>/Volumes</code> location were not affected.</li>
+<li><strong>Sign-in failures keep their details out of the log.</strong> When a ParaAir Cloud sign-in step fails, the log still names the step and the error number, but the error's text now shows as <code>&lt;private&gt;</code> in the macOS log and the Windows debug output.</li>
+<li><strong>Windows checksum files work with <code>shasum</code>.</strong> The <code>.sha256</code> files beside the Windows downloads now end with a plain line ending, so <code>shasum -a 256 -c</code> on a Mac or Linux can check them.</li>
+</ul>
+]]></description>
+      <enclosure url="https://github.com/parafieldai/ParaAir/releases/download/v0.1.0-alpha.22/ParaAir-0.1.0-alpha.22.zip" length="105544008" type="application/octet-stream" sparkle:edSignature="X62VyNUqEXdXBGzNgYLki2qgrnAvGpXH48W7nb7Q9BQkvPyl7JT+c2TQvBCdXszrymCk6QShYGUIdBk7Kvz8Cg=="/>
+    </item>
     <item>
       <title>ParaAir 0.1.0 alpha 21</title>
       <pubDate>Sun, 06 Dec 2026 12:56:25 GMT</pubDate>
@@ -287,6 +302,6 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
   </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: l8bssw/Z5k4/BGx/1VLM13XNRUPIkwE5RTmDOn2teyMTN6wpeec16/Bh2yVEQbBrRF1MINLeQ9k2VPVj7HLKDg==
-length: 23716
+edSignature: VGZDXcyUEIwTQdxa7pfDo33+CMouTrBULQ6RjDtc2rXSCu8xImrqlp7utIvOlwBJSg2lwjhPnN3JUfgOCoZHAA==
+length: 25796
 -->
