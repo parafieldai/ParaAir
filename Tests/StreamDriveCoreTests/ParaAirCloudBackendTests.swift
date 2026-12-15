@@ -317,7 +317,9 @@ final class ParaAirCloudBackendTests: XCTestCase {
     }
 
     func testFailureBeforeCommitPostIsAttemptNotDispatched() throws {
-        let b = try backend()
+        // An attempt doesn't wait out a cut-off chunk's lease here, so it ends after the one PUT.
+        var options = ParaAirCloudBackend.Options(); options.longestChunkWait = 0
+        let b = try backend(options)
         fake.inject(route: reserveRoute, status: 503, code: "unavailable", times: 3)
         expectDriveError(EIO, disposition: .attemptNotDispatched) { _ = try b.commit(self.create("/a", Data("a".utf8))) }
         XCTAssertEqual(fake.requests(reserveRoute).count, 3)
@@ -666,20 +668,57 @@ final class ParaAirCloudBackendTests: XCTestCase {
         XCTAssertEqual(fake.contents(driveID: account.driveID, path: "/c"), Data("c".utf8))
     }
 
+    /// After a refusal, a change that grows the drive at least as much is refused here without an upload request while
+    /// the service's capacity still has no room for it; smaller changes, and those that don't grow the drive, go. Room
+    /// (an upgrade) shows once the capacity is asked again, after `quotaRecheck` (audit DE-1, DE-3).
     func testQuotaExceededStartsCooldownWithoutNetwork() throws {
-        let b = try backend()
-        fake.setQuotaOverride(workspaceID: account.workspaceID, bytes: 10)
+        let clock = NSLock(); var time = Date()
+        let b = try backend(now: { clock.withLock { time } })
+        let used = fake.usedBytes(workspaceID: account.workspaceID)
+        fake.setQuotaOverride(workspaceID: account.workspaceID, bytes: used + 10)
         expectDriveError(EDQUOT, disposition: .transactionAbsent) { _ = try b.commit(self.create("/big", Data(count: 100))) }
         fake.clearLog()
-        fake.setQuotaOverride(workspaceID: account.workspaceID, bytes: nil)
         expectDriveError(EDQUOT, disposition: .attemptNotDispatched) { _ = try b.commit(self.create("/big", Data(count: 100))) }
-        XCTAssertTrue(fake.requests.isEmpty)
+        expectDriveError(EDQUOT, disposition: .attemptNotDispatched) { _ = try b.commit(self.create("/other", Data(count: 200))) }
+        XCTAssertEqual(fake.requests(reserveRoute).count, 0)
+        XCTAssertEqual(try b.commit(create("/small", Data(count: 5))).size, 5, "a change that fits still goes")
+        // The plan grows: within `quotaRecheck` of the last capacity answer the bar stands, then it is asked again.
+        fake.setQuotaOverride(workspaceID: account.workspaceID, bytes: nil)
+        fake.clearLog()
+        expectDriveError(EDQUOT, disposition: .attemptNotDispatched) { _ = try b.commit(self.create("/big", Data(count: 100))) }
+        XCTAssertEqual(fake.requests(reserveRoute).count, 0)
+        clock.withLock { time += 6 }
+        XCTAssertEqual(try b.commit(create("/big", Data(count: 100))).size, 100)
         var short = ParaAirCloudBackend.Options(); short.quotaCooldown = 0
         let quick = try backend(short)
         fake.setQuotaOverride(workspaceID: account.workspaceID, bytes: 10)
-        expectDriveError(EDQUOT) { _ = try quick.commit(self.create("/big", Data(count: 100))) }
+        expectDriveError(EDQUOT) { _ = try quick.commit(self.create("/big2", Data(count: 100))) }
         fake.setQuotaOverride(workspaceID: account.workspaceID, bytes: nil)
-        XCTAssertEqual(try quick.commit(create("/big", Data(count: 100))).size, 100)
+        XCTAssertEqual(try quick.commit(create("/big2", Data(count: 100))).size, 100)
+    }
+
+    /// A commit whose reply shows room for the refused change ends the cooldown at once.
+    func testCommitShowingRoomEndsQuotaCooldown() throws {
+        let b = try backend()
+        let used = fake.usedBytes(workspaceID: account.workspaceID)
+        fake.setQuotaOverride(workspaceID: account.workspaceID, bytes: used + 50)
+        expectDriveError(EDQUOT) { _ = try b.commit(self.create("/big", Data(count: 100))) }
+        XCTAssertEqual(try b.commit(create("/tiny", Data(count: 5))).size, 5)
+        fake.setQuotaOverride(workspaceID: account.workspaceID, bytes: nil)
+        fake.clearLog()
+        XCTAssertEqual(try b.commit(create("/small", Data(count: 5))).size, 5)
+        XCTAssertEqual(fake.requests("GET /v1/drives/{d}").count, 0, "the last commit's reply said it fits")
+        XCTAssertEqual(try b.commit(create("/big", Data(count: 100))).size, 100)
+        XCTAssertEqual(fake.requests("GET /v1/drives/{d}").count, 0, "decided from the commit's reply")
+    }
+
+    /// A cut-off chunk is held for the service's lease (15 s, cloud `LEASE_MS`), not the 120 s the client used, and an
+    /// upload waits that out instead of ending and starting over (audit DE-2).
+    func testCutOffChunkHoldMatchesTheServiceLease() {
+        let options = ParaAirCloudBackend.Options()
+        XCTAssertEqual(options.cutOffChunkWait, 15)
+        XCTAssertGreaterThanOrEqual(options.longestChunkWait, options.cutOffChunkWait)
+        XCTAssertLessThanOrEqual(options.cutOffChunkWait, options.chunkWaitBudget)
     }
 
     func testRemoveClearsQuotaCooldown() throws {

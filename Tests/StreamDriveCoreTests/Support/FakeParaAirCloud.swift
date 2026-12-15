@@ -113,7 +113,7 @@ final class FakeParaAirCloud: @unchecked Sendable {
     var billingConfigured = true
     /// The service's `DISCLOSURE_VERSION` (cloud src/billing/disclosure.ts); a checkout naming another is 409
     /// `disclosure_outdated`.
-    var disclosureVersion = "A-draft-2026-11-26"
+    var disclosureVersion = "A-2026-11-27"
     /// `BILLING_TRIAL_DAYS` on Stripe: the free trial a workspace's first checkout starts with, once per user (0: none).
     var trialDays = 0
     /// `STRIPE_MANAGED_PAYMENTS`: Link (Stripe Managed Payments) is the merchant of record instead of Parafield Inc. On
@@ -200,6 +200,8 @@ final class FakeParaAirCloud: @unchecked Sendable {
         var hasCustomer = true
         /// In the free trial: when it ends (the service's `trial_end` while the processor says trialing).
         var trialEndsAt: Date?
+        /// `readOnlyReason` of the billing object (added 2026-12-15): why the workspace is read-only, nil while it isn't.
+        var readOnlyReason: String?
     }
 
     private struct Fault { var route: String; var remaining: Int; var action: FaultAction }
@@ -317,6 +319,9 @@ final class FakeParaAirCloud: @unchecked Sendable {
     func revokeRefreshTokens() { locked { for key in refreshTokens.keys { refreshTokens[key]!.status = "revoked" } } }
     func setQuotaOverride(workspaceID: String, bytes: Int64?) { locked { workspaces[workspaceID]?.quotaOverride = bytes } }
     func setStatus(workspaceID: String, _ status: String) { locked { workspaces[workspaceID]?.status = status } }
+    /// Files and folders the workspace may hold (cloud `maxNodes`; `NO_STORAGE_MAX_NODES` = 100 before a plan starts).
+    func setMaxNodes(workspaceID: String, _ count: Int) { locked { workspaces[workspaceID]?.maxNodes = count } }
+    func nodeCount(workspaceID: String) -> Int { locked { workspaces[workspaceID]?.nodeCount ?? 0 } }
     func usedBytes(workspaceID: String) -> Int64 { locked { workspaces[workspaceID]?.logical ?? 0 } }
     func reservedBytes(workspaceID: String) -> Int64 { locked { workspaces[workspaceID]?.reserved ?? 0 } }
     func bytesIn(workspaceID: String) -> Int64 { locked { workspaces[workspaceID]?.bytesIn ?? 0 } }
@@ -544,6 +549,10 @@ final class FakeParaAirCloud: @unchecked Sendable {
             guard role != "viewer" else { throw Fail(code: "forbidden") }
             guard workspace.status == "active" else { throw Fail(code: "read_only") }
         }
+        /// Deletes and moves, which a read-only workspace still allows (cloud `tidy` access, policy 16.1).
+        func tidy() throws {
+            guard role != "viewer" else { throw Fail(code: "forbidden") }
+        }
         let item = parts.count > 4 ? parts[4] : ""
         switch route {
         case "GET /v1/drives/{d}":
@@ -573,13 +582,13 @@ final class FakeParaAirCloud: @unchecked Sendable {
                 return json(201, ["entry": entryJSON(nodes[id]!)])
             }
         case "POST /v1/drives/{d}/move":
-            try writable()
+            try tidy()
             let request = try jsonBody(body, headers)
             return try idempotent(scope: "d:" + driveID, headers: headers, body: body, path: "move") {
                 try move(drive, from: try serverPath(request["from"] as? String), to: try serverPath(request["to"] as? String))
             }
         case "POST /v1/drives/{d}/remove":
-            try writable()
+            try tidy()
             let request = try jsonBody(body, headers)
             return try idempotent(scope: "d:" + driveID, headers: headers, body: body, path: "remove") {
                 try remove(drive, path: try serverPath(request["path"] as? String), directory: request["directory"] as? Bool ?? false)
@@ -881,14 +890,15 @@ final class FakeParaAirCloud: @unchecked Sendable {
             return ["provider": configured ?? "none", "status": "none", "plan": NSNull(), "interval": NSNull(), "seats": NSNull(),
                     "extraStorageTb": 0, "currentPeriodEnd": NSNull(), "cancelAtPeriodEnd": false, "graceEndsAt": NSNull(),
                     "readOnlyAt": NSNull(), "deletionAt": NSNull(), "checkoutAvailable": checkout, "portalAvailable": portal,
-                    "trialDays": trial > 0 ? trial : NSNull(), "trialEndsAt": NSNull()]
+                    "trialDays": trial > 0 ? trial : NSNull(), "trialEndsAt": NSNull(), "readOnlyReason": NSNull()]
         }
         return ["provider": account.provider, "status": account.state, "plan": account.plan, "interval": account.interval,
                 "seats": account.quantity, "extraStorageTb": account.storageTb, "currentPeriodEnd": date(account.periodEnd),
                 "cancelAtPeriodEnd": account.cancelAtPeriodEnd, "graceEndsAt": account.state == "past_due" ? date(account.graceEndsAt) : NSNull(),
                 "readOnlyAt": date(account.readOnlyAt), "deletionAt": date(account.deletionAt),
                 "checkoutAvailable": checkout, "portalAvailable": portal, "trialDays": NSNull(),
-                "trialEndsAt": account.state == "active" ? date(account.trialEndsAt) : NSNull()]
+                "trialEndsAt": account.state == "active" ? date(account.trialEndsAt) : NSNull(),
+                "readOnlyReason": account.readOnlyReason ?? NSNull()]
     }
 
     /// `ownerOf`: 404 for non-members (existence never leaks), then suspended, then owner only, then 20 sessions an hour.
@@ -1429,7 +1439,8 @@ final class FakeParaAirCloud: @unchecked Sendable {
         do { _ = try parentDirectory(drive.id, path, missing: "parent_not_found") } catch let fail as Fail { throw fence(drive.id, transaction, fail.code) }
         let workspace = workspaces[drive.workspace]!
         let delta = finalSize - (existing?.size ?? 0)
-        guard workspace.logical + workspace.reserved + max(0, delta) <= workspace.quota else { throw fence(drive.id, transaction, "quota_exceeded") }
+        // As the service (cloud uploads.ts): a change that doesn't grow the drive is allowed even over the limit.
+        guard delta <= 0 || workspace.logical + workspace.reserved + delta <= workspace.quota else { throw fence(drive.id, transaction, "quota_exceeded") }
         guard existing != nil || workspace.nodeCount + 1 <= workspace.maxNodes else { throw fence(drive.id, transaction, "node_limit") }
         let active = uploads.values.filter { drives[$0.drive]?.workspace == drive.workspace && $0.committedVersion == nil && $0.expiresAt > Date() }
         guard active.count < 512 else { throw Fail(code: "too_many_uploads") }

@@ -5,7 +5,8 @@ import StreamDriveCore
 /// size stays the hero figure (CloudUsagePresentation); this adds what the subscription is doing and the one action
 /// that helps. Dates are UTC, as in the billing emails. Every action maps to CloudAccountModel.
 struct CloudBillingPresentation: Equatable {
-    enum Action: Equatable { case choosePlan, updatePayment, managePlan }
+    /// `contactSupport`: an email to Parafield support, for what no button here can fix (an open payment dispute).
+    enum Action: Equatable { case choosePlan, updatePayment, managePlan, contactSupport }
     struct Control: Equatable, Identifiable {
         var action: Action
         var title: String
@@ -23,8 +24,10 @@ struct CloudBillingPresentation: Equatable {
     var notice: HomePresentation.Notice?
     var controls: [Control] = []
     /// The home window's drive status for a workspace with no storage that no button here can fix, when it isn't "ask
-    /// the owner": its owner can't buy Team because the service doesn't sell it.
+    /// the owner": its owner can't buy Team because the service doesn't sell it, or plans can't be bought right now.
     var noStorageDetail: String?
+    /// A quiet line under the billing rows: what Manage Plan can and can't do, so it isn't opened to switch plans.
+    var planNote: String?
 
     /// The workspace's plan is in place: a live subscription the service won't sell over (`checkoutAvailable` false). A
     /// subscription that is over at the processor but still gives access to a date (cancelled at once outside the app, or
@@ -45,6 +48,12 @@ struct CloudBillingPresentation: Equatable {
     static let teamUnavailable = "Team plans aren’t available yet, so this team workspace can’t get storage yet. A Personal plan covers only your personal workspace."
     /// The same for a team whose plan ended: nothing here can start a new one.
     static let teamPlanNotSold = "Team plans aren’t available yet, so this team can’t start a new plan."
+    /// The owner of a workspace with no storage when nothing can be bought: billing is switched off or not set up
+    /// (audit AB-4). Never "ask the workspace owner": they are the owner.
+    static let plansUnavailable = "Plans can’t be bought right now, so this workspace has no storage yet. Try again later."
+    static let contactSupport = Control(action: .contactSupport, title: "Contact Support…")
+    /// Under Billing while a plan is paid for (audit PAY-6, AB-6): the processor's portal can't switch plans.
+    static let planNoteText = ParaAirCloudBillingCopy.portal + " " + ParaAirCloudBillingCopy.planChange
 
     /// `planChoiceAvailable`: some workspace of the account offers checkout, so the plan sheet has something to sell.
     /// `pendingCheckout`: a payment page for this workspace is open and not paid yet.
@@ -101,11 +110,14 @@ struct CloudBillingPresentation: Equatable {
             if isUnpaid(workspace) {
                 // "No storage yet" is the headline (Storage Settings) or the drive status (home, menu bar); this says what to do.
                 let trial = billing.trialDays.map { "Start your \($0)-day free trial to store files in ParaAir Cloud. Nothing is charged before it ends." }
-                result.notice = .init(id: "billing", text: teamNotSold ? teamUnavailable : owner
+                // The owner with nothing to buy (billing off or not set up): say so, never point them at themselves.
+                let nothingToBuy = owner && !canChoose && !teamNotSold
+                result.notice = .init(id: "billing", text: teamNotSold ? teamUnavailable : nothingToBuy ? plansUnavailable : owner
                     ? trial ?? "Choose a plan to store files in ParaAir Cloud."
                     : "This workspace has no storage yet. Ask the workspace owner to choose a plan.", tone: .attention)
                 if canChoose, owner { result.controls = [Control(action: .choosePlan, title: title, prominent: true)] }
                 if teamNotSold { result.noStorageDetail = teamUnavailable }
+                if nothingToBuy { result.noStorageDetail = plansUnavailable }
             } else if canChoose {
                 result.controls = [Control(action: .choosePlan, title: title)]
             }
@@ -138,14 +150,33 @@ struct CloudBillingPresentation: Equatable {
         case .active where billing.inTrial:
             // The first charge falls when the trial ends; the summary says how it is billed after that.
             result.date = day(billing.trialEndsAt).map { Row(label: "Free trial ends", value: $0) }
-            if portal { result.controls = [managePlan] }
+            if portal { result.controls = [managePlan]; result.planNote = owner ? planNoteText : nil }
         case .active:
             result.date = day(billing.currentPeriodEnd).map { Row(label: "Renews", value: $0) }
-            if portal { result.controls = [managePlan] }
+            if portal { result.controls = [managePlan]; result.planNote = owner ? planNoteText : nil }
         case .pastDue:
             let grace = day(billing.graceEndsAt)
             result.date = grace.map { Row(label: "Grace period ends", value: $0) }
             let until = grace.map { "Everything keeps working until \($0)." } ?? "Everything keeps working for now."
+            if billing.cancelAtPeriodEnd {
+                // The owner cancelled while the payment was being retried (audit AB-3): a new card would only let the
+                // processor collect a renewal nobody wants, so no Update Payment. Once the processor has ended it
+                // (checkout offered), a new plan is what keeps full access.
+                let after = "After that this workspace is read-only."
+                if checkout {
+                    result.notice = .init(id: "billing", text: "Your plan is cancelled. \(until) To keep full access after that, choose a plan.",
+                                          tone: .attention)
+                    result.controls = [Control(action: .choosePlan, title: "Choose a Plan…", prominent: true)]
+                } else {
+                    // Manage Plan can still resume the scheduled cancellation and shows the failed invoice (review 2026-12-15).
+                    let resume = owner && portal ? " To keep it, resume the plan in Manage Plan." : ""
+                    result.notice = .init(id: "billing", text: owner
+                        ? "Your plan is cancelled, so there’s no need to update your payment method. \(until) \(after)\(resume)"
+                        : "This workspace’s plan is cancelled. \(until) \(after)", tone: .attention)
+                    if portal { result.controls = [managePlan] }
+                }
+                break
+            }
             if checkout {
                 // The service offers checkout during the grace period only once the processor has ended the subscription
                 // over the payment: a new card no longer keeps the plan, a new plan does.
@@ -162,12 +193,16 @@ struct CloudBillingPresentation: Equatable {
         case .readOnly:
             // Why, until when and what to do come first: the menu bar panel shows four lines.
             result.summaryLabel = previousPlan
-            let deletion = day(billing.deletionAt)
+            // An open dispute holds the purge (the service's purge_hold "review"), so its deletion date doesn't apply.
+            let deletion = billing.readOnlyReason == .dispute ? nil : day(billing.deletionAt)
             result.date = deletion.map { Row(label: "Read-only until", value: $0) }
             let until = deletion.map { " until \($0)" } ?? ""
             let by = deletion == nil ? "" : " by then"
             let readOnlyText: String
-            if teamNotSold {
+            if let specific = reasonText(billing.readOnlyReason, billing, owner: owner, deletion: deletion, checkout: checkout,
+                                         teamNotSold: teamNotSold) {
+                readOnlyText = specific
+            } else if teamNotSold {
                 // No Choose a Plan… to point at: say why, and what keeps the files.
                 readOnlyText = "Your team’s plan ended, so this workspace is read-only\(until). \(teamPlanNotSold) "
                     + "Copy the files you need out of the drive\(by), or they’re deleted."
@@ -177,7 +212,11 @@ struct CloudBillingPresentation: Equatable {
                     : "This workspace’s plan ended, so it’s read-only\(until). Ask the workspace owner to choose a plan\(by), or the files are deleted."
             }
             result.notice = .init(id: "billing", text: readOnlyText, tone: .problem)
-            result.controls = (checkout ? [Control(action: .choosePlan, title: "Choose a Plan…", prominent: true)] : []) + (portal ? [managePlan] : [])
+            // A new plan doesn't lift a dispute or an account deletion (payments audit PAY-4), so it isn't offered then.
+            let planHelps = billing.readOnlyReason != .dispute && billing.readOnlyReason != .accountDeletion
+            result.controls = (checkout && planHelps ? [Control(action: .choosePlan, title: "Choose a Plan…", prominent: true)] : [])
+                + (billing.readOnlyReason == .dispute && owner ? [Control(action: .contactSupport, title: contactSupport.title, prominent: true)] : [])
+                + (portal ? [managePlan] : [])
         case .pendingDeletion:
             // Deletion waits for the service's purge, so the date is when it became possible, not a promise.
             result.summaryLabel = previousPlan
@@ -201,7 +240,89 @@ struct CloudBillingPresentation: Equatable {
                 : "This workspace’s files were deleted after its plan ended.", tone: .neutral)
             if checkout { result.controls = [choosePlan] }
         }
+        heldReadOnly(workspace, billing, owner: owner, into: &result)
         return result
+    }
+
+    /// The read-only wording for a reason the app knows (contract README `readOnlyReason`), for `billing.status`
+    /// `read_only`; nil for none or an unknown reason, which keeps the generic "plan ended" wording.
+    /// `teamNotSold`: the owner of a team the service sells no plan to, so there's no Choose a Plan… to point at; the
+    /// reason still says why, then what keeps the files (review 2026-12-15).
+    private static func reasonText(_ reason: ParaAirCloudBilling.ReadOnlyReason?, _ billing: ParaAirCloudBilling, owner: Bool,
+                                     deletion: String?, checkout: Bool, teamNotSold: Bool) -> String? {
+        guard let reason, reason.isKnown else { return nil }
+        let until = deletion.map { " until \($0)" } ?? "", by = deletion == nil ? "" : " by then"
+        let keep = teamNotSold ? "\(teamPlanNotSold) Copy the files you need out of the drive\(by), or they’re deleted."
+            : owner ? "Choose a plan\(by), or the files are deleted." : "Ask the workspace owner to choose a plan\(by), or the files are deleted."
+        switch reason {
+        case .firstChargeDeclined:
+            // No second free trial: a new plan is charged at once (audit AB-5).
+            let charged = owner && checkout && billing.trialDays == nil ? " A new plan is charged right away, with no free trial." : ""
+            let again = teamNotSold ? keep : "Choose a plan again\(by), or the files are deleted.\(charged)"
+            return owner
+                ? "Your first payment didn’t go through, so this workspace is read-only\(until). \(again)"
+                : "This workspace’s first payment didn’t go through, so it’s read-only\(until). \(keep)"
+        case .paymentFailed:
+            // The processor ended the subscription when the grace period ran out: a new card can't bring it back, a new plan can.
+            return owner
+                ? "Your last payment didn’t go through and the grace period ended, so this workspace is read-only\(until). \(keep)"
+                : "This workspace’s last payment didn’t go through, so it’s read-only\(until). \(keep)"
+        case .cancelled:
+            return teamNotSold ? "Your team’s plan was cancelled, so this workspace is read-only\(until). \(keep)"
+                : owner
+                ? "Your plan was cancelled, so this workspace is read-only\(until). \(keep)"
+                : "This workspace’s plan was cancelled, so it’s read-only\(until). \(keep)"
+        case .dispute:
+            return disputeText(owner: owner)
+        case .accountDeletion:
+            return accountDeletionText(owner: owner)
+        default:
+            return nil
+        }
+    }
+
+    /// No deletion deadline: the service holds the purge while a dispute is open (review 2026-12-15).
+    static func disputeText(owner: Bool) -> String {
+        (owner ? "A payment for this workspace is disputed, so it’s read-only while the dispute is reviewed. Contact support to resolve it; a new plan won’t lift it."
+            : "A payment for this workspace is disputed, so it’s read-only while the dispute is reviewed. Ask the workspace owner to contact support.")
+            + " Files are kept while it’s reviewed."
+    }
+
+    /// The service names this reason once account deletion has closed the workspace (its own status is then `suspended`),
+    /// so nothing here can bring it back.
+    static func accountDeletionText(owner: Bool) -> String {
+        owner ? "This workspace was closed because your ParaAir Cloud account was deleted."
+            : "This workspace was closed because its owner’s ParaAir Cloud account was deleted."
+    }
+
+    /// The workspace is read-only while its billing still reads as paid for (an open dispute): say why instead of only
+    /// "Renews" (audit PAY-4). An account deletion that closed the workspace says so whatever billing shows. Without a reason (a service before `readOnlyReason`), a plan that
+    /// reads active on a read-only workspace still gets a plain line rather than nothing.
+    private static func heldReadOnly(_ workspace: ParaAirCloudMe.Workspace, _ billing: ParaAirCloudBilling, owner: Bool,
+                                     into result: inout CloudBillingPresentation) {
+        let reason = billing.readOnlyReason
+        if reason == .accountDeletion {
+            // Whatever the billing status says, the workspace is gone with the account: no plan or portal brings it back.
+            result.notice = .init(id: "billing", text: accountDeletionText(owner: owner), tone: .problem)
+            result.controls = []; result.planNote = nil; result.date = nil
+            return
+        }
+        guard workspace.status == "read_only" else { return }
+        let paidFor = billing.status == .active || billing.status == .pastDue
+        guard paidFor || (billing.status == .none && reason != nil) else { return }
+        let keep = result.controls.filter { $0.action == .managePlan }.map { Control(action: $0.action, title: $0.title) }
+        switch reason {
+        case .dispute?:
+            result.notice = .init(id: "billing", text: disputeText(owner: owner), tone: .problem)
+            result.controls = (owner ? [Control(action: .contactSupport, title: contactSupport.title, prominent: true)] : []) + keep
+        default:
+            result.notice = .init(id: "billing", text: owner
+                ? "This workspace is read-only right now, although its plan is paid for. Files stay readable; new and changed files don’t upload. Contact support to find out why."
+                : "This workspace is read-only right now. Files stay readable; new and changed files don’t upload. Ask the workspace owner why.",
+                tone: .problem)
+            result.controls = (owner ? [Control(action: .contactSupport, title: contactSupport.title, prominent: true)] : []) + keep
+        }
+        result.planNote = nil
     }
 
     /// Nil when the service sends a paid status without a plan it knows: the status, dates and actions still show.

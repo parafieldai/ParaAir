@@ -24,7 +24,7 @@ $StageName = "ParaAir-$Version-windows-$Arch"
 $StageDir = Join-Path $DistRoot $StageName
 
 if (-not $SkipBuild) {
-    & (Join-Path $PSScriptRoot "build.ps1") -Configuration release -Version $Version -WinFspDir $WinFspDir -SqliteDir $SqliteDir
+    & (Join-Path $PSScriptRoot "build.ps1") -Configuration release -Version $Version -WinFspDir $WinFspDir -SqliteDir $SqliteDir -RequireVersionInfo
 }
 
 Push-Location $RepoRoot
@@ -40,6 +40,12 @@ New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
 foreach ($bin in @("ParaAir.exe", "paraair-cli.exe", "paraair-winfsp.exe")) {
     $src = Join-Path $BinPath $bin
     if (-not (Test-Path $src)) { throw "Expected built binary missing: $src" }
+    # Without VERSIONINFO and a build number the app sends X-ParaAir-Client win/dev, which the service refuses
+    # outside dev mode: never ship that (build.ps1 -RequireVersionInfo).
+    $info = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($src)
+    if ($info.ProductPrivatePart -le 0 -or ($info.ProductMajorPart + $info.ProductMinorPart + $info.ProductBuildPart) -le 0) {
+        throw "$bin has no VERSIONINFO build number ($($info.ProductMajorPart).$($info.ProductMinorPart).$($info.ProductBuildPart).$($info.ProductPrivatePart)); rebuild with build.ps1 -RequireVersionInfo."
+    }
     Copy-Item $src $StageDir -Force
 }
 

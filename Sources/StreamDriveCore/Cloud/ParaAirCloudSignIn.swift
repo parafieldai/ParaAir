@@ -30,6 +30,11 @@ public enum ParaAirCloudSignIn {
         let configuration: URLSessionConfiguration
     }
 
+    /// How long sign-in waits for the browser: the service keeps a sign-in request 15 minutes and its email code 10
+    /// (cloud src/auth/oauth.ts `AUTH_REQUEST_TTL_MS`, `EMAIL_CODE_TTL_MS`), and the page and email promise those 10
+    /// minutes, so the app listens for all 15. That is also the longest `runLoopbackOAuth` allows (audit OAUTH-1).
+    public static let browserTimeout: TimeInterval = 900
+
     public static func run(issuer: URL, currentStateRoot: URL, policy: ParaAirCloudTransportPolicy = .current,
                            vault: any ConnectionVault = CloudAccountStore.liveVault, configuration: URLSessionConfiguration = .ephemeral,
                            minimumValidity: TimeInterval = 30,
@@ -47,7 +52,8 @@ public enum ParaAirCloudSignIn {
         let issuer = oauth.expectedIssuer!
         let tokenTransport = URLSessionOAuthTransport(timeout: 30, maximumResponseBytes: 1 << 20, allowsLoopbackHTTP: policy.allowsLoopbackHTTP,
                                                       configurationFactory: { transport.configuration.copy() as! URLSessionConfiguration })
-        let tokens = try await runLoopbackOAuth(configuration: oauth, transport: tokenTransport, openAuthorizationURL: openAuthorizationURL)
+        let tokens = try await runLoopbackOAuth(configuration: oauth, timeout: browserTimeout, transport: tokenTransport,
+                                                openAuthorizationURL: openAuthorizationURL)
         let scopes = Set((tokens.scope ?? ParaAirCloudConfiguration.scopes.joined(separator: " ")).split(separator: " ").map(String.init))
         guard scopes.contains("drive"), !(tokens.refreshToken ?? "").isEmpty,
               let expiry = tokens.expiresAt, expiry > Date().addingTimeInterval(minimumValidity) else {

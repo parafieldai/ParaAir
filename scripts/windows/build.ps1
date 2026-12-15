@@ -15,7 +15,10 @@ param(
     [string]$Version = "0.1.0",
     [string]$WinFspDir = "${env:ProgramFiles(x86)}\WinFsp",
     [string]$SqliteDir = "",
-    [switch]$Test
+    [switch]$Test,
+    # A build that ships (package.ps1): fail instead of building executables without VERSIONINFO or a build number.
+    # Those send X-ParaAir-Client win/dev, which the service refuses outside dev mode.
+    [switch]$RequireVersionInfo
 )
 
 Set-StrictMode -Version Latest
@@ -95,11 +98,32 @@ New-Item -ItemType Directory -Force -Path $ResDir | Out-Null
 $RcDir = Join-Path $RepoRoot "windows\resources"
 $RcSource = Join-Path $RcDir "paraair.rc"
 $CleanVer = $Version -replace '^v', ''
-# Strip CI commit-hash suffixes (e.g. 0.1.0-ci.85b74b7) before extracting numeric PE version components (0..65535).
-$VerForNums = $CleanVer -replace '-ci\..*$', ''
-$VerNums = @([regex]::Matches($VerForNums, '\d+') | Select-Object -First 4 | ForEach-Object { [Math]::Min(65535, [int]$_.Value) })
-while ($VerNums.Count -lt 4) { $VerNums += 0 }
+# The numeric version is MAJOR,MINOR,PATCH,BUILD. BUILD is the commit count, as the Mac's build number is (release.yml),
+# for every build, releases included: it only ever grows, whatever the marketing version or prerelease number says.
+# The app sends X-ParaAir-Client win/MAJOR.MINOR.BUILD from it, so the service's Windows version floor can refuse every
+# build before a broken one (ParaAirCloudConfiguration.VersionInfo.windowsInfo; docs/windows-support.md).
+$VerMatch = [regex]::Match($CleanVer, '^(\d+)\.(\d+)\.(\d+)')
+if (-not $VerMatch.Success) {
+    if ($RequireVersionInfo) { throw "Version '$Version' does not start with MAJOR.MINOR.PATCH." }
+    Write-Warning "Version '$Version' does not start with MAJOR.MINOR.PATCH; using 0.0.0."
+}
+$VerNums = if ($VerMatch.Success) { @(1..3 | ForEach-Object { [int]$VerMatch.Groups[$_].Value }) } else { @(0, 0, 0) }
+if (@($VerNums | Where-Object { $_ -gt 65535 }).Count -gt 0) { throw "Version '$Version' has a number above 65535." }
+$BuildNumber = 0
+$Shallow = "$(& git -C $RepoRoot rev-parse --is-shallow-repository 2>$null)".Trim()
+$ShallowExit = $LASTEXITCODE
+$CommitCount = "$(& git -C $RepoRoot rev-list --count HEAD 2>$null)".Trim()
+if ($ShallowExit -eq 0 -and $LASTEXITCODE -eq 0 -and $Shallow -eq "false" -and $CommitCount -match '^\d+$') {
+    $BuildNumber = [int]$CommitCount
+} elseif ($RequireVersionInfo) {
+    throw "No build number: this needs the git history (a full clone, or actions/checkout with fetch-depth: 0)."
+} else {
+    Write-Warning "No git history for a build number; VERSIONINFO gets build 0."
+}
+if ($BuildNumber -gt 65535) { throw "Build number $BuildNumber is above VERSIONINFO's 65535." }
+$VerNums += $BuildNumber
 $VerComma = "$($VerNums[0]),$($VerNums[1]),$($VerNums[2]),$($VerNums[3])"
+Write-Host "VERSIONINFO $($VerNums -join '.') (build $BuildNumber)"
 $VerStr = $CleanVer -replace '[^0-9A-Za-z._+-]', ''
 if ([string]::IsNullOrWhiteSpace($VerStr)) { $VerStr = "0.1.0.0" }
 # Product name -> (file description, internal name, original file name).
@@ -109,10 +133,12 @@ $ResTargets = [ordered]@{
     "paraair-winfsp" = @("ParaAir WinFsp drive service", "paraair-winfsp", "paraair-winfsp.exe")
 }
 $ResFiles = @{}
+if ($RequireVersionInfo -and -not (Test-Path $RcSource)) { throw "Missing $($RcSource): a shipped build needs its VERSIONINFO." }
 if (Test-Path $RcSource) {
     $llvmRc = Get-Command llvm-rc -ErrorAction SilentlyContinue
     $winRc = Get-Command rc -ErrorAction SilentlyContinue
     if (-not $llvmRc -and -not $winRc) {
+        if ($RequireVersionInfo) { throw "Neither llvm-rc nor rc.exe found: a shipped build needs its VERSIONINFO." }
         Write-Warning "Neither llvm-rc nor rc.exe found; building without embedded Windows icon/VERSIONINFO resources."
     } else {
         Push-Location $RcDir

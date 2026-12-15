@@ -569,6 +569,8 @@ public final class Engine {
     /// Uptime of each path's last local write, for idle detection without wall-clock jumps.
     private var lastWrite: [String: UInt64] = [:]
     private var lastProbe: UInt64?
+    /// The free bytes storage last reported to `makeFullUploadsDue`: only more than that makes refused files due early.
+    private var lastFullRoom: Int64?
     private var indexBackupRunning = false
     /// The last ownership answer and its uptime, for 10 s.
     private var ownershipChecked: (uptime: UInt64, value: OwnedElsewhere?)?
@@ -593,6 +595,17 @@ public final class Engine {
     static let smallUploadBytes: Int64 = 4 << 20
     /// The longest retry backoff of a failing upload (uploadOnce).
     static let longestUploadBackoff: Int64 = 900_000_000_000
+    /// The longest for one storage refused as full: space freed elsewhere or an upgrade shows within this long even when
+    /// nothing asks for the drive's capacity (makeFullUploadsDue).
+    static let longestFullBackoff: Int64 = 120_000_000_000
+    /// The wait before the next upload of a file that failed `failures` times in a row, after a failure with `code`:
+    /// doubling from 2 s, and up to a quarter shorter at random, so files that failed together (one pass on a full
+    /// drive, a dropped network) don't keep coming due in the same pass.
+    static func uploadBackoff(failures: Int, code: Int32) -> Int64 {
+        let doubled = min(longestUploadBackoff, Int64(2_000_000_000) << Int64(min(max(failures, 1) - 1, 9)))
+        let delay = code == EDQUOT ? min(doubled, longestFullBackoff) : doubled
+        return delay - Int64.random(in: 0...(delay / 4))
+    }
     private let tuning: EngineTuning
     private var metadataLifetime: Int64 { tuning.metadataLifetimeNanoseconds }
     // Guarded by `memory`.
@@ -742,11 +755,11 @@ public final class Engine {
         return [EIO, ENETDOWN, ENETUNREACH, EHOSTUNREACH, ECONNRESET, ECONNREFUSED, ETIMEDOUT, ENOTCONN].contains(code)
     }
     /// Whether a failed upload shows the uploads after it would fail the same way: this Mac couldn't connect to storage,
-    /// storage refuses this version of ParaAir, or the drive is full. Ends a side-by-side pass (uploadSideBySide). Not EIO
-    /// or a timeout: one file's 5xx, short read or slow request says nothing about the next file.
+    /// or storage refuses this version of ParaAir. Ends a side-by-side pass (uploadSideBySide). Not EIO or a timeout: one
+    /// file's 5xx, short read or slow request says nothing about the next file. Nor a full drive: a smaller file may still
+    /// fit (audit DE-1), and storage answers the ones that can't at once, or ParaAir Cloud refuses them here.
     private func stopsUploadPass(_ error: Error) -> Bool {
         guard let failure = error as? DriveError else { return false }
-        if failure.code == EDQUOT { return true }
         if failure.code == ENOTSUP { return ParaAirCloudOutcome.of(error) == .updateRequired }
         return failure.disposition == .attemptNotDispatched && Self.couldNotConnect(failure.code)
     }
@@ -1499,8 +1512,13 @@ public final class Engine {
     public func flushUploads(policy: UploadPolicy = .immediate, isOpenForWriting: (String) -> Bool = { _ in false }) throws -> [UploadRecord] {
         assert(!lock.isHeldByCurrentThread, "Uploads must not run under the drive state lock")
         if policy.waitsWhileOffline, try !reachableForBackgroundUpload() { return try uploads() }
+        if policy.respectsBackoff { makeFullUploadsDue() }
         let (pending, used): ([Journal], Int64) = try lock.withLock { (try db.all("journal"), try directoryAllocation(journal)) }
         let pressure = Double(used) >= policy.pressureFraction * Double(journalLimit)
+        // An explicit flush takes every file, but in age order like the others unless the journal is really filling
+        // up, where the largest goes first to make room (a large old file no longer goes before small new ones only
+        // because the flush is explicit).
+        let largestFirst = pressure && Double(used) >= UploadPolicy.background.pressureFraction * Double(journalLimit)
         let clock = now(), uptime = DispatchTime.now().uptimeNanoseconds
         let writes = memory.withLock { lastWrite }
         var eligible: [(item: Journal, cutoff: Int64)] = []
@@ -1513,7 +1531,7 @@ public final class Engine {
             // A write after this check moves `modified` past the cutoff and skips the file when an idle delay applies.
             if idle >= threshold { eligible.append((item, threshold == 0 ? .max : item.modified)) }
         }
-        if pressure { eligible.sort { $0.item.pendingLength > $1.item.pendingLength } }
+        if largestFirst { eligible.sort { $0.item.pendingLength > $1.item.pendingLength } }
         else { eligible.sort { $0.item.modified < $1.item.modified } }
         // The service throttled this account a moment ago (pauseForSlowDown): a background or `.sync` pass starts no
         // upload until the pause ends and returns at once, as a pass that met the 429 itself did (a `synchronize` never
@@ -1543,8 +1561,8 @@ public final class Engine {
     /// time, oldest first; a larger one goes alone once those before it are done. Background passes stop starting uploads
     /// when this Mac's change budget for the minute is spent; `.sync` passes (`waitsForChangeBudget`) pace across the
     /// window so all non-backoff files drain without hitting 429s. Both stop when storage asks to slow down (EAGAIN:
-    /// `rate_limited`, `too_many_uploads`), and when an upload fails offline, as too old or on a full drive
-    /// (stopsUploadPass). Each file keeps its own retry backoff, as before.
+    /// `rate_limited`, `too_many_uploads`), and when an upload fails offline or as too old (stopsUploadPass); a file
+    /// refused on a full drive doesn't stop the others. Each file keeps its own retry backoff, as before.
     private func uploadSideBySide(_ eligible: [(path: String, cutoff: Int64, length: Int64)],
                                   waitsForChangeBudget: Bool = false, respectsBackoff: Bool = true) {
         final class SlowDown: @unchecked Sendable {
@@ -1561,7 +1579,7 @@ public final class Engine {
             } catch let error as DriveError where error.code == EAGAIN && respectsBackoff {
                 slowDown.ask()
             } catch where stopsUploadPass(error) {
-                // Offline, refused as too old, or full: every upload after this one would fail the same way.
+                // Offline, or refused as too old: every upload after this one would fail the same way.
                 slowDown.ask()
             } catch {}
         }
@@ -1644,6 +1662,43 @@ public final class Engine {
             .sorted { $0.pendingLength > $1.pendingLength }
         for candidate in candidates.prefix(8) {
             do { _ = try uploadOnce(candidate.path, modifiedNoLaterThan: .max); return } catch {}
+        }
+    }
+    /// Files storage refused as full wait for their retry, which can be up to `longestFullBackoff`. Once storage has room
+    /// for one (an upgrade, space freed on another device), it is due at once: with `available`, the free bytes storage
+    /// just reported (Engine.capacity); without, it asks the backend, whose answer is cached (ParaAir Cloud: a minute),
+    /// only when such a file waits. Only free space that grew since the last look counts: storage also answers "full"
+    /// for reasons its free bytes don't show (too many files, its own physical check), and a capacity that stays the
+    /// same must not cut every backoff short, pass after pass. Never throws: a failure leaves the retries as they were.
+    private func makeFullUploadsDue(available: Int64? = nil) {
+        func growth(_ item: Journal) -> Int64 { item.effective.size - (item.base?.size ?? 0) }
+        let clock = now()
+        guard let waiting = try? lock.withLock({ () -> [Journal] in
+            let all: [Journal] = try db.all("journal")
+            return all.filter { item in
+                item.lastErrno == EDQUOT && item.state != "conflict" && item.nextAttemptAt.map { !isDue($0, longest: Self.longestUploadBackoff, at: clock) } == true
+            }
+        }) else { return }
+        guard !waiting.isEmpty else {
+            // Free, as the volume asks anyway: the next refusal is then measured against a recent answer.
+            if let available { memory.withLock { lastFullRoom = available } }
+            return
+        }
+        guard let room = available ?? (try? backend.capacity())?.availableBytes else { return }
+        let grew = memory.withLock { () -> Bool in
+            defer { lastFullRoom = room }
+            return room > (lastFullRoom ?? -1)
+        }
+        guard grew else { return }
+        let fits = waiting.filter { growth($0) <= room }
+        guard !fits.isEmpty else { return }
+        try? lock.withLock {
+            for candidate in fits {
+                guard var item: Journal = try db.get("journal", candidate.path), item.transactionID == candidate.transactionID,
+                      item.lastErrno == EDQUOT, item.nextAttemptAt != nil else { continue }
+                item.nextAttemptAt = nil
+                try db.put("journal", item.path, item)
+            }
         }
     }
     /// Background passes do nothing while offline, probing at most every 15 s.
@@ -1790,7 +1845,7 @@ public final class Engine {
                 let failures = (pending.failures ?? 0) + 1, clock = now()
                 pending.failures = failures
                 if pending.failingSince == nil { pending.failingSince = clock }
-                pending.nextAttemptAt = clock + min(Self.longestUploadBackoff, Int64(2_000_000_000) << Int64(min(failures - 1, 9)))
+                pending.nextAttemptAt = clock + Self.uploadBackoff(failures: failures, code: code)
                 pending.lastErrno = code
                 pending.lastError = "Remote commit failed (errno \(code)); local data is retained"
             }
@@ -1879,6 +1934,7 @@ public final class Engine {
     /// excludes the local journal, which still has to upload.
     public func capacity() throws -> VolumeCapacity? {
         guard var value = try backend.capacity() else { return nil }
+        makeFullUploadsDue(available: value.availableBytes)
         let pending = try lock.withLock { try uploadableJournalAllocation() }
         value.availableBytes = max(0, value.availableBytes - pending)
         return value
@@ -1897,12 +1953,19 @@ public final class Engine {
         }
         if from == to, from != "/" { _ = try stat(from); return }
         guard from != "/", to != "/", !contains(from, to) else { throw DriveError(EINVAL, "Invalid rename") }
-        try settleChanges(under: [from, to])
+        do { try settleChanges(under: [from, to]) }
+        catch where isRefusedForNow(error) { return try moveWithWaitingChanges(from, to: to, refusal: error) }
+        try moveInStorage(from, to: to)
+    }
+    /// The rename in storage, once every change at either name and beneath has uploaded, except the waiting changes in
+    /// `carrying` (by transaction), which follow the rename here (moveWithWaitingChanges).
+    private func moveInStorage(_ from: String, to: String, carrying: Set<String> = []) throws {
         let fence = try unfenced { try lock.withLock { () -> String in
             // Namespace changes require connectivity. Flush affected files first
             // so rename cannot orphan a journal or erase an acknowledged save.
             let pending: [Journal] = try db.all("journal")
-            guard !pending.contains(where: { !Housekeeping.staysLocal($0.path) && (contains(from, $0.path) || contains(to, $0.path)) }) else {
+            guard !pending.contains(where: { !Housekeeping.staysLocal($0.path) && (contains(from, $0.path) || contains(to, $0.path))
+                                              && !(carrying.contains($0.transactionID) && contains(from, $0.path)) }) else {
                 throw DriveError(EBUSY, "File changed during rename preparation; retry after saving")
             }
             // Until the rename ends, no journal starts at either name or beneath (writers wait for the fence).
@@ -1929,11 +1992,89 @@ public final class Engine {
                 if let moved, moved.path == to { try record(moved); try updateSavedListing(with: moved) } else { try dropSavedListing(parent(to)) }
                 // Cached content remains evictable; pin snapshots must be recreated.
                 try invalidatePins(under: from); try invalidatePins(under: to)
+                // The waiting changes follow: storage moved the versions they change, so each uploads under its new name.
+                let pending: [Journal] = try db.all("journal")
+                for var item in pending where carrying.contains(item.transactionID) && !Housekeeping.staysLocal(item.path) && contains(from, item.path) {
+                    try db.delete("journal", item.path)
+                    item.path = to + item.path.dropFirst(from.count)
+                    item.base?.path = item.path
+                    try db.put("journal", item.path, item)
+                }
             }
             // Housekeeping files written meanwhile follow too.
             let pending: [Journal] = try db.all("journal")
             try rekeyLocalFiles(pending, from: from, to: to)
             try rekeyConflictRecords(from: from, to: to)
+        }
+    }
+    /// Storage refuses a change for now (the drive is full, or the workspace read-only: `isRefusedForNow`) but still
+    /// takes renames and deletes (policies 12.6 and 16.1).
+    private func isRefusedForNow(_ error: Error) -> Bool {
+        guard let code = (error as? DriveError)?.code else { return false }
+        return code == EDQUOT || code == EROFS
+    }
+    /// Whether a waiting change can follow a rename, or go with a delete, without uploading first: nothing of it can
+    /// have reached storage (never sent, or the service fenced it), so no upload of it lands later at the old name.
+    private func canSetAside(_ item: Journal) -> Bool {
+        item.state != "conflict" && !item.sealed && item.mayHaveApplied == false
+    }
+    /// Runs `body` holding the upload locks of `paths`, taken in order so two callers never wait on each other. No upload
+    /// of those paths starts or runs meanwhile.
+    private func withUploadLocks<T>(_ paths: [String], _ body: ([String: StateLock]) throws -> T) throws -> T {
+        let ordered = Array(Set(paths)).sorted()
+        return try legacyUploadLock.withShared {
+            var held: [String: StateLock] = [:]
+            func take(_ index: Int) throws -> T {
+                guard index < ordered.count else { return try body(held) }
+                let pathLock = try uploadLock(for: ordered[index])
+                return try pathLock.withLock { held[ordered[index]] = pathLock; return try take(index + 1) }
+            }
+            return try take(0)
+        }
+    }
+    /// A rename whose files have changes storage refuses for now (audit NEW-1, DE-4). Each change must be one that never
+    /// reached storage (canSetAside), and nothing may wait at the destination, or the refusal stands. A file that
+    /// exists only on this Mac is renamed here, if storage has nothing at the new name; anything else is renamed in
+    /// storage and its waiting changes follow, to upload under the new names once storage takes them.
+    private func moveWithWaitingChanges(_ from: String, to: String, refusal: Error) throws {
+        func waiting() throws -> [Journal] {
+            let pending: [Journal] = try lock.withLock { try db.all("journal") }
+            return pending.filter { !Housekeeping.staysLocal($0.path) && (contains(from, $0.path) || contains(to, $0.path)) }
+        }
+        let before = try waiting()
+        guard !before.isEmpty, before.allSatisfy({ contains(from, $0.path) && !contains(to, $0.path) && canSetAside($0) }) else { throw refusal }
+        if before.count == 1, before[0].path == from, before[0].base == nil {
+            // Only on this Mac: storage must have nothing at the new name, which the upload would otherwise replace.
+            _ = try stat(parent(to))
+            do { _ = try backend.stat(to); throw refusal } catch let error as DriveError where error.code == ENOENT {}
+            return try withUploadLocks([from]) { locks in
+                try unfenced { try lock.withLock {
+                    if try fenced(from, beneath: true) || fenced(to, beneath: true) { throw Fenced([(from, true), (to, true)]) }
+                    guard var item: Journal = try db.get("journal", from), item.base == nil, canSetAside(item),
+                          try !db.all("journal").contains(where: { (other: Journal) in contains(to, other.path) }) else { throw refusal }
+                    try db.transaction {
+                        try noteNamespaceChange(from); try noteNamespaceChange(to)
+                        try db.delete("journal", from); try forgetSubtree(from); try forgetSubtree(to)
+                        try dropSavedListing(parent(from)); try dropSavedListing(parent(to)); try db.deleteSubtree("absent", to)
+                        item.path = to
+                        try db.put("journal", to, item)
+                        try invalidatePins(under: from); try invalidatePins(under: to)
+                    }
+                } }
+                memory.withLock { lastWrite[to] = lastWrite.removeValue(forKey: from) ?? lastWrite[to] }
+                if let pathLock = locks[from] { published(from, lock: pathLock, sealedAt: DispatchTime.now().uptimeNanoseconds) }
+            }
+        }
+        try withUploadLocks(before.map(\.path)) { locks in
+            // Under the locks no upload of them runs: the changes are as they were, or the refusal stands.
+            let now = try waiting()
+            guard Set(now.map(\.transactionID)) == Set(before.map(\.transactionID)), now.allSatisfy(canSetAside) else { throw refusal }
+            try moveInStorage(from, to: to, carrying: Set(now.map(\.transactionID)))
+            let uptime = DispatchTime.now().uptimeNanoseconds
+            memory.withLock {
+                for item in now { if let written = lastWrite.removeValue(forKey: item.path) { lastWrite[to + item.path.dropFirst(from.count)] = written } }
+            }
+            for (path, pathLock) in locks { published(path, lock: pathLock, sealedAt: uptime) }
         }
     }
     public func remove(_ value: String, directory: Bool) throws {
@@ -1950,10 +2091,31 @@ public final class Engine {
         }
         // A file that never reached storage is gone once its change is: nothing to upload first, nothing to remove there.
         if !directory, try discardNewFile(path) { return }
-        try settleChanges(under: [path])
+        do { try settleChanges(under: [path]) }
+        catch where !directory && isRefusedForNow(error) { return try removeWithWaitingChange(path, refusal: error) }
+        try removeInStorage(path, directory: directory)
+    }
+    /// Deleting a stored file whose change storage refuses for now (audit NEW-1): over the limit, the edit that pushed
+    /// the drive over can't upload, and deleting the file is how to make room. The file is removed in storage first;
+    /// only then does its change go. The change must be one that never reached storage (canSetAside), or the refusal
+    /// stands. A removal that fails keeps the change.
+    private func removeWithWaitingChange(_ path: String, refusal: Error) throws {
+        try withUploadLocks([path]) { locks in
+            guard let item: Journal = try lock.withLock({ try db.get("journal", path) }), item.base != nil, canSetAside(item) else { throw refusal }
+            try removeInStorage(path, directory: false, dropping: [item.transactionID])
+            memory.withLock {
+                dropGeneration &+= 1; droppedAt[path] = dropGeneration
+                if droppedAt.count > 1024 { let recent = dropGeneration &- 512; droppedAt = droppedAt.filter { $0.value > recent } }
+            }
+            if let pathLock = locks[path] { published(path, lock: pathLock, sealedAt: DispatchTime.now().uptimeNanoseconds) }
+        }
+    }
+    /// The removal in storage, once every change at the path and beneath has uploaded, except the changes in `dropping`
+    /// (by transaction), which go with the file once storage removed it.
+    private func removeInStorage(_ path: String, directory: Bool, dropping: Set<String> = []) throws {
         let fence = try unfenced { try lock.withLock { () -> String in
             let pending: [Journal] = try db.all("journal")
-            guard !pending.contains(where: { !Housekeeping.staysLocal($0.path) && contains(path, $0.path) }) else {
+            guard !pending.contains(where: { !Housekeeping.staysLocal($0.path) && contains(path, $0.path) && !dropping.contains($0.transactionID) }) else {
                 throw DriveError(EBUSY, "File changed during removal preparation; retry after saving")
             }
             if try fenced(path, beneath: true) { throw Fenced(path, beneath: true) }
@@ -1984,7 +2146,9 @@ public final class Engine {
             // The removal is in storage: record it in one transaction, before the payload cleanup, which may fail
             // (recoverOrphans) and is not a failed removal. Later passes reclaim what it leaves.
             try db.transaction {
-                for item in pending where Housekeeping.staysLocal(item.path) && contains(path, item.path) { try db.delete("journal", item.path) }
+                for item in pending where contains(path, item.path) && (Housekeeping.staysLocal(item.path) || dropping.contains(item.transactionID)) {
+                    try db.delete("journal", item.path)
+                }
                 let records: [ConflictCopyRecord] = try db.all("conflictcopy")
                 for record in records where contains(path, record.path) { try db.delete("conflictcopy", record.path) }
                 // Only what the removal touched: the path and everything beneath it, and its folder's listing.

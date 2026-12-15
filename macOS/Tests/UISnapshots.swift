@@ -200,7 +200,9 @@ struct UISnapshots {
         // still Team isn't sold, never "Choose a plan" with no button (review 2026-11-26).
         expect(teamDrive(teamOff, choice: false).notice?.text == CloudBillingPresentation.teamUnavailable
                && teamDrive(teamOff, choice: false).controls.isEmpty, "Team not sold, whatever the account's other workspaces can buy")
-        expect(teamDrive(ParaAirCloudBilling(provider: .none, status: .none), choice: false).noStorageDetail == nil, "billing off: not about Team")
+        // Billing off: not about Team, and the owner is told plans can't be bought now, not to ask the owner (audit AB-4).
+        expect(teamDrive(ParaAirCloudBilling(provider: .none, status: .none), choice: false).noStorageDetail == CloudBillingPresentation.plansUnavailable,
+               "billing off: not about Team")
         let teamOn = ParaAirCloudBilling(provider: .paddle, status: .none, checkoutAvailable: true)
         expect(teamDrive(teamOn).controls == [.init(action: .choosePlan, title: "Choose a Plan…", prominent: true)]
                && teamDrive(teamOn, unpaid: false).controls == [CloudBillingPresentation.choosePlan], "a team that can buy Team offers it")
@@ -237,6 +239,19 @@ struct UISnapshots {
                "a team pending deletion says Team can't be bought, not to choose a plan")
         expect(teamDrive(teamEnded, unpaid: false, role: "member").notice?.text.contains("Ask the workspace owner to choose a plan") == true,
                "a member of the ended team is still sent to the owner")
+        // The service sends a reason for every billing read-only state (`cancelled` is its fallback): where Team isn't sold,
+        // the reason still names why, and never says "choose a plan" with no button to do it.
+        for (reason, why) in [(ParaAirCloudBilling.ReadOnlyReason.cancelled, "Your team’s plan was cancelled"),
+                              (.paymentFailed, "Your last payment didn’t go through and the grace period ended"),
+                              (.firstChargeDeclined, "Your first payment didn’t go through")] {
+            var reasoned = teamEnded
+            reasoned.readOnlyReason = reason
+            let shown = teamDrive(reasoned, unpaid: false, choice: false)
+            expect(shown.notice?.text == "\(why), so this workspace is read-only until November 4, 2026 at 00:00 UTC. "
+                   + CloudBillingPresentation.teamPlanNotSold + " Copy the files you need out of the drive by then, or they’re deleted."
+                   && shown.controls == [CloudBillingPresentation.managePlan],
+                   "a read-only team with reason \(reason.rawValue) says Team can't be bought: \(shown.notice?.text ?? "nil")")
+        }
         var teamEndedSold = teamEnded
         teamEndedSold.checkoutAvailable = true
         expect(teamDrive(teamEndedSold, unpaid: false).notice?.text.contains("Choose a plan by then") == true
@@ -398,6 +413,16 @@ struct UISnapshots {
         trial.uploadActivity = nil
         trial.cloudUsage = CloudUsage(workspace: fixtureMe(stored: 18_000_000_000, billing: billingTrial).workspaces.first, state: .loaded)
         var refusedByPlan = readOnly
+        // A payment dispute: billing reads active, the workspace is read-only (audit PAY-4).
+        var dispute = cloudReady
+        dispute.uploadActivity = nil
+        dispute.cloudUsage = CloudUsage(workspace: fixtureMe(stored: 212_000_000_000, billing: billingDispute, status: "read_only").workspaces.first,
+                                        state: .loaded)
+        // The owner of a new personal workspace while plans can't be bought (audit AB-4).
+        var nothingToBuy = cloudReady
+        nothingToBuy.uploadActivity = nil
+        nothingToBuy.cloudUsage = CloudUsage(workspace: fixtureMe(stored: 0, retained: 0, transfer: 0, billing: billingNothingToBuy, unpaid: true)
+                                                .workspaces.first, state: .loaded, planChoiceAvailable: false)
         refusedByPlan.uploadActivity = UploadActivity(blockedElsewhere: 1, decisions: [
             PendingDecision(path: "/Edits/cut-04.mov", kind: .refused(cloud: true), size: 2_100_000_000, modified: fixtureNow)])
 
@@ -460,7 +485,8 @@ struct UISnapshots {
                 ("31-drives-switch-off", switchOffSeveral), ("32-drives-cloud-read-only", readOnlyListed),
                 ("36-couldnt-connect", couldntConnect), ("37-allow-login-items", allowLoginItems),
                 ("38-cloud-update-required", updateRequired), ("39-drives-update-required", updateRequiredListed),
-                ("40-cloud-update-required-off", updateRequiredOff), ("41-cloud-start-trial", startTrial)]
+                ("40-cloud-update-required-off", updateRequiredOff), ("41-cloud-start-trial", startTrial),
+                ("42-cloud-dispute", dispute), ("43-cloud-plans-unavailable", nothingToBuy)]
     }()
 
     /// Drives of other state folders (folders of their own under Cloud Drives, and an older one kept for login).
@@ -579,6 +605,21 @@ struct UISnapshots {
     static let billingMemberPastDue = ParaAirCloudBilling(provider: .stripe, status: .pastDue, plan: .team, interval: .month, seats: 3,
                                                           currentPeriodEnd: day("2026-11-12"), graceEndsAt: day("2026-10-26"),
                                                           readOnlyAt: day("2026-10-26"), deletionAt: day("2026-11-25"))
+    /// The ended Stripe plan with the reason the service gives (`readOnlyReason`, added 2026-12-15; audit PAY-4, AB-5).
+    static func billingReadOnly(_ reason: ParaAirCloudBilling.ReadOnlyReason?) -> ParaAirCloudBilling {
+        var billing = billingReadOnly
+        billing.provider = .stripe; billing.readOnlyReason = reason
+        return billing
+    }
+    /// An open dispute: the plan still reads active while the workspace itself is read-only (audit PAY-4).
+    static let billingDispute = ParaAirCloudBilling(provider: .stripe, status: .active, plan: .personal, interval: .month, seats: 1,
+                                                    currentPeriodEnd: day("2026-11-12"), portalAvailable: true, readOnlyReason: .dispute)
+    /// Past due, and the owner cancelled during the retries; the processor hasn't ended the subscription yet (audit AB-3).
+    static let billingPastDueCancelled = ParaAirCloudBilling(provider: .stripe, status: .pastDue, plan: .personal, interval: .month, seats: 1,
+                                                             currentPeriodEnd: day("2026-11-12"), cancelAtPeriodEnd: true, graceEndsAt: day("2026-10-26"),
+                                                             readOnlyAt: day("2026-10-26"), deletionAt: day("2026-11-25"), portalAvailable: true)
+    /// A new sign-up's personal workspace while plans can't be bought (billing off or not set up; audit AB-4).
+    static let billingNothingToBuy = ParaAirCloudBilling(provider: .stripe, status: .none)
 
     static let fixtureDrives = [
         ParaAirCloudDrive(id: "3f0c2a7e-6b1d-4e0a-9c2f-1d2e3f4a5b6c", workspaceId: fixtureWorkspaceID, name: "ParaAir Cloud",
@@ -1083,9 +1124,11 @@ struct UISnapshots {
         expect(CloudAccountDeletionText.confirms(" MAYA@example.com ", email: fixtureEmail)
                && !CloudAccountDeletionText.confirms("maya@example.co", email: fixtureEmail), "the typed address must match, in any case")
         let blocked = fixtureDeletion(blockers: [.init(workspaceId: "ws_01J9ZX5Q4WJ3M8K2V7N6R1T0YD", reason: "sole_owner"),
-                                                 .init(workspaceId: fixtureWorkspaceID, reason: "subscription_active")])
+                                                 .init(workspaceId: fixtureWorkspaceID, reason: "subscription_active"),
+                                                 .init(workspaceId: fixtureWorkspaceID, reason: "payment_pending")])
         expect(CloudAccountDeletionText.blocker(blocked.blockers[0], in: blocked).hasPrefix("You’re the only owner of Studio")
-               && CloudAccountDeletionText.blocker(blocked.blockers[1], in: blocked).hasPrefix("Personal has a plan that renews"),
+               && CloudAccountDeletionText.blocker(blocked.blockers[1], in: blocked).hasPrefix("Personal has a plan that renews")
+               && CloudAccountDeletionText.blocker(blocked.blockers[2], in: blocked).hasPrefix("A payment for Personal’s plan is still going through"),
                "each blocker names its workspace and what to do")
 
         // A service without account deletion offers nothing.
@@ -1313,6 +1356,18 @@ struct UISnapshots {
             ("unpaid", fixtureMe(stored: 0, retained: 0, transfer: 0, billing: billingUnpaid, unpaid: true)),
             ("trial", fixtureMe(stored: 18_000_000_000, billing: billingTrial)),
             ("trial-cancelled", fixtureMe(stored: 18_000_000_000, billing: billingTrialCancelled)),
+            // One per `readOnlyReason` (audit PAY-4, AB-3, AB-4, AB-5), plus one this app doesn't know.
+            ("read-only-first-charge-declined", fixtureMe(stored: 640_000_000_000, billing: billingReadOnly(.firstChargeDeclined), status: "read_only")),
+            ("read-only-payment-failed", fixtureMe(stored: 640_000_000_000, billing: billingReadOnly(.paymentFailed), status: "read_only")),
+            ("read-only-cancelled", fixtureMe(stored: 640_000_000_000, billing: billingReadOnly(.cancelled), status: "read_only")),
+            ("read-only-dispute", fixtureMe(stored: 640_000_000_000, billing: billingReadOnly(.dispute), status: "read_only")),
+            ("read-only-account-deletion", fixtureMe(stored: 640_000_000_000, billing: billingReadOnly(.accountDeletion), status: "suspended")),
+            ("read-only-unknown-reason", fixtureMe(stored: 640_000_000_000, billing: billingReadOnly(.init(rawValue: "under_review")), status: "read_only")),
+            ("active-dispute", fixtureMe(stored: 212_000_000_000, billing: billingDispute, status: "read_only")),
+            ("active-dispute-member", fixtureMe(stored: 212_000_000_000, billing: {
+                var member = billingDispute; member.portalAvailable = false; return member }(), kind: "team", role: "member", seats: 3, status: "read_only")),
+            ("past-due-cancelled", fixtureMe(stored: 212_000_000_000, billing: billingPastDueCancelled)),
+            ("plans-unavailable", fixtureMe(stored: 0, retained: 0, transfer: 0, billing: billingNothingToBuy, unpaid: true)),
         ]
         for (name, me) in storage {
             let cloud = try model("storage-\(name)", SummaryBox(me), recorder: BillingRecorder())
@@ -1322,6 +1377,15 @@ struct UISnapshots {
                            to: output.appendingPathComponent("storage-billing-\(name)-\(suffix(appearance)).png"))
             }
         }
+
+        // Contact Support… for an open dispute writes to Parafield support (audit PAY-4).
+        let supportRecorder = BillingRecorder()
+        let disputed = try model("dispute-support", SummaryBox(fixtureMe(stored: 1, billing: billingDispute, status: "read_only")), recorder: supportRecorder)
+        expect(disputed.billing.controls.first?.action == .contactSupport, "an open dispute offers Contact Support… first")
+        disputed.perform(.contactSupport)
+        expect(supportRecorder.opened == [CloudAccountModel.billingSupportEmail]
+               && CloudAccountModel.billingSupportEmail.absoluteString.hasPrefix("mailto:support@parafield.ai?subject="),
+               "Contact Support… opens an email to Parafield support")
 
         // Choosing a plan: Personal and Team are both on sale; Personal is bought with Paddle (the issuer payment page).
         let summary = SummaryBox(fixtureMe(stored: 212_000_000_000, billing: billingBeta, extra: [fixtureTeam(billing: billingBeta)]))
@@ -1915,9 +1979,102 @@ struct UISnapshots {
         crowded.seats = 1001
         expect(make(crowded, kind: "team", seats: 1001).summary == "Team, 1001 seats, billed monthly", "more than 1000 seats still show")
 
+        // Audit 2026-12-15: why a workspace is read-only (`readOnlyReason`), and the one action that helps.
+        func readOnlyMe(_ reason: ParaAirCloudBilling.ReadOnlyReason?, role: String = "owner", billing: ParaAirCloudBilling? = nil) -> CloudBillingPresentation {
+            CloudBillingPresentation.make(fixtureMe(stored: 1, billing: billing ?? billingReadOnly(reason), role: role, status: "read_only").workspaces.first,
+                                          state: .loaded, planChoiceAvailable: false)
+        }
+        let choose = CloudBillingPresentation.Control(action: .choosePlan, title: "Choose a Plan…", prominent: true)
+        let support = CloudBillingPresentation.Control(action: .contactSupport, title: "Contact Support…", prominent: true)
+        let declined = readOnlyMe(.firstChargeDeclined)
+        expect(declined.notice == .init(id: "billing", text: "Your first payment didn’t go through, so this workspace is read-only until November 4, 2026 at 00:00 UTC. "
+                                         + "Choose a plan again by then, or the files are deleted. A new plan is charged right away, with no free trial.", tone: .problem)
+               && declined.controls == [choose, CloudBillingPresentation.managePlan], "a declined first charge says so and offers a plan again, charged at once (AB-5)")
+        let failed = readOnlyMe(.paymentFailed)
+        expect(failed.notice?.text == "Your last payment didn’t go through and the grace period ended, so this workspace is read-only until November 4, 2026 "
+               + "at 00:00 UTC. Choose a plan by then, or the files are deleted." && failed.controls == [choose, CloudBillingPresentation.managePlan],
+               "a failed renewal past its grace says so; a new plan, not a new card, brings it back")
+        let ownerCancelled = readOnlyMe(.cancelled)
+        expect(ownerCancelled.notice?.text == "Your plan was cancelled, so this workspace is read-only until November 4, 2026 at 00:00 UTC. "
+               + "Choose a plan by then, or the files are deleted." && ownerCancelled.controls == [choose, CloudBillingPresentation.managePlan], "a cancelled plan says it was cancelled")
+        let disputed = readOnlyMe(.dispute)
+        expect(disputed.notice?.text == "A payment for this workspace is disputed, so it’s read-only while the dispute is reviewed. Contact support to resolve it; "
+               + "a new plan won’t lift it. Files are kept while it’s reviewed."
+               && disputed.controls == [support, CloudBillingPresentation.managePlan] && disputed.notice?.tone == .problem,
+               "a dispute sends the owner to support and sells no plan that wouldn't lift it (PAY-4)")
+        // The service holds the purge while a dispute is open (purge_hold "review"), so no deletion date applies.
+        expect(disputed.date == nil && !(disputed.notice?.text.contains("deleted") ?? true)
+               && readOnlyMe(.dispute, role: "member").date == nil && !(readOnlyMe(.dispute, role: "member").notice?.text.contains("deleted") ?? true),
+               "a disputed workspace shows no deletion deadline that doesn't apply")
+        let deleting = readOnlyMe(.accountDeletion)
+        expect(deleting.notice?.text == "This workspace was closed because your ParaAir Cloud account was deleted." && deleting.controls.isEmpty
+               && deleting.date == nil,
+               "a workspace closed by account deletion says so and offers nothing that can't help")
+        let closed = CloudBillingPresentation.make(fixtureMe(stored: 1, billing: ParaAirCloudBilling(provider: .stripe, status: .none, readOnlyReason: .accountDeletion),
+                                                             kind: "team", role: "member", status: "suspended").workspaces.first,
+                                                   state: .loaded, planChoiceAvailable: false)
+        expect(closed.notice?.text == "This workspace was closed because its owner’s ParaAir Cloud account was deleted." && closed.controls.isEmpty,
+               "a member sees why the owner's deletion closed the workspace, whatever its status")
+        expect(readOnlyMe(.init(rawValue: "under_review")).notice == readOnlyMe(nil).notice && readOnlyMe(nil).notice?.text.hasPrefix("Your plan ended") == true,
+               "an unknown reason reads like no reason: the generic read-only wording")
+        expect(readOnlyMe(.firstChargeDeclined, role: "member").notice?.text == "This workspace’s first payment didn’t go through, so it’s read-only until "
+               + "November 4, 2026 at 00:00 UTC. Ask the workspace owner to choose a plan by then, or the files are deleted.", "a member is sent to the owner")
+        expect(!readOnlyMe(.dispute, role: "member").controls.contains { $0.action == .contactSupport || $0.action == .choosePlan },
+               "a member isn't sent to support or sold a plan for the owner's disputed payment")
+        // A dispute while billing still reads active: the notice says why, instead of only "Renews" (PAY-4).
+        let activeDispute = readOnlyMe(.dispute, billing: billingDispute)
+        expect(activeDispute.notice == .init(id: "billing", text: CloudBillingPresentation.disputeText(owner: true), tone: .problem)
+               && activeDispute.controls == [support, CloudBillingPresentation.managePlan] && activeDispute.planNote == nil,
+               "an open dispute on an active plan is explained, with Contact Support… first")
+        var activeNoReason = billingActive
+        activeNoReason.provider = .stripe
+        let readOnlyActive = readOnlyMe(nil, billing: activeNoReason)
+        expect(readOnlyActive.notice?.tone == .problem && readOnlyActive.controls.first == support,
+               "a read-only workspace whose plan reads active is never silent, even from a service without the reason")
+        expect(make(billingDispute).notice == nil, "the reason alone doesn't make a writable workspace read-only")
+        // Past due with a cancellation scheduled: never "update your payment method to keep your plan" (AB-3).
+        let pastDueCancelled = make(billingPastDueCancelled)
+        expect(pastDueCancelled.notice?.text == "Your plan is cancelled, so there’s no need to update your payment method. "
+               + "Everything keeps working until October 26, 2026 at 00:00 UTC. After that this workspace is read-only."
+               + " To keep it, resume the plan in Manage Plan."
+               && pastDueCancelled.controls == [CloudBillingPresentation.managePlan],
+               "past due with a cancellation offers no payment update, but Manage Plan… still resumes it")
+        var pastDueCancelledNoPortal = billingPastDueCancelled
+        pastDueCancelledNoPortal.portalAvailable = false
+        expect(make(pastDueCancelledNoPortal).controls.isEmpty && make(pastDueCancelledNoPortal).notice?.text.contains("Manage Plan") == false,
+               "without the portal, no Manage Plan… and no line pointing at it")
+        expect(make(billingPastDueCancelled, role: "member").notice?.text.contains("Manage Plan") == false,
+               "a member isn't told to resume the owner's plan")
+        var pastDueCancelledEnded = billingPastDueCancelled
+        pastDueCancelledEnded.checkoutAvailable = true
+        expect(make(pastDueCancelledEnded).notice?.text == "Your plan is cancelled. Everything keeps working until October 26, 2026 at 00:00 UTC. "
+               + "To keep full access after that, choose a plan." && make(pastDueCancelledEnded).controls == [choose],
+               "after the processor ends a cancelled plan, the app says it was cancelled and offers a new one")
+        // The owner of an unpaid workspace when nothing can be bought: never "ask the workspace owner" (AB-4).
+        let nothingToBuy = CloudBillingPresentation.make(fixtureMe(stored: 0, retained: 0, transfer: 0, billing: billingNothingToBuy, unpaid: true)
+                                                            .workspaces.first, state: .loaded, planChoiceAvailable: false)
+        expect(nothingToBuy.notice?.text == "Plans can’t be bought right now, so this workspace has no storage yet. Try again later."
+               && nothingToBuy.noStorageDetail == nothingToBuy.notice?.text && nothingToBuy.controls.isEmpty,
+               "an owner with nothing to buy is told plans can't be bought right now")
+        let nothingHome = HomePresentation.make(Dictionary(uniqueKeysWithValues: homeScenarios)["43-cloud-plans-unavailable"]!)
+        expect(nothingHome.status.detail == nothingToBuy.notice?.text && !nothingHome.status.detail.contains("Ask the workspace owner"),
+               "the home window doesn't send the owner to themselves: \(nothingHome.status.detail)")
+        // Manage Plan is described honestly: it can't switch plans (PAY-6, AB-6).
+        expect(active.planNote == "Manage Plan updates your payment method, cancels or resumes the plan, and shows invoices. "
+               + "To switch to another plan or billing period, cancel this plan in Manage Plan, then choose a new one when it ends."
+               && inTrial.planNote == active.planNote && cancelled.planNote == nil && pastDue.planNote == nil,
+               "a paid plan says what Manage Plan does and how to switch")
+        expect(make(billingActive, role: "member").planNote == nil, "the plan note is for the owner who can open Manage Plan")
+        // Clicking Deny in the browser is a cancelled sign-in, not an invite problem (OAUTH-3).
+        expect(CloudAccountModel.message(OAuthError.authorizationDenied) == "Sign-in was cancelled in the browser. Sign in again when you’re ready.",
+               "Deny reads as a cancelled sign-in")
+
         // Copy: no em dashes anywhere in billing text.
         var copy: [String] = []
-        for presentation in [beta, active, cancelled, pastDue, member, readOnly, pending, make(billingDeleting), make(billingDeleted)] {
+        for presentation in [beta, active, cancelled, pastDue, member, readOnly, pending, make(billingDeleting), make(billingDeleted),
+                             declined, failed, ownerCancelled, disputed, deleting, closed, activeDispute, readOnlyActive, pastDueCancelled, nothingToBuy,
+                             readOnlyMe(.dispute, role: "member"), readOnlyMe(.accountDeletion, role: "member"), readOnlyMe(nil, role: "member", billing: activeNoReason)] {
+            copy += [presentation.planNote, presentation.noStorageDetail].compactMap { $0 }
             copy += [presentation.summary, presentation.date?.label, presentation.date?.value, presentation.notice?.text].compactMap { $0 }
             copy += presentation.controls.map(\.title)
         }
@@ -2290,7 +2447,8 @@ struct UISnapshots {
         expect(ready.notices.contains { $0.id == "upload-waiting" && $0.text == "2 files are waiting to upload." }, "waiting uploads are counted")
         let blocked = HomePresentation.make(scenarios["10-cloud-quota-blocked"]!)
         expect(blocked.notices.first { $0.id == "upload-quota" }?.text
-               == "Your ParaAir Cloud storage is full. 3 files will upload when space is available.", "quota-blocked uploads explain why")
+               == "Your ParaAir Cloud storage is full. 3 files will upload when space is available. Delete files to make room.",
+               "quota-blocked uploads explain why and what helps (audit AB-6)")
         expect(blocked.notices.first { $0.id == "upload-quota" }?.tone == .attention, "quota notice asks for attention")
 
         var mixed = scenarios["9-cloud-ready"]!
@@ -2343,7 +2501,7 @@ struct UISnapshots {
         expect(CloudUsagePresentation.make(nil, state: .loading).planLine == "Checking plan and usage…", "loading says checking")
 
         let copy = [loaded, none, throttled].flatMap { [$0.planLine, $0.usedLine, $0.retainedLine, $0.transferLine, $0.notice] }
-            .compactMap { $0 } + [CloudAccountModel.inviteOnly, UploadNotices.quota(2), UploadNotices.signIn(2),
+            .compactMap { $0 } + [CloudAccountModel.signInCancelled, UploadNotices.quota(2), UploadNotices.signIn(2),
                                   UploadNotices.conflicts(2), UploadNotices.waiting(2), UploadNotices.notUploaded(2)]
         expect(!copy.joined().contains("\u{2014}"), "cloud copy avoids em dashes")
         return failures
