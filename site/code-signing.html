@@ -4,21 +4,21 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>ParaAir Code Signing Policy · ParaAir</title>
-  <meta name="description" content="How ParaAir's Windows downloads are signed, who may approve a signature, and what the app sends where.">
+  <meta name="description" content="How ParaAir's Mac and Windows downloads are signed, how to check a download and who approves a release.">
   <meta name="color-scheme" content="light">
   <link rel="canonical" href="https://paraair.parafield.ai/code-signing">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="ParaAir">
   <meta property="og:url" content="https://paraair.parafield.ai/code-signing">
   <meta property="og:title" content="ParaAir Code Signing Policy">
-  <meta property="og:description" content="How ParaAir's Windows downloads are signed, who may approve a signature, and what the app sends where.">
+  <meta property="og:description" content="How ParaAir's Mac and Windows downloads are signed, how to check a download and who approves a release.">
   <meta property="og:image" content="https://paraair.parafield.ai/og-card.png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
   <meta property="og:image:alt" content="The ParaAir paper plane and the words: Cloud storage, as a Mac drive.">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="ParaAir Code Signing Policy">
-  <meta name="twitter:description" content="How ParaAir's Windows downloads are signed, who may approve a signature, and what the app sends where.">
+  <meta name="twitter:description" content="How ParaAir's Mac and Windows downloads are signed, how to check a download and who approves a release.">
   <meta name="twitter:image" content="https://paraair.parafield.ai/og-card.png">
   <meta name="twitter:image:alt" content="The ParaAir paper plane and the words: Cloud storage, as a Mac drive.">
   <link rel="icon" href="icon.svg" type="image/svg+xml">
@@ -45,36 +45,41 @@
   <main id="main" class="legal">
     <div class="legal-head">
       <h1>ParaAir Code Signing Policy</h1>
-      <p class="doc-meta">Effective December 2, 2026 · Parafield Inc. · <a href="/legal">All legal documents</a></p>
+      <p class="doc-meta">Effective December 15, 2026 · Parafield Inc. · <a href="/legal">All legal documents</a></p>
     </div>
     <div class="legal-body">
-      <nav class="toc" aria-label="Contents"><details><summary>Contents</summary><ol role="list"><li><a href="#1">1. Status</a></li><li><a href="#2">2. Who signs ParaAir for Windows</a></li><li><a href="#3">3. What is signed</a></li><li><a href="#4">4. Team roles</a></li><li><a href="#5">5. Privacy</a></li><li><a href="#6">6. Mac downloads</a></li><li><a href="#7">7. Contact</a></li></ol></details></nav>
+      <nav class="toc" aria-label="Contents"><details><summary>Contents</summary><ol role="list"><li><a href="#1">1. Status</a></li><li><a href="#2">2. Mac downloads</a></li><li><a href="#3">3. Windows downloads</a></li><li><a href="#4">4. Checking a download</a></li><li><a href="#5">5. How releases are built and approved</a></li><li><a href="#6">6. Privacy</a></li><li><a href="#7">7. Contact</a></li></ol></details></nav>
       <article class="doc">
         <h2 id="1"><a class="anchor" href="#1">1. Status</a></h2>
-        <p class="clause" id="1.1"><a class="anchor clause-number" href="#1.1">1.1</a> ParaAir is applying to SignPath Foundation's free code signing program for open source projects. Until that application is approved, ParaAir for Windows downloads are not signed, and Windows SmartScreen may warn when you run them. This page will say when signed releases begin.</p>
+        <p class="clause" id="1.1"><a class="anchor clause-number" href="#1.1">1.1</a> ParaAir for Mac is signed with an Apple Developer ID certificate, team ID <code>3LHSL95J9H</code>, and notarized by Apple. The certificate is held by a ParaAir maintainer in their own name, so the signature details that macOS shows name that person, not Parafield or ParaAir. The team ID is what to check (Section 4). ParaAir for Windows is not code signed, and Windows SmartScreen may warn when you run it.</p>
+        <p class="clause" id="1.2"><a class="anchor clause-number" href="#1.2">1.2</a> ParaAir applied to SignPath Foundation's free code signing program for open source projects. SignPath Foundation declined the application on December 2, 2026. ParaAir has no code signing arrangement for Windows at the moment. We may sign the Windows downloads in future, for example with a certificate from a paid signing service. This page will say from which release Windows downloads are signed.</p>
 
-        <h2 id="2"><a class="anchor" href="#2">2. Who signs ParaAir for Windows</a></h2>
-        <p class="clause" id="2.1"><a class="anchor clause-number" href="#2.1">2.1</a> Free code signing provided by <a href="https://about.signpath.io" rel="noopener">SignPath.io</a>, certificate by <a href="https://signpath.org" rel="noopener">SignPath Foundation</a>.</p>
-        <p class="clause" id="2.2"><a class="anchor clause-number" href="#2.2">2.2</a> Windows shows SignPath Foundation as the publisher of signed ParaAir files. SignPath signs only files that GitHub Actions built from the public source code at <a href="https://github.com/parafieldai/ParaAir">github.com/parafieldai/ParaAir</a>, and every release is approved by hand before it is signed.</p>
+        <h2 id="2"><a class="anchor" href="#2">2. Mac downloads</a></h2>
+        <p class="clause" id="2.1"><a class="anchor clause-number" href="#2.1">2.1</a> The disk image, <code>ParaAir-&lt;version&gt;.dmg</code>, and the update archive, <code>ParaAir-&lt;version&gt;.zip</code>, hold the same app. The app, its file system extension, the <code>paraair</code> command-line tool and the update framework inside it are signed with the same Developer ID certificate, team ID <code>3LHSL95J9H</code>. The app and the disk image are notarized by Apple, with the notarization ticket stapled to them.</p>
+        <p class="clause" id="2.2"><a class="anchor clause-number" href="#2.2">2.2</a> When you first open the app, macOS Gatekeeper checks its signature and notarization and blocks it if either is missing or broken. ParaAir updates itself with Sparkle, which installs an update only if it carries ParaAir's update signature.</p>
 
-        <h2 id="3"><a class="anchor" href="#3">3. What is signed</a></h2>
-        <p class="clause" id="3.1"><a class="anchor clause-number" href="#3.1">3.1</a> The ParaAir programs, <code>ParaAir.exe</code>, <code>paraair-cli.exe</code> and <code>paraair-winfsp.exe</code>, both inside the installer and in the portable ZIP, and the installer itself, <code>ParaAir-&lt;version&gt;-windows-x64.msi</code>.</p>
-        <p class="clause" id="3.2"><a class="anchor clause-number" href="#3.2">3.2</a> The installer and the ZIP also contain open source libraries that ParaAir did not write, such as the Swift runtime. They are included as their projects publish them and are not signed with ParaAir's certificate. WinFsp, which ParaAir needs, is a separate download signed by its own author.</p>
+        <h2 id="3"><a class="anchor" href="#3">3. Windows downloads</a></h2>
+        <p class="clause" id="3.1"><a class="anchor clause-number" href="#3.1">3.1</a> The Windows downloads are the installer, <code>ParaAir-&lt;version&gt;-windows-x64.msi</code>, and a portable ZIP, <code>ParaAir-&lt;version&gt;-windows-x64.zip</code>. Both contain <code>ParaAir.exe</code>, <code>paraair-cli.exe</code> and <code>paraair-winfsp.exe</code>, plus open source libraries that ParaAir did not write, such as the Swift runtime. None of these files is signed by ParaAir. WinFsp, which ParaAir needs, is a separate download signed by its own author.</p>
+        <p class="clause" id="3.2"><a class="anchor clause-number" href="#3.2">3.2</a> Because the files are unsigned, SmartScreen shows “Unknown publisher”, the User Account Control prompt shows the publisher as unknown, and SmartScreen may say “Windows protected your PC”. For the ParaAir alphas this is expected: check the file's SHA-256 (Section 4), then choose <strong>More info</strong> and <strong>Run anyway</strong>. The programs' file details list Parafield as the company, and Windows lists Parafield as the publisher of the installed app. That name is text inside the files, not a verified signature.</p>
+        <p class="clause" id="3.3"><a class="anchor clause-number" href="#3.3">3.3</a> Until this page says otherwise, a ParaAir installer or program for Windows that carries a digital signature, or that SmartScreen or User Account Control shows with a named publisher instead of an unknown one, did not come from ParaAir. Do not run it, and report it (Section 7). Whatever a file shows, compare its SHA-256 with the <code>.sha256</code> file on the release (Section 4).</p>
 
-        <h2 id="4"><a class="anchor" href="#4">4. Team roles</a></h2>
-        <p class="clause" id="4.1"><a class="anchor clause-number" href="#4.1">4.1</a> Committers and reviewers: the maintainers with write access to the <a href="https://github.com/parafieldai/ParaAir">parafieldai/ParaAir</a> repository. A change from anyone else is merged only after a maintainer reviews its pull request.</p>
-        <p class="clause" id="4.2"><a class="anchor clause-number" href="#4.2">4.2</a> Approvers: the owner of the repository, Parafield Inc., approves each signing request before a release is signed.</p>
-        <p class="clause" id="4.3"><a class="anchor clause-number" href="#4.3">4.3</a> Everyone in these roles uses multi-factor authentication for GitHub and SignPath.</p>
+        <h2 id="4"><a class="anchor" href="#4">4. Checking a download</a></h2>
+        <p class="clause" id="4.1"><a class="anchor clause-number" href="#4.1">4.1</a> Download ParaAir only from this website or from the <a href="https://github.com/parafieldai/ParaAir/releases">releases page on GitHub</a>. Each file on a release has a matching <code>.sha256</code> file that holds its SHA-256 checksum.</p>
+        <p class="clause" id="4.2"><a class="anchor clause-number" href="#4.2">4.2</a> On a Mac, run <code>shasum -a 256 ParaAir-&lt;version&gt;.dmg</code> in Terminal and compare the result with the <code>.sha256</code> file. After you install the app, <code>spctl --assess -v /Applications/ParaAir.app</code> should report <code>accepted</code> and <code>source=Notarized Developer ID</code>, and <code>codesign -dv --verbose=2 /Applications/ParaAir.app</code> should show <code>TeamIdentifier=3LHSL95J9H</code>.</p>
+        <p class="clause" id="4.3"><a class="anchor clause-number" href="#4.3">4.3</a> On Windows, run <code>Get-FileHash ParaAir-&lt;version&gt;-windows-x64.msi -Algorithm SHA256</code> in PowerShell and compare the result with the <code>.sha256</code> file.</p>
+        <p class="clause" id="4.4"><a class="anchor clause-number" href="#4.4">4.4</a> If the checksum does not match, delete the file and download it again. If it still does not match, do not run it, and report it (Section 7).</p>
 
-        <h2 id="5"><a class="anchor" href="#5">5. Privacy</a></h2>
-        <p class="clause" id="5.1"><a class="anchor clause-number" href="#5.1">5.1</a> ParaAir sends your files, their names and your sign-in only to the storage you choose: the ParaAir Cloud account you sign in to, or storage you connect yourself. It sends no usage statistics, crash reports or other information to anyone else.</p>
-        <p class="clause" id="5.2"><a class="anchor clause-number" href="#5.2">5.2</a> How Parafield handles data in ParaAir Cloud is described in the <a href="/privacy">Privacy Policy</a>.</p>
+        <h2 id="5"><a class="anchor" href="#5">5. How releases are built and approved</a></h2>
+        <p class="clause" id="5.1"><a class="anchor clause-number" href="#5.1">5.1</a> Since 0.1.0-alpha.21, releases are built by GitHub Actions on GitHub-hosted runners, from a tagged commit of the public source code at <a href="https://github.com/parafieldai/ParaAir">github.com/parafieldai/ParaAir</a>. The Mac downloads of the earlier alphas, 0.1.0-alpha.1 to 0.1.0-alpha.20, were built and signed by hand by the maintainer on their Mac. Only the repository's administrators can create release tags.</p>
+        <p class="clause" id="5.2"><a class="anchor clause-number" href="#5.2">5.2</a> The Mac build waits for the repository owner, Parafield Inc., to approve it before it can read the signing keys. It then builds, signs, notarizes and checks the app and puts the files in a draft release. The Windows build runs from the same tag on a GitHub-hosted Windows runner and adds its files to the same draft. A maintainer writes the release notes and publishes the release by hand. The update feed and this website's download links change only after a second approval and a pull request that a maintainer merges once its checks pass.</p>
+        <p class="clause" id="5.3"><a class="anchor clause-number" href="#5.3">5.3</a> Committers and reviewers are the maintainers with write access to the <a href="https://github.com/parafieldai/ParaAir">parafieldai/ParaAir</a> repository. A change from anyone else comes in as a pull request, which a maintainer merges once its checks pass. Everyone with write access uses multi-factor authentication for GitHub.</p>
 
-        <h2 id="6"><a class="anchor" href="#6">6. Mac downloads</a></h2>
-        <p class="clause" id="6.1"><a class="anchor clause-number" href="#6.1">6.1</a> ParaAir for Mac is signed with Parafield's Apple Developer ID and notarized by Apple. This policy covers the Windows downloads.</p>
+        <h2 id="6"><a class="anchor" href="#6">6. Privacy</a></h2>
+        <p class="clause" id="6.1"><a class="anchor clause-number" href="#6.1">6.1</a> ParaAir sends your files, their names and your sign-in only to the storage you choose: the ParaAir Cloud account you sign in to, or storage you connect yourself. It sends no usage statistics, crash reports or other information to anyone else.</p>
+        <p class="clause" id="6.2"><a class="anchor clause-number" href="#6.2">6.2</a> How Parafield handles data in ParaAir Cloud is described in the <a href="/privacy">Privacy Policy</a>.</p>
 
         <h2 id="7"><a class="anchor" href="#7">7. Contact</a></h2>
-        <p class="clause" id="7.1"><a class="anchor clause-number" href="#7.1">7.1</a> To report a problem with a signed file, or a file that claims to be ParaAir but isn't, report it privately through <a href="https://github.com/parafieldai/ParaAir/security/advisories/new">a GitHub security advisory</a>, as described in the <a href="https://github.com/parafieldai/ParaAir/security/policy">security policy</a>. Other questions go to <a href="mailto:contact@parafield.ai">contact@parafield.ai</a>.</p>
+        <p class="clause" id="7.1"><a class="anchor clause-number" href="#7.1">7.1</a> To report a problem with a download, or a file that claims to be ParaAir but isn't, report it privately through <a href="https://github.com/parafieldai/ParaAir/security/advisories/new">a GitHub security advisory</a>, as described in the <a href="https://github.com/parafieldai/ParaAir/security/policy">security policy</a>. Other questions go to <a href="mailto:contact@parafield.ai">contact@parafield.ai</a>.</p>
       </article>
     </div>
   </main>

@@ -5,7 +5,11 @@
 #
 #   scripts/make-dmg.sh ParaAir.app "ParaAir 0.1.0 alpha 2" out/ParaAir-0.1.0-alpha.2.dmg [SIGNING_IDENTITY]
 #
-# DMGBUILD may point at a dmgbuild executable (default: dmgbuild on PATH; pip install dmgbuild==1.6.7).
+# DMGBUILD may point at a dmgbuild executable (default: dmgbuild on PATH). Install the hash-locked
+# version the release workflow uses into a virtual environment, then pass its dmgbuild:
+#   python3 -m venv .build/dmgbuild
+#   .build/dmgbuild/bin/python3 -m pip install --require-hashes --only-binary=:all: -r scripts/requirements-dmgbuild.txt
+#   DMGBUILD=.build/dmgbuild/bin/dmgbuild scripts/make-dmg.sh ...
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 app="${1:?usage: make-dmg.sh APP VOLUME_NAME OUT.dmg [SIGNING_IDENTITY]}"
@@ -14,7 +18,13 @@ out="${3:?output .dmg}"
 identity="${4:-}"
 dmgbuild="${DMGBUILD:-dmgbuild}"
 [[ -d "$app" && "$app" == *.app ]] || { echo "Not an app bundle: $app" >&2; exit 1; }
-command -v "$dmgbuild" >/dev/null || { echo "dmgbuild is required (pip install dmgbuild==1.6.7)." >&2; exit 1; }
+command -v "$dmgbuild" >/dev/null || {
+  echo "dmgbuild is required. Install it in a virtual environment from the hash-locked file, then set DMGBUILD:" >&2
+  echo "  python3 -m venv .build/dmgbuild" >&2
+  echo "  .build/dmgbuild/bin/python3 -m pip install --require-hashes --only-binary=:all: -r scripts/requirements-dmgbuild.txt" >&2
+  echo "  DMGBUILD=.build/dmgbuild/bin/dmgbuild $0 ..." >&2
+  exit 1
+}
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 swift "$root/scripts/dmg-background.swift" "$work/background.png" 1

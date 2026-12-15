@@ -6,9 +6,55 @@ import os
 import WinSDK
 #endif
 
+/// A log line whose interpolated values are private unless marked public.
+///
+/// Literal text in the message is always public. `\(value)` is private: the unified log and the Windows debug output
+/// show `<private>` in its place. `\(public: value)` is for fixed labels, error numbers, status codes and timings that
+/// can never carry a token, key, path or account detail. A plain `String` variable cannot be passed as a message, so
+/// a caller cannot log runtime text publicly by accident.
+struct PlatformLogMessage: ExpressibleByStringInterpolation, Sendable {
+    struct StringInterpolation: StringInterpolationProtocol {
+        fileprivate var redacted = ""
+        fileprivate var privateValues: [String] = []
+
+        init(literalCapacity: Int, interpolationCount: Int) {
+            redacted.reserveCapacity(literalCapacity)
+        }
+
+        mutating func appendLiteral(_ literal: String) {
+            redacted += literal
+        }
+
+        mutating func appendInterpolation<T>(public value: T) {
+            redacted += String(describing: value)
+        }
+
+        mutating func appendInterpolation<T>(_ value: T) {
+            redacted += "<private>"
+            privateValues.append(String(describing: value))
+        }
+    }
+
+    /// The message with every private value replaced by `<private>`. Safe to write anywhere.
+    let redacted: String
+    /// The private values in order, for the unified log's private field only.
+    let privateValues: [String]
+
+    init(stringLiteral value: String) {
+        redacted = value
+        privateValues = []
+    }
+
+    init(stringInterpolation: StringInterpolation) {
+        redacted = stringInterpolation.redacted
+        privateValues = stringInterpolation.privateValues
+    }
+}
+
 /// Thin cross-platform wrapper over Apple's `os.Logger` and `os.OSSignposter`.
 /// On macOS it delegates directly to unified logging; on Windows and Linux it writes
-/// concise diagnostics without pulling in Apple frameworks.
+/// concise diagnostics without pulling in Apple frameworks. Interpolated values are private by default; see
+/// `PlatformLogMessage`.
 struct PlatformLogger: Sendable {
     #if canImport(os)
     private let inner: Logger
@@ -26,9 +72,13 @@ struct PlatformLogger: Sendable {
         #endif
     }
 
-    func debug(_ message: String) {
+    func debug(_ message: PlatformLogMessage) {
         #if canImport(os)
-        inner.debug("\(message, privacy: .public)")
+        if message.privateValues.isEmpty {
+            inner.debug("\(message.redacted, privacy: .public)")
+        } else {
+            inner.debug("\(message.redacted, privacy: .public) \(message.privateValues.joined(separator: " | "), privacy: .private)")
+        }
         #else
         #if DEBUG
         emit("DEBUG", message)
@@ -36,25 +86,34 @@ struct PlatformLogger: Sendable {
         #endif
     }
 
-    func notice(_ message: String) {
+    func notice(_ message: PlatformLogMessage) {
         #if canImport(os)
-        inner.notice("\(message, privacy: .public)")
+        if message.privateValues.isEmpty {
+            inner.notice("\(message.redacted, privacy: .public)")
+        } else {
+            inner.notice("\(message.redacted, privacy: .public) \(message.privateValues.joined(separator: " | "), privacy: .private)")
+        }
         #else
         emit("NOTICE", message)
         #endif
     }
 
-    func error(_ message: String) {
+    func error(_ message: PlatformLogMessage) {
         #if canImport(os)
-        inner.error("\(message, privacy: .public)")
+        if message.privateValues.isEmpty {
+            inner.error("\(message.redacted, privacy: .public)")
+        } else {
+            inner.error("\(message.redacted, privacy: .public) \(message.privateValues.joined(separator: " | "), privacy: .private)")
+        }
         #else
         emit("ERROR", message)
         #endif
     }
 
     #if !canImport(os)
-    private func emit(_ level: String, _ message: String) {
-        let line = "[\(subsystem)/\(category)] \(level): \(message)\n"
+    /// Debug output and stderr are readable by other software on the machine, so only the redacted text goes there.
+    private func emit(_ level: String, _ message: PlatformLogMessage) {
+        let line = "[\(subsystem)/\(category)] \(level): \(message.redacted)\n"
         #if os(Windows)
         let wide = Array(line.utf16) + [0]
         wide.withUnsafeBufferPointer { OutputDebugStringW($0.baseAddress) }

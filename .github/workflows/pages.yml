@@ -1,5 +1,6 @@
 # Landing page and update feed deploy (CD): site/ -> the Worker "paraair-site" (static assets) in Parafield's Cloudflare
 # account, at https://paraair.parafield.ai. Configuration: site.wrangler.jsonc. See docs/ci-cd.md, "Site".
+# site-worker/index.js runs before the assets: it redirects plain HTTP to https and sets the _headers security headers.
 #
 # Trigger: a push to main that touches site/ (or this deploy setup), or "Run workflow" on main.
 # The job waits for a required reviewer on the "production" environment.
@@ -16,8 +17,10 @@ on:
     paths:
       - "site/**"
       - "site.wrangler.jsonc"
+      - "site-worker/**"
       - "scripts/check-site.py"
       - "scripts/check-signup.mjs"
+      - "scripts/check-site-worker.mjs"
       - ".github/deploy-tools/**"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
@@ -50,6 +53,8 @@ jobs:
         with:
           node-version: "22"
           package-manager-cache: false
+      - name: site-worker redirects HTTP to https and keeps the _headers headers
+        run: node scripts/check-site-worker.mjs
       - name: Install the pinned Wrangler
         run: npm ci --prefix .github/deploy-tools --ignore-scripts --no-audit --no-fund
       - name: Deploy site/ to the paraair-site Worker (paraair.parafield.ai)

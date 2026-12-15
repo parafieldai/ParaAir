@@ -1,13 +1,29 @@
-# ParaAir Windows alpha/release build & GitHub Release publisher.
+# ParaAir Windows release: builds, tests and packages the Windows ZIP and MSI, then adds them to the
+# tag's GitHub Release. See docs/ci-cd.md, "Release".
 #
 # Triggers:
-# - Pushing a v* tag (attaches Windows ZIP + MSI + SHA-256 checksums to that tag's release)
-# - Manual "Run workflow" (workflow_dispatch) with a version such as 0.1.0-win-alpha.1 so
-#   Windows alpha builds can ship independently of macOS notarization.
+# - Pushing a v* tag (only admins may create v* tags: tag ruleset). release.yml runs on the same tag;
+#   whichever finishes first creates the DRAFT release and the other adds its files to that draft, so
+#   the Mac and Windows files meet in one release. Publishing the draft stays manual.
+# - "Run workflow" (workflow_dispatch):
+#   - from a tag (Use workflow from: Tags > vX.Y.Z): rebuilds that tag and adds the files to its
+#     release. "version" may stay empty; if set it must equal the tag's version. A release this
+#     workflow creates is always a draft; publishing it stays manual.
+#   - from a branch: a dry run. Builds, tests and packages "version"; the files become a workflow
+#     artifact and no release is touched.
+#
+# Jobs:
+# - build (contents: read, no secrets): build, test, package, write .sha256 files, upload the files as
+#   the workflow artifact paraair-windows-<version>.
+# - publish (tags only): waits for a required reviewer on the "release" environment, then gets
+#   contents: write, downloads the artifact, checks the .sha256 files, and creates the release or adds
+#   the files to the existing DRAFT. It never adds or replaces files on a published release.
 #
 # Security model:
-# - Uses only repository-allowed GitHub-owned actions pinned to full commit SHAs.
-# - No signing secrets required for unsigned alpha releases.
+# - Only repository-allowed GitHub-owned actions, pinned to full commit SHAs.
+# - The WinFsp MSI and the Swift installer are pinned to exact URLs and checked against SHA-256.
+# - Inputs and event values reach scripts only through env:, never interpolated into the script.
+# - No signing secrets: Windows builds are unsigned (docs/windows-code-signing.md).
 name: Windows Release
 
 on:
@@ -16,74 +32,108 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (without leading v, e.g. 0.1.0-alpha.14)"
-        required: true
-        default: "0.1.0-alpha.14"
-      draft:
-        description: "Publish as draft release (uncheck to publish immediately)"
-        type: boolean
+        description: "Version without the leading v (e.g. 0.1.0-alpha.22). From a tag: leave empty or give the tag's version. From a branch: required; dry run"
         required: false
-        default: false
+        default: ""
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: windows-release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  windows-release:
+  build:
     name: windows-x64-release
     runs-on: windows-latest
     timeout-minutes: 90
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      draft: ${{ steps.meta.outputs.draft }}
+      publish: ${{ steps.meta.outputs.publish }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
       - name: Resolve release tag and version
         id: meta
         shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          if ($env:GITHUB_REF -like "refs/tags/v*") {
-            $tag = $env:GITHUB_REF_NAME
-            $version = $tag.Substring(1)
-            $draft = "true"
-          } else {
-            $version = "${{ inputs.version }}".Trim()
-            if ($version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$') {
-              throw "Invalid version '$version'. Expected MAJOR.MINOR.PATCH[-PRERELEASE]."
+          $inputVersion = "$env:INPUT_VERSION".Trim()
+          if ($env:REF -like "refs/tags/v*") {
+            $version = "$env:REF_NAME".Substring(1)
+            if ($env:EVENT_NAME -eq "workflow_dispatch" -and $inputVersion -ne "" -and $inputVersion -cne $version) {
+              throw "Input version '$inputVersion' does not match tag '$env:REF_NAME'. Leave it empty or give '$version'."
             }
-            $tag = "v$version"
-            $draft = "${{ inputs.draft }}"
+            $publish = "true"
+          } elseif ($env:EVENT_NAME -eq "workflow_dispatch") {
+            if ($inputVersion -eq "") { throw "Give a version for a dry run from a branch." }
+            $version = $inputVersion
+            $publish = "false"
+          } else {
+            throw "Unexpected trigger $env:EVENT_NAME on $env:REF."
           }
+          if ($version -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$') {
+            throw "Invalid version '$version'. Expected MAJOR.MINOR.PATCH[-PRERELEASE]."
+          }
+          $tag = "v$version"
+          # Every release this workflow creates is a draft; publishing stays manual (release.yml does the same).
+          $draft = "true"
           $prerelease = if ($version -match '-') { "true" } else { "false" }
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           "prerelease=$prerelease" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           "draft=$draft" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          Write-Host "Building Windows release tag=$tag version=$version prerelease=$prerelease draft=$draft"
+          "publish=$publish" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          Write-Host "Building Windows release tag=$tag version=$version prerelease=$prerelease draft=$draft publish=$publish"
 
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # SHA-256 source: the "digest" of this asset in the GitHub API for winfsp/winfsp release v2.2,
+      # matched by downloading the file once (2026-12-15).
       - name: Install WinFsp 2.2 SDK (Core + Developer features)
         shell: pwsh
+        env:
+          WINFSP_URL: https://github.com/winfsp/winfsp/releases/download/v2.2/winfsp-2.2.26323.msi
+          WINFSP_SHA256: 36ce01f9eedbbe6842b7fb4bedc79d7d4f71983e8aceb6877b46a07b331c7e19
         run: |
-          $url = "https://github.com/winfsp/winfsp/releases/download/v2.2/winfsp-2.2.26323.msi"
           $msi = Join-Path $env:RUNNER_TEMP "winfsp.msi"
           $log = Join-Path $env:RUNNER_TEMP "winfsp-install.log"
-          Invoke-WebRequest -Uri $url -OutFile $msi -UseBasicParsing
+          Invoke-WebRequest -Uri $env:WINFSP_URL -OutFile $msi -UseBasicParsing
+          $hash = (Get-FileHash -Path $msi -Algorithm SHA256).Hash
+          if ($hash -ne $env:WINFSP_SHA256) {
+            throw "WinFsp MSI SHA-256 is $hash, expected $env:WINFSP_SHA256"
+          }
           $proc = Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /qn /norestart INSTALLLEVEL=1000 /l*v `"$log`"" -Wait -PassThru
           if ($proc.ExitCode -ne 0 -and $proc.ExitCode -ne 3010) {
             if (Test-Path $log) { Get-Content $log -Tail 80 | Out-Host }
             throw "WinFsp install failed with exit code $($proc.ExitCode)"
           }
 
+      # SHA-256 source: SWIFT_SHA256 for this exact URL in swiftlang/swift-docker
+      # 6.4/windows/LTSC2022/Dockerfile at commit 6c2d114fa4236b67fe50c858ae55d1a775f8224c
+      # ("Update Swift 6.4 Dockerfiles to 6.4.3"). swift.org publishes no .sha256 next to the installer.
       - name: Install Swift 6.4.3 toolchain for Windows
         shell: pwsh
+        env:
+          SWIFT_URL: https://download.swift.org/swift-6.4.3-release/windows10/swift-6.4.3-RELEASE/swift-6.4.3-RELEASE-windows10.exe
+          SWIFT_SHA256: a4f1369833f77de28dbac998c8debe1c1d6044410dc6380238ae61a0d7ce5f77
         run: |
-          $url = "https://download.swift.org/swift-6.4.3-release/windows10/swift-6.4.3-RELEASE/swift-6.4.3-RELEASE-windows10.exe"
           $installer = Join-Path $env:RUNNER_TEMP "swift-installer.exe"
-          Invoke-WebRequest -Uri $url -OutFile $installer -UseBasicParsing
+          Invoke-WebRequest -Uri $env:SWIFT_URL -OutFile $installer -UseBasicParsing
+          $hash = (Get-FileHash -Path $installer -Algorithm SHA256).Hash
+          if ($hash -ne $env:SWIFT_SHA256) {
+            throw "Swift installer SHA-256 is $hash, expected $env:SWIFT_SHA256"
+          }
           $proc = Start-Process -FilePath $installer -ArgumentList "/quiet" -Wait -PassThru
           if ($proc.ExitCode -ne 0 -and $proc.ExitCode -ne 3010) {
             throw "Swift installer failed with exit code $($proc.ExitCode)"
@@ -121,8 +171,10 @@ jobs:
 
       - name: Build and package self-contained Windows ZIP + MSI
         shell: pwsh
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
         run: |
-          pwsh -File scripts/windows/package.ps1 -Version "${{ steps.meta.outputs.version }}" -BuildMsi
+          pwsh -File scripts/windows/package.ps1 -Version $env:VERSION -BuildMsi
 
       - name: Upload release artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -132,50 +184,115 @@ jobs:
             .build-windows/dist/*.zip
             .build-windows/dist/*.msi
             .build-windows/dist/*.sha256
+          if-no-files-found: error
           retention-days: 30
 
-      - name: Publish Windows assets to GitHub Release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        shell: pwsh
-        run: |
-          $tag = "${{ steps.meta.outputs.tag }}"
-          $version = "${{ steps.meta.outputs.version }}"
-          $files = Get-ChildItem ".build-windows\dist\*" -Include *.zip,*.msi,*.sha256 | ForEach-Object { $_.FullName }
-          if ($files.Count -eq 0) { throw "No release assets built" }
+  publish:
+    name: publish
+    needs: build
+    if: needs.build.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: write # create the release or add files to its draft
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: paraair-windows-${{ needs.build.outputs.version }}
+          path: ${{ runner.temp }}/windows
 
-          & gh release view $tag --repo "${{ github.repository }}" 2>$null
-          if ($LASTEXITCODE -eq 0) {
-            Write-Host "Attaching Windows assets to existing release $tag"
-            & gh release upload $tag @files --repo "${{ github.repository }}" --clobber
-          } else {
-            $notesLines = @(
-              "ParaAir for Windows ($version, x64) — Native System Tray App & WinFsp Streaming Drive.",
-              "",
-              "### Quick start",
-              "1. Install **WinFsp 2.2** from https://github.com/winfsp/winfsp/releases/tag/v2.2 (``winfsp-2.2.26323.msi``, default options).",
-              "2. Download and run ``ParaAir-$version-windows-x64.msi`` (or extract ``ParaAir-$version-windows-x64.zip``).",
-              "3. Launch **ParaAir** from the Start Menu (or run ``ParaAir.exe``), sign in to ParaAir Cloud, pick your drive letter, and click **Connect Drive**.",
-              "4. Optional CLI usage in PowerShell:",
-              '   ```powershell',
-              "   paraair-winfsp sign-in",
-              "   paraair-winfsp mount --profile <profile-name> --mount-point P:",
-              '   ```',
-              "",
-              "### Alpha notes",
-              '- Unsigned build: Windows SmartScreen will show a warning on first run ("More info" -> "Run anyway").',
-              "- Uses WinFsp under its FLOSS exception (ParaAir is Apache-2.0; WinFsp Copyright (C) Bill Zissimopoulos, https://github.com/winfsp/winfsp)."
-            )
-            $notesFile = Join-Path $env:RUNNER_TEMP "release-notes.md"
-            Set-Content -Path $notesFile -Value ($notesLines -join "`n") -Encoding utf8
-            $args = @("release", "create", $tag) + $files + @(
-              "--repo", "${{ github.repository }}",
-              "--title", "ParaAir $tag (Windows)",
-              "--notes-file", $notesFile,
-              "--target", "${{ github.sha }}"
-            )
-            if ("${{ steps.meta.outputs.prerelease }}" -eq "true") { $args += "--prerelease" }
-            if ("${{ steps.meta.outputs.draft }}" -eq "true") { $args += "--draft" }
-            & gh @args
+      # The .sha256 files must work with shasum -a 256 -c, as on macOS. GNU sha256sum
+      # ignores a trailing CR, so it would pass a CRLF file that macOS rejects.
+      - name: Check the files and their checksums
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          cd "$RUNNER_TEMP/windows"
+          name="ParaAir-$VERSION-windows-x64"
+          for file in "$name.msi" "$name.msi.sha256" "$name.zip" "$name.zip.sha256"; do
+            if [[ ! -f "$file" ]]; then
+              echo "::error::The build artifact has no $file."
+              exit 1
+            fi
+          done
+          for file in "$name.msi.sha256" "$name.zip.sha256"; do
+            if grep -q $'\r' "$file" || [[ "$(head -c3 "$file" | od -An -tx1 | tr -d ' \n')" == "efbbbf" ]]; then
+              echo "::error::$file must use LF line endings and have no BOM."
+              exit 1
+            fi
+          done
+          shasum -a 256 -c "$name.msi.sha256" "$name.zip.sha256"
+
+      - name: Add the files to the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          REF_NAME: ${{ github.ref_name }}
+          TAG: ${{ needs.build.outputs.tag }}
+          VERSION: ${{ needs.build.outputs.version }}
+          PRERELEASE: ${{ needs.build.outputs.prerelease }}
+          DRAFT: ${{ needs.build.outputs.draft }}
+        run: |
+          if [[ "$TAG" != "$REF_NAME" ]]; then
+            echo "::error::Built tag $TAG differs from the workflow ref $REF_NAME."
+            exit 1
+          fi
+          dir="$RUNNER_TEMP/windows"
+          name="ParaAir-$VERSION-windows-x64"
+          files=("$dir/$name.msi" "$dir/$name.msi.sha256" "$dir/$name.zip" "$dir/$name.zip.sha256")
+
+          # Adds or replaces files only while the release is a draft.
+          upload_to_draft() {
+            local draft
+            draft="$(gh release view "$TAG" --json isDraft --jq .isDraft)"
+            if [[ "$draft" != true ]]; then
+              echo "::error::Release $TAG is already published; not adding or replacing its assets. Publish the draft only after this workflow has finished. The Windows files are in this run's workflow artifact."
+              exit 1
+            fi
+            echo "Adding the Windows files to the draft release $TAG"
+            gh release upload "$TAG" "${files[@]}" --clobber
           }
-          if ($LASTEXITCODE -ne 0) { throw "gh release publish failed" }
+
+          if gh release view "$TAG" --json isDraft > /dev/null 2>&1; then
+            upload_to_draft
+            exit 0
+          fi
+
+          # Same title as release.yml, and the same "Draft: write the notes" line that offer.yml refuses to put
+          # in the update window, so the guard works whichever workflow creates the release first. The line sits
+          # before the code block because release-notes-html.py stops reading at the first ``` line.
+          notes="$RUNNER_TEMP/release-notes.md"
+          sed "s/@VERSION@/$VERSION/g" > "$notes" <<'EOF'
+          ParaAir for Windows (@VERSION@, x64): system tray app and WinFsp streaming drive.
+
+          Draft: write the notes, then publish. The list under a "**New in ...**" line becomes the notes in the
+          app's update window. Publishing starts the Offer workflow, which opens the pull request that adds this
+          release to the update feed and the site.
+
+          ### Quick start
+          1. Install **WinFsp 2.2** from https://github.com/winfsp/winfsp/releases/tag/v2.2 (`winfsp-2.2.26323.msi`, default options).
+          2. Download and run `ParaAir-@VERSION@-windows-x64.msi` (or extract `ParaAir-@VERSION@-windows-x64.zip`).
+          3. Open **ParaAir** from the Start Menu (or run `ParaAir.exe`), sign in to ParaAir Cloud, pick your drive letter, and click **Connect Drive**.
+          4. Optional CLI usage in PowerShell:
+             ```powershell
+             paraair-winfsp sign-in
+             paraair-winfsp mount --profile <profile-name> --mount-point P:
+             ```
+
+          ### Alpha notes
+          - Unsigned build: Windows SmartScreen may warn on first run ("More info", then "Run anyway").
+          - Uses WinFsp under its FLOSS exception (ParaAir is Apache-2.0; WinFsp Copyright (C) Bill Zissimopoulos, https://github.com/winfsp/winfsp).
+          EOF
+          flags=(--verify-tag --title "ParaAir ${TAG#v}" --notes-file "$notes")
+          if [[ "$PRERELEASE" == true ]]; then flags+=(--prerelease); fi
+          if [[ "$DRAFT" == true ]]; then flags+=(--draft); fi
+          if ! gh release create "$TAG" "${flags[@]}" "${files[@]}"; then
+            # release.yml may have created the draft for the same tag in the meantime.
+            if gh release view "$TAG" --json isDraft > /dev/null 2>&1; then
+              upload_to_draft
+            else
+              echo "::error::Could not create release $TAG."
+              exit 1
+            fi
+          fi

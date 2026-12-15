@@ -129,10 +129,12 @@ Notes:
 "@
 Set-Content -Path (Join-Path $StageDir "README-WINDOWS.txt") -Value $QuickStart -Encoding utf8
 
+# Writes "<hash>  <name>" and a single LF, ASCII with no BOM, so `shasum -a 256 -c` on macOS and
+# Linux reads it. Set-Content would end the line with CRLF, and shasum then looks for "<name>\r".
 function Write-Sha256File([string]$FilePath) {
     $hash = (Get-FileHash -Path $FilePath -Algorithm SHA256).Hash.ToLowerInvariant()
     $name = Split-Path $FilePath -Leaf
-    Set-Content -Path "$FilePath.sha256" -Value "$hash  $name" -Encoding ascii
+    [System.IO.File]::WriteAllText("$FilePath.sha256", "$hash  $name`n", [System.Text.UTF8Encoding]::new($false))
 }
 
 $ZipPath = Join-Path $DistRoot "$StageName.zip"

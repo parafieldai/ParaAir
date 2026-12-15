@@ -112,7 +112,11 @@ public enum ParaAirCloudSignIn {
     private static func step<T>(_ name: StaticString, _ body: () throws -> T) throws -> T {
         do { return try body() }
         catch {
-            log.error("sign-in step \(name) failed errno \((error as? DriveError)?.code ?? -1): \((error as? DriveError)?.message ?? "\(type(of: error))")")
+            if let error = error as? DriveError {
+                log.error("sign-in step \(public: name) failed errno \(public: error.code): \(error.message)")
+            } else {
+                log.error("sign-in step \(public: name) failed errno -1: \(public: type(of: error))")
+            }
             throw error
         }
     }

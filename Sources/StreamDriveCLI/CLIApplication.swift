@@ -916,7 +916,12 @@ final class CLIApplication {
         let point = absolutePath(requested), root = stateRoot.resolvingSymlinksInPath().path
         guard !pathsOverlap(point, root) else { throw DriveError(EINVAL, "Mount point and application state directory must not overlap") }
         if let fixture = profile.localRoot, pathsOverlap(point, fixture) { throw DriveError(EINVAL, "Mount point and fixture root must not overlap") }
-        guard !MountController.mountedVolumes().contains(where: { $0.mountPoint == point }) else { throw DriveError(EBUSY, "The requested mount point already contains a mounted volume") }
+        // macOS lists mount points with symbolic links resolved (/private/tmp/x), while `point` may keep a shorter
+        // spelling (/tmp/x), so both sides are compared in canonical form.
+        let canonicalPoint = Self.canonicalLocalPath(point)
+        guard !system.mountedVolumes().contains(where: { Self.canonicalLocalPath($0.mountPoint) == canonicalPoint }) else {
+            throw DriveError(EBUSY, "The requested mount point already contains a mounted volume")
+        }
         var isDirectory: ObjCBool = false
         if FileManager.default.fileExists(atPath: point, isDirectory: &isDirectory) {
             guard isDirectory.boolValue, try FileManager.default.contentsOfDirectory(atPath: point).isEmpty else {
@@ -976,12 +981,40 @@ final class CLIApplication {
     }
 
     private func rejectStateInsideFixture(_ fixture: String, stateRoot: URL) throws {
-        let root = stateRoot.resolvingSymlinksInPath().path
+        let root = Self.canonicalLocalPath(stateRoot.path), fixture = Self.canonicalLocalPath(fixture)
         guard root != fixture, !root.hasPrefix(fixture + "/") else {
             throw CLIUsageError(message: "Fixture root cannot contain the application's state directory")
         }
     }
-    private func pathsOverlap(_ a: String, _ b: String) -> Bool { a == b || a.hasPrefix(b + "/") || b.hasPrefix(a + "/") }
+    /// Compares canonical paths, so two spellings of one place (through a symbolic link, or a path that does not exist
+    /// yet below one) still overlap.
+    private func pathsOverlap(_ a: String, _ b: String) -> Bool {
+        let a = Self.canonicalLocalPath(a), b = Self.canonicalLocalPath(b)
+        return a == b || a.hasPrefix(b + "/") || b.hasPrefix(a + "/")
+    }
+    /// The path with `~` expanded, `.` and `..` removed and every symbolic link resolved, including the links in the
+    /// part that exists when the last components do not exist yet. Foundation's `resolvingSymlinksInPath` leaves a
+    /// missing path untouched and turns `/private/tmp` into `/tmp`, so it cannot be used to compare two paths.
+    static func canonicalLocalPath(_ value: String) -> String {
+        let standardized = URL(fileURLWithPath: (value as NSString).expandingTildeInPath).standardizedFileURL
+        #if os(Windows)
+        return standardized.resolvingSymlinksInPath().path
+        #else
+        var existing = standardized, missing: [String] = []
+        while true {
+            if let resolved = realpath(existing.path, nil) {
+                defer { free(resolved) }
+                var result = URL(fileURLWithPath: String(cString: resolved))
+                for component in missing.reversed() { result.appendPathComponent(component) }
+                return result.path
+            }
+            let parent = existing.deletingLastPathComponent()
+            guard parent.path != existing.path else { return standardized.path }
+            missing.append(existing.lastPathComponent)
+            existing = parent
+        }
+        #endif
+    }
     private func absolutePath(_ value: String) -> String { URL(fileURLWithPath: (value as NSString).expandingTildeInPath).standardizedFileURL.resolvingSymlinksInPath().path }
     private func bytes(_ value: String?, default fallback: Int64) throws -> Int64 {
         guard let value else { return fallback }

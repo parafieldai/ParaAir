@@ -73,8 +73,30 @@ printf 'Finder mount/Quick Look and network performance require a signed enabled
 if [[ -n "$native" ]]; then
     [[ -f "$native" ]] || { printf 'Native library path does not exist.\n' >&2; exit 1; }
     native="$(cd "$(dirname "$native")" && pwd)/$(basename "$native")"
-    free_kib=$(/bin/df -k /System/Volumes/Data | /usr/bin/awk 'NR == 2 { print $4 }')
-    [[ "$free_kib" -ge 104857600 ]] || { printf 'Under 100 GiB free; native package verification was not started.\n' >&2; exit 1; }
+    # 10 GiB free on the volume that holds the repository is the default floor, as in
+    # build-app.sh. PARAAIR_MIN_FREE_GIB sets a different floor; the older CI-only
+    # PARAAIR_CI_MIN_FREE_GIB is honoured only when CI=true.
+    min_free_gib=10
+    if [[ -n "${PARAAIR_CI_MIN_FREE_GIB:-}" ]]; then
+        if [[ "${CI:-}" != true ]]; then
+            printf 'PARAAIR_CI_MIN_FREE_GIB is ignored outside CI (CI=true). Use PARAAIR_MIN_FREE_GIB instead.\n' >&2
+        elif [[ "$PARAAIR_CI_MIN_FREE_GIB" =~ ^[0-9]{1,3}$ ]]; then
+            min_free_gib=$((10#$PARAAIR_CI_MIN_FREE_GIB))
+        else
+            printf 'PARAAIR_CI_MIN_FREE_GIB must be a whole number of GiB from 0 to 999.\n' >&2; exit 1
+        fi
+    fi
+    if [[ -n "${PARAAIR_MIN_FREE_GIB:-}" ]]; then
+        [[ "$PARAAIR_MIN_FREE_GIB" =~ ^[0-9]{1,3}$ ]] || { printf 'PARAAIR_MIN_FREE_GIB must be a whole number of GiB from 0 to 999.\n' >&2; exit 1; }
+        min_free_gib=$((10#$PARAAIR_MIN_FREE_GIB))
+    fi
+    free_kib=$(/bin/df -Pk "$repo" | /usr/bin/awk 'NR == 2 { print $4 }')
+    if [[ -z "$free_kib" || "$free_kib" -lt $((min_free_gib * 1024 * 1024)) ]]; then
+        printf 'Native package verification was not started: it needs at least %s GiB free on the volume that holds %s.\n' "$min_free_gib" "$repo" >&2
+        printf 'Free some space, or set PARAAIR_MIN_FREE_GIB to a lower floor.\n' >&2
+        /bin/df -h "$repo" >&2
+        exit 1
+    fi
     # These gated tests create only their own SQLite/local-object fixtures.
     env STREAMDRIVE_NATIVE_LIBRARY="$native" \
         CLANG_MODULE_CACHE_PATH="$repo/.build/module-cache" \

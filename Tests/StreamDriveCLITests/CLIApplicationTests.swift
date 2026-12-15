@@ -549,6 +549,24 @@ final class CLIApplicationTests: XCTestCase {
         XCTAssertNotEqual(app.run(["connect", "fixture", "--fixture-root", root.path]).exitCode, 0)
     }
 
+    /// The state directory does not exist yet and is named through a symbolic link, while the fixture root is the
+    /// link's target (and the other way round): the check must still see that the fixture root contains the state.
+    func testFixtureRootCannotContainStateDirectoryThroughSymlink() throws {
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let real = root.appendingPathComponent("real"), link = root.appendingPathComponent("link")
+        try FileManager.default.createDirectory(at: real, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: real)
+        let throughLink = CLIApplication(environment: ["STREAMDRIVE_HOME": link.appendingPathComponent("state").path])
+        let refused = throughLink.run(["connect", "fixture", "--fixture-root", real.path, "--min-free-mib", "0"])
+        XCTAssertNotEqual(refused.exitCode, 0)
+        XCTAssertTrue(refused.stderr.contains("cannot contain the application's state directory"), refused.stderr)
+        let direct = CLIApplication(environment: ["STREAMDRIVE_HOME": real.appendingPathComponent("nested/state").path])
+        XCTAssertNotEqual(direct.run(["connect", "fixture", "--fixture-root", link.path, "--min-free-mib", "0"]).exitCode, 0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: real.appendingPathComponent("profiles").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: real.appendingPathComponent("nested/state/profiles").path))
+    }
+
     func testReplacementCannotRetargetExistingState() throws {
         let root = try temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -559,7 +577,10 @@ final class CLIApplicationTests: XCTestCase {
         XCTAssertEqual(app.run(["connect", "fixture", "--fixture-root", first.path, "--min-free-mib", "0"]).exitCode, 0)
         XCTAssertEqual(app.run(["status", "fixture"]).exitCode, 0)
         XCTAssertNotEqual(app.run(["connect", "fixture", "--fixture-root", second.path, "--replace"]).exitCode, 0)
-        XCTAssertEqual(try ProfileStore(root: state).load("fixture").localRoot, first.path)
+        // The profile stores the fixture root with symbolic links resolved; compare canonical forms so a checkout
+        // reached through a link (/tmp is /private/tmp) still matches.
+        let stored = try XCTUnwrap(try ProfileStore(root: state).load("fixture").localRoot)
+        XCTAssertEqual(CLIApplication.canonicalLocalPath(stored), CLIApplication.canonicalLocalPath(first.path))
     }
 
     private func temporaryDirectory() throws -> URL {
@@ -785,6 +806,38 @@ extension CLIApplicationTests {
         XCTAssertEqual(app.run(["mount", "fixture"]).exitCode, 13)
         fake.installed = false
         XCTAssertEqual(app.run(["mount", "fixture"]).exitCode, 10)
+    }
+
+    /// macOS lists a mount with symbolic links resolved (/private/var/folders/…), while the mount point a user types
+    /// keeps the short spelling (/var/folders/…). The direct mount route must still see the volume there and refuse
+    /// with "busy". The folder holds a file, so if the check ever misses again the request stops at the empty-folder
+    /// rule and nothing is mounted.
+    func testDirectMountSeesAVolumeListedUnderTheCanonicalPath() throws {
+        try XCTSkipIf(!ProcessInfo.processInfo.isOperatingSystemAtLeast(StandInDiskConfig.minimumMacOS15)
+                      || StandInDiskConfig.isMacOS15StandInPlatform, "The direct mount route runs on macOS 26 and later")
+        let root = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let state = root.appendingPathComponent("state"), data = root.appendingPathComponent("data")
+        try FileManager.default.createDirectory(at: data, withIntermediateDirectories: true)
+        let point = FileManager.default.temporaryDirectory.appendingPathComponent("paraair-busy-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: point, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: point) }
+        try Data("keep".utf8).write(to: point.appendingPathComponent("existing.txt"))
+        let canonical = CLIApplication.canonicalLocalPath(point.path)
+        try XCTSkipIf(canonical == point.standardizedFileURL.resolvingSymlinksInPath().path,
+                      "The temporary folder is not reached through a symbolic link here")
+
+        let fake = FakeSystem()
+        fake.mounted = [MountedVolume(mountPoint: canonical, type: "apfs")]
+        let app = CLIApplication(environment: ["STREAMDRIVE_HOME": state.path], system: fake.system)
+        XCTAssertEqual(app.run(["connect", "fixture", "--fixture-root", data.path, "--min-free-mib", "0"]).exitCode, 0)
+        let helper = CLIApplication(environment: ["STREAMDRIVE_HOME": state.path, "PARAAIR_MOUNT_ROUTE": "direct"], system: fake.system)
+        let refused = helper.run(["mount", "fixture", "--mount-point", point.path])
+        XCTAssertNotEqual(refused.exitCode, 0)
+        XCTAssertTrue(refused.stderr.contains("already contains a mounted volume"), refused.stderr)
+        XCTAssertTrue(fake.opened.isEmpty)
+        XCTAssertNil(try ProfileStore(root: state).load("fixture").mountPoint)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: point.path), ["existing.txt"])
     }
 
     /// macOS 26: the app's /Volumes helper takes "<name> 2" when another volume has the name, and the CLI follows the

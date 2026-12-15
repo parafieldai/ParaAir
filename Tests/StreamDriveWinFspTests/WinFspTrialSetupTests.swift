@@ -295,6 +295,9 @@ final class WinFspTrialSetupTests: XCTestCase {
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent(".runtime/tests/winfsp-trial-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: stateDir, withIntermediateDirectories: true)
+        // Status prints the state directory as ProfileStore.resolveRoot spells it, which on macOS can drop a /private
+        // prefix (a checkout under /tmp). Use that spelling here so the expected commands match the printed ones.
+        stateDir = ProfileStore.resolveRoot(explicit: stateDir.path)
         vault = InMemoryCloudVault()
         openedURLs = []
 

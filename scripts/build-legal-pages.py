@@ -27,8 +27,13 @@ DOCUMENTS = [
     ("copyright", "Copyright and DMCA Policy", "Copyright notices, counter-notices and our designated agent."),
     ("law-enforcement", "Law Enforcement Guidelines", "How we respond to requests from governments and courts."),
 ]
+# Pages kept by hand in site/, not built from a markdown source, that the /legal index lists after DOCUMENTS.
+HAND_DOCUMENTS = [
+    ("code-signing", "Code Signing Policy", "How Mac and Windows downloads are signed, how to check them and who approves a release."),
+]
 FOOTER_LINKS = [("terms", "Terms"), ("privacy", "Privacy"), ("subscription-policy", "Refunds"),
-                ("acceptable-use", "Acceptable use"), ("copyright", "Copyright"), ("legal", "All legal")]
+                ("acceptable-use", "Acceptable use"), ("copyright", "Copyright"), ("code-signing", "Code signing policy"),
+                ("legal", "All legal")]
 COMPANY = ("Parafield Inc.", "18333 Bothell Way NE, Apt 330", "Bothell, WA 98011, United States")
 CONTACTS = [("General, legal and privacy", "contact@parafield.ai"), ("Support", "support@parafield.ai"),
             ("Report abuse", "abuse@parafield.ai"), ("Copyright agent", "dmca@parafield.ai")]
@@ -97,7 +102,7 @@ def local(url):
     """Site paths as the site links them, extensionless (/privacy#9.7): the Worker serves /privacy and answers
     /privacy.html with a 307 to it. A page name written as privacy.html becomes /privacy too."""
     m = re.match(r"^/?([a-z-]+)(?:\.html)?(#.*)?$", url)
-    known = {s for s, _, _ in DOCUMENTS} | {"legal", "pricing"}
+    known = {s for s, _, _ in DOCUMENTS + HAND_DOCUMENTS} | {"legal", "pricing"}
     return f"/{m.group(1)}{m.group(2) or ''}" if m and m.group(1) in known else url
 
 
@@ -307,7 +312,7 @@ def footer(current):
     links = "&nbsp;· ".join(f'<a href="/{s}"{" aria-current=\"page\"" if s == current else ""}>{label}</a>' for s, label in FOOTER_LINKS)
     return f"""  <footer class="colophon">
     <nav class="colophon-legal" aria-label="Legal">{links}</nav>
-    <p>ParaAir by Parafield · <a href="https://github.com/parafieldai/ParaAir">Source code</a> (Apache-2.0) · Built on <a href="https://github.com/juicedata/juicefs">JuiceFS</a> · © 2026</p>
+    <p>ParaAir by <a href="https://parafield.ai" rel="noopener">Parafield&nbsp;Inc.</a> · <a href="https://github.com/parafieldai/ParaAir">Source code</a> (Apache-2.0) · Built on <a href="https://github.com/juicedata/juicefs">JuiceFS</a> and <a href="https://github.com/winfsp/winfsp">WinFsp</a> · © 2026</p>
   </footer>"""
 
 
@@ -367,7 +372,7 @@ def document_page(slug_, short_title, description, doc):
 
 def index_page(effective):
     rows = "".join(f'<li><a href="/{s}"><span class="legal-doc-title">{html.escape(t)}</span>'
-                   f' <span class="legal-doc-note">{html.escape(note)}</span></a></li>' for s, t, note in DOCUMENTS)
+                   f' <span class="legal-doc-note">{html.escape(note)}</span></a></li>' for s, t, note in DOCUMENTS + HAND_DOCUMENTS)
     contacts = "".join(f"<div><dt>{html.escape(label)}</dt><dd>{inline(email)}</dd></div>" for label, email in CONTACTS)
     body = f"""  <main id="main" class="legal legal-index">
     <div class="legal-head">

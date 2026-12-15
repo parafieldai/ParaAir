@@ -15,20 +15,31 @@ for argument in "$@"; do
     *) echo "Usage: $0 [--test] [--race]" >&2; exit 2 ;;
   esac
 done
-# Workspace disk policy: 100 GiB free. Hosted CI runners have far less disk, so
-# PARAAIR_CI_MIN_FREE_GIB lowers the floor there; it is honoured only when CI=true.
-min_free_gib=100
+# A full native and app build writes about 5 GiB under .build and .build-native, so
+# 10 GiB free on the volume that holds the repository is the default floor.
+# PARAAIR_MIN_FREE_GIB sets a different floor anywhere. PARAAIR_CI_MIN_FREE_GIB is the
+# older CI-only name; it is still honoured when CI=true and ignored elsewhere.
+min_free_gib=10
 if [[ -n "${PARAAIR_CI_MIN_FREE_GIB:-}" ]]; then
   if [[ "${CI:-}" != true ]]; then
-    echo 'PARAAIR_CI_MIN_FREE_GIB is ignored outside CI (CI=true).' >&2
+    echo 'PARAAIR_CI_MIN_FREE_GIB is ignored outside CI (CI=true). Use PARAAIR_MIN_FREE_GIB instead.' >&2
   elif [[ "$PARAAIR_CI_MIN_FREE_GIB" =~ ^[0-9]{1,3}$ ]]; then
-    min_free_gib=$PARAAIR_CI_MIN_FREE_GIB
+    min_free_gib=$((10#$PARAAIR_CI_MIN_FREE_GIB))
   else
-    echo 'PARAAIR_CI_MIN_FREE_GIB must be a whole number of GiB.' >&2; exit 1
+    echo 'PARAAIR_CI_MIN_FREE_GIB must be a whole number of GiB from 0 to 999.' >&2; exit 1
   fi
 fi
-free_kib=$(df -k /System/Volumes/Data | awk 'NR==2 {print $4}')
-if (( free_kib < min_free_gib * 1024 * 1024 )); then echo "Refusing native build: less than $min_free_gib GiB free." >&2; exit 1; fi
+if [[ -n "${PARAAIR_MIN_FREE_GIB:-}" ]]; then
+  [[ "$PARAAIR_MIN_FREE_GIB" =~ ^[0-9]{1,3}$ ]] || { echo 'PARAAIR_MIN_FREE_GIB must be a whole number of GiB from 0 to 999.' >&2; exit 1; }
+  min_free_gib=$((10#$PARAAIR_MIN_FREE_GIB))
+fi
+free_kib=$(df -Pk "$ROOT" | awk 'NR==2 {print $4}')
+if [[ -z "$free_kib" ]] || (( free_kib < min_free_gib * 1024 * 1024 )); then
+  echo "Not starting the native build: it needs at least $min_free_gib GiB free on the volume that holds $ROOT." >&2
+  echo 'Free some space, or set PARAAIR_MIN_FREE_GIB to a lower floor.' >&2
+  df -h "$ROOT" >&2
+  exit 1
+fi
 mkdir -p "$BUILD" "$BUILD/tmp" "$ROOT/native/lib"
 export TMPDIR="$BUILD/tmp"
 if [[ ! -f "$BUILD/juicefs.tar.gz" ]]; then

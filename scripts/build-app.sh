@@ -2,22 +2,29 @@
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 # All builds share this location; no simulators or test clones are created.
-# Workspace disk policy: 100 GiB free. Hosted CI runners have far less disk, so
-# PARAAIR_CI_MIN_FREE_GIB lowers the floor there; it is honoured only when CI=true.
-min_free_gib=100
+# A full native and app build writes about 5 GiB under .build and .build-native, so
+# 10 GiB free on the volume that holds the repository is the default floor.
+# PARAAIR_MIN_FREE_GIB sets a different floor anywhere. PARAAIR_CI_MIN_FREE_GIB is the
+# older CI-only name; it is still honoured when CI=true and ignored elsewhere.
+min_free_gib=10
 if [[ -n "${PARAAIR_CI_MIN_FREE_GIB:-}" ]]; then
   if [[ "${CI:-}" != true ]]; then
-    echo "PARAAIR_CI_MIN_FREE_GIB is ignored outside CI (CI=true)." >&2
+    echo "PARAAIR_CI_MIN_FREE_GIB is ignored outside CI (CI=true). Use PARAAIR_MIN_FREE_GIB instead." >&2
   elif [[ "$PARAAIR_CI_MIN_FREE_GIB" =~ ^[0-9]{1,3}$ ]]; then
-    min_free_gib=$PARAAIR_CI_MIN_FREE_GIB
+    min_free_gib=$((10#$PARAAIR_CI_MIN_FREE_GIB))
   else
-    echo "PARAAIR_CI_MIN_FREE_GIB must be a whole number of GiB." >&2; exit 1
+    echo "PARAAIR_CI_MIN_FREE_GIB must be a whole number of GiB from 0 to 999." >&2; exit 1
   fi
 fi
-free_kib=$(df -Pk /System/Volumes/Data | awk 'NR==2 {print $4}')
+if [[ -n "${PARAAIR_MIN_FREE_GIB:-}" ]]; then
+  [[ "$PARAAIR_MIN_FREE_GIB" =~ ^[0-9]{1,3}$ ]] || { echo "PARAAIR_MIN_FREE_GIB must be a whole number of GiB from 0 to 999." >&2; exit 1; }
+  min_free_gib=$((10#$PARAAIR_MIN_FREE_GIB))
+fi
+free_kib=$(df -Pk "$root" | awk 'NR==2 {print $4}')
 if [[ -z "$free_kib" || "$free_kib" -lt $((min_free_gib * 1024 * 1024)) ]]; then
-  echo "At least $min_free_gib GiB free on /System/Volumes/Data is required before an Xcode build." >&2
-  df -h /System/Volumes/Data >&2
+  echo "Not starting the Xcode build: it needs at least $min_free_gib GiB free on the volume that holds $root." >&2
+  echo "Free some space, or set PARAAIR_MIN_FREE_GIB to a lower floor." >&2
+  df -h "$root" >&2
   exit 1
 fi
 native_library="${STREAMDRIVE_NATIVE_LIBRARY:-$root/native/lib/libstreamdrive.dylib}"

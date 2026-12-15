@@ -1,6 +1,6 @@
 # ParaAir
 
-Last updated: 2026-12-01
+Last updated: 2026-12-15
 
 **Cloud storage as a real local drive on macOS and Windows — open 100 GB videos, project folders, and datasets in Finder or File Explorer without downloading them first.**
 
@@ -33,7 +33,7 @@ The app is universal from alpha 20: it runs on Apple silicon and Intel Macs. Int
 ## Build and local validation
 
 ### macOS build
-Requirements: a Mac (Apple silicon builds both slices; `STREAMDRIVE_NATIVE_ARCHS=arm64` builds only one), Xcode with the macOS SDK, Swift 6+, Go 1.25+, and XcodeGen (`brew install xcodegen`). Builds require 100 GiB free disk space under this workspace's disk policy.
+Requirements: an Apple silicon Mac running macOS 27, Xcode 27 (macOS 27 SDK), Swift 6+, Go 1.25+, and XcodeGen (`brew install xcodegen`). macOS 26 Tahoe is the last macOS for Intel Macs, so building needs Apple silicon even though the app runs on Intel. The build is universal (arm64 and x86_64) by default; `STREAMDRIVE_NATIVE_ARCHS=arm64` builds only one slice. `scripts/build-juicefs.sh` and `scripts/build-app.sh` stop if the volume that holds the repository has less than 10 GiB free; set `PARAAIR_MIN_FREE_GIB` to change that floor.
 
 ```sh
 scripts/build-juicefs.sh --test

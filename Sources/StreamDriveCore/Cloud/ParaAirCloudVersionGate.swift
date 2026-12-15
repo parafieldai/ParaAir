@@ -97,9 +97,9 @@ public final class ParaAirCloudVersionGate: @unchecked Sendable {
         }
         guard changed else { return }
         if status == 426 {
-            Self.logger.error("ParaAir Cloud refuses \(ParaAirCloudConfiguration.clientPlatform)/\(ParaAirCloudConfiguration.clientVersion) for \(scope.rawValue) calls; asking again every \(Int(self.recheckInterval)) s")
+            Self.logger.error("ParaAir Cloud refuses \(public: ParaAirCloudConfiguration.clientPlatform)/\(public: ParaAirCloudConfiguration.clientVersion) for \(public: scope.rawValue) calls; asking again every \(public: Int(self.recheckInterval)) s")
         } else {
-            Self.logger.notice("ParaAir Cloud accepts \(ParaAirCloudConfiguration.clientPlatform)/\(ParaAirCloudConfiguration.clientVersion) again for \(scope.rawValue) calls")
+            Self.logger.notice("ParaAir Cloud accepts \(public: ParaAirCloudConfiguration.clientPlatform)/\(public: ParaAirCloudConfiguration.clientVersion) again for \(public: scope.rawValue) calls")
         }
         NotificationCenter.default.post(name: Self.didChange, object: self)
     }

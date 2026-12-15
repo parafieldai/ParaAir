@@ -1,0 +1,12 @@
+# dmgbuild for scripts/make-dmg.sh, with every dependency pinned to a wheel and its SHA-256.
+# The release workflow installs it with: pip install --require-hashes --only-binary=:all: -r this file.
+# All three are pure Python wheels (py3-none-any); ds_store and mac_alias need Python 3.11 or later.
+# Hashes taken with pip hash on the downloaded wheels and checked against PyPI's published digests.
+# To update: python3 -m pip download --only-binary=:all: -d <empty dir> dmgbuild==<version>,
+# then python3 -m pip hash <dir>/*.whl and replace the versions and hashes below.
+dmgbuild==1.6.7 \
+    --hash=sha256:37ee5771c377beb3203d9164aae8046ffed8531c06edf9227f5788b3c599b1bf
+ds_store==1.3.4 \
+    --hash=sha256:6d8ae662921846c96b03c244a92aab19a5b4fb3d9cada118fc83cace9250f049
+mac_alias==2.2.4 \
+    --hash=sha256:c20f95f75d7f966dd8ea2f84c317d4ff4abee0db9cc8a13b454891c15aa04226

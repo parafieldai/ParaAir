@@ -88,8 +88,8 @@ if (-not (Test-Path $SqliteHeader) -or -not (Test-Path $SqliteLib)) {
 Write-Host "Using SQLite3: $SqliteDir"
 
 # 3b. Compile a Windows resource (.res: icon, DPI/VisualStyles manifest and VERSIONINFO) for each shipped executable.
-# Every signed executable carries ProductName "ParaAir" and the release's ProductVersion: SignPath checks these on each
-# file it signs (docs/windows-code-signing.md).
+# Every executable carries ProductName "ParaAir" and the release's ProductVersion, which Windows shows under
+# Properties > Details (and which a code-signing service such as SignPath checks; docs/windows-code-signing.md).
 $ResDir = Join-Path $BuildWork "resources"
 New-Item -ItemType Directory -Force -Path $ResDir | Out-Null
 $RcDir = Join-Path $RepoRoot "windows\resources"

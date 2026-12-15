@@ -3,11 +3,15 @@
 
 Rewrites, in every page that offers the download (site/index.html, site/pricing.html and site/get-started.html by default),
 every element marked data-release-download (href), data-release-notes (href), data-release-label (text)
-and data-release-size (text). The pages stay static: no script is needed to see the version or download
-it. Every page is checked before any is written, and running it twice with the same release changes
-nothing the second time.
+and data-release-size (text). With --windows-tag it also rewrites the Windows links: data-win-download on
+each download button (the MSI installer, the primary Windows download), data-win-zip (href, the portable ZIP),
+data-win-notes (href) and data-win-label (text). The pages stay static: no script is needed to see the
+version or download it. Every page is checked before any is written, and running it twice with the same
+release changes nothing the second time.
 
     python3 scripts/update-site-release.py --tag v0.1.0-alpha.2 --asset dist/ParaAir-0.1.0-alpha.2.dmg
+    python3 scripts/update-site-release.py --tag v0.1.0-alpha.21 --asset dist/ParaAir-0.1.0-alpha.21.dmg \\
+        --windows-tag v0.1.0-alpha.21
 """
 
 import argparse
@@ -67,7 +71,7 @@ def main() -> int:
     updated = []
     for page in pages:
         html = page.read_text(encoding="utf-8")
-        count = 0
+        mac_count = win_count = 0
         if args.tag:
             download = f"{REPO}/releases/download/{args.tag}/{args.asset.name}"
             notes = f"{REPO}/releases/tag/{args.tag}"
@@ -78,7 +82,7 @@ def main() -> int:
             html, sizes = set_text(html, "data-release-size", release_size)
             if not (downloads and note_links and labels and sizes):
                 sys.exit(f"{page} is missing a data-release-download, -notes, -label or -size element; nothing was written")
-            count += downloads
+            mac_count = downloads
         if args.windows_tag:
             version = args.windows_tag[1:] if args.windows_tag.startswith("v") else args.windows_tag
             msi_name = args.windows_msi or f"ParaAir-{version}-windows-x64.msi"
@@ -93,12 +97,18 @@ def main() -> int:
             html, win_labels = set_text(html, "data-win-label", win_label)
             if not (win_downloads and win_zips and win_note_links and win_labels):
                 sys.exit(f"{page} is missing a Windows release marker; nothing was written")
-            count += win_downloads
-        updated.append((page, html, count))
-    for page, html, _ in updated:
+            win_count = win_downloads
+        updated.append((page, html, mac_count, win_count))
+    for page, html, _, _ in updated:
         page.write_text(html, encoding="utf-8")
     tags = " + ".join(t for t in (args.tag, args.windows_tag) if t)
-    links = ", ".join(f"{page.name}: {count}" for page, _, count in updated)
+    # Each download button carries the Mac link in href and the Windows link in data-win-download, so the
+    # two counts are reported side by side instead of added together.
+    def page_counts(mac_count: int, win_count: int) -> str:
+        parts = [f"{mac_count} Mac"] if args.tag else []
+        parts += [f"{win_count} Windows"] if args.windows_tag else []
+        return ", ".join(parts)
+    links = "; ".join(f"{page.name}: {page_counts(mac, win)}" for page, _, mac, win in updated)
     print(f"site now offers {tags} (download links in {links})")
     return 0
 

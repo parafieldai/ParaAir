@@ -46,9 +46,10 @@ concurrency:
 env:
   # Pinned Xcode on the xcode-27 image; the image keeps version-named symlinks.
   DEVELOPER_DIR: /Applications/Xcode_27.0.app/Contents/Developer
-  # build-juicefs.sh and build-app.sh refuse to run below 100 GiB free (workspace disk policy).
-  # Hosted runners have a 14 GB SSD allowance, so CI lowers the floor; the scripts honour this
-  # variable only when CI=true.
+  # build-juicefs.sh and build-app.sh refuse to start with less than 10 GiB free on the volume
+  # that holds the repository (PARAAIR_MIN_FREE_GIB changes that floor anywhere).
+  # Hosted runners have a 14 GB SSD allowance, so CI lowers the floor to 8 GiB with the older
+  # CI-only name below; the scripts honour it only when CI=true.
   PARAAIR_CI_MIN_FREE_GIB: "8"
   HOMEBREW_NO_AUTO_UPDATE: "1"
   HOMEBREW_NO_INSTALL_CLEANUP: "1"
@@ -225,5 +226,7 @@ jobs:
         run: node scripts/check-signup.mjs
       - name: download.js selects Mac or Windows package by OS
         run: node scripts/check-download.mjs
+      - name: Site Worker redirects HTTP to HTTPS and sets the site/_headers headers
+        run: node scripts/check-site-worker.mjs
       - name: Update feed (site/appcast.xml) is well formed, newest first, every archive signed
         run: if [ -f site/appcast.xml ]; then python3 -I scripts/make-appcast.py --check; fi

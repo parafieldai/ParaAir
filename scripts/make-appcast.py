@@ -25,6 +25,8 @@ import xml.etree.ElementTree as ET
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SPARKLE = "http://www.andymatuschak.org/xml-namespaces/sparkle"
 ACCOUNT = "paraair"
+# Where the feed is served; written as the channel <link> on every run, so an older address is replaced.
+FEED_URL = "https://paraair.parafield.ai/appcast.xml"
 TAG = re.compile(r"^v(\d+\.\d+\.\d+)(?:-(alpha|beta|rc)\.(\d+))?$")
 # sign_update embeds the feed signature as a trailing comment; it is replaced on every run.
 SIGNATURE_BLOCK = re.compile(r"\s*<!--\s*sparkle-signatures:.*?-->\s*", re.S)
@@ -67,7 +69,7 @@ def empty_feed():
             f'<rss version="2.0" xmlns:sparkle="{SPARKLE}">\n'
             "  <channel>\n"
             "    <title>ParaAir</title>\n"
-            "    <link>https://paraair.parafield.ai/appcast.xml</link>\n"
+            f"    <link>{FEED_URL}</link>\n"
             "    <description>ParaAir updates</description>\n"
             "    <language>en</language>\n"
             "  </channel>\n"
@@ -148,7 +150,11 @@ def main():
     marker = "    <language>en</language>\n"
     if marker not in text:
         sys.exit("unexpected feed layout")
-    text = text.replace(marker, marker + item, 1).rstrip() + "\n"
+    # The channel's own <link> sits in the header, before the first item.
+    head, _, rest = text.partition(marker)
+    head = re.sub(r"<link>[^<]*</link>", f"<link>{FEED_URL}</link>", head, count=1)
+    text = head + marker + item + rest
+    text = text.rstrip() + "\n"
     if not arguments.allow_http_url:
         check(text)
     feed.write_text(text)

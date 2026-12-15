@@ -19,7 +19,7 @@ MAINTAINER=parafieldai
 # Job names in .github/workflows/ci.yml. Rename a job there and here in the same change.
 REQUIRED_CHECKS=(swift native app contract site)
 # Every action the workflows of both repositories use (all GitHub-owned, pinned by SHA).
-ALLOWED_ACTIONS=(actions/cache actions/checkout actions/setup-go actions/setup-node actions/upload-artifact)
+ALLOWED_ACTIONS=(actions/cache actions/checkout actions/download-artifact actions/setup-go actions/setup-node actions/upload-artifact)
 GITHUB_ACTIONS_APP_ID=15368 # GET /apps/github-actions; status checks must come from Actions
 ADMIN_ROLE_ID=5             # repository role "admin" in ruleset bypass_actors
 API_VERSION=2022-11-28

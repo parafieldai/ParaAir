@@ -28,7 +28,7 @@
 #                                   keep it set: the hand-built releases ship it
 #
 # scripts/build-app.sh signs but does not notarize or package; the notarize/staple/DMG step below
-# is this workflow's own and has not run on a hosted runner yet (docs/ci-cd.md, Known gaps).
+# is this workflow's own. It first ran on a hosted runner for v0.1.0-alpha.21.
 name: Release
 
 on:
@@ -149,6 +149,14 @@ jobs:
         run: |
           brew install xcodegen
           xcodegen --version
+      # Before the signing keychain exists, so no installer code runs while the Developer ID key is
+      # unlocked. Every package is a pinned wheel checked against its SHA-256 in the lock file.
+      - name: Install dmgbuild (disk image layout)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/dmgbuild"
+          "$RUNNER_TEMP/dmgbuild/bin/pip" install --disable-pip-version-check --require-hashes --only-binary=:all: \
+            -r scripts/requirements-dmgbuild.txt
+          "$RUNNER_TEMP/dmgbuild/bin/dmgbuild" --help > /dev/null
       - name: Import the Developer ID identity into a temporary keychain
         id: keychain
         env:
@@ -237,10 +245,6 @@ jobs:
       # Same artifacts as the hand-made v0.1.0-alpha.1 release: the stapled app zipped as
       # ParaAir-<version>.zip, and ParaAir-<version>.dmg (app + Applications link), itself
       # Developer ID signed, notarized and stapled. Each with a .sha256.
-      - name: Install dmgbuild (disk image layout)
-        run: |
-          python3 -m venv "$RUNNER_TEMP/dmgbuild"
-          "$RUNNER_TEMP/dmgbuild/bin/pip" install --disable-pip-version-check "dmgbuild==1.6.7"
       - name: Notarize and staple the app; build, sign, notarize and staple the disk image
         id: package
         env:
@@ -328,7 +332,15 @@ jobs:
             } > "$RUNNER_TEMP/notes.md"
             flags=(--draft --verify-tag --title "ParaAir ${TAG#v}" --notes-file "$RUNNER_TEMP/notes.md")
             if [[ "$PRERELEASE" == true ]]; then flags+=(--prerelease); fi
-            gh release create "$TAG" "${flags[@]}" "${files[@]}"
+            if ! gh release create "$TAG" "${flags[@]}" "${files[@]}"; then
+              # windows-release.yml may have created the draft for the same tag in the meantime.
+              if [[ "$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null)" == true ]]; then
+                gh release upload "$TAG" "${files[@]}" --clobber
+              else
+                echo "::error::Could not create release $TAG."
+                exit 1
+              fi
+            fi
           fi
       - name: Remove the temporary keychain and signing files
         if: always()

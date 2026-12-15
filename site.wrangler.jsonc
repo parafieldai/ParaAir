@@ -2,11 +2,21 @@
 // Cloudflare account, at https://paraair.parafield.ai (docs/ci-cd.md, "Site"). Deployed by .github/workflows/pages.yml,
 // or by hand with `wrangler deploy -c site.wrangler.jsonc` from main. The account ID is not a secret.
 // Unknown paths get site/404.html with status 404 (not_found_handling), never the homepage.
+// site-worker/index.js runs before every asset lookup (run_worker_first): plain HTTP gets a 301 to https, and every
+// asset response gets the security headers of site/_headers, which Cloudflare does not apply to responses that pass
+// through Worker code. Check it with `node scripts/check-site-worker.mjs`.
 {
   "name": "paraair-site",
   "account_id": "8a8c2293ec2934f604f00baf3dc3e3fc",
   "compatibility_date": "2026-11-01",
-  "assets": { "directory": "./site", "html_handling": "auto-trailing-slash", "not_found_handling": "404-page" },
+  "main": "./site-worker/index.js",
+  "assets": {
+    "directory": "./site",
+    "binding": "ASSETS",
+    "run_worker_first": true,
+    "html_handling": "auto-trailing-slash",
+    "not_found_handling": "404-page"
+  },
   "routes": [{ "pattern": "paraair.parafield.ai", "custom_domain": true }],
   "workers_dev": false,
   "preview_urls": false

@@ -72,6 +72,30 @@ def credentials_from_pipe(fd):
     return value
 
 
+def minimum_free_gib():
+    """10 GiB free on the volume that holds the repository is the default floor, as in build-app.sh.
+
+    PARAAIR_MIN_FREE_GIB sets a different floor; the older CI-only PARAAIR_CI_MIN_FREE_GIB is honoured only
+    when CI=true.
+    """
+    floor = 10
+    ci_value = os.environ.get("PARAAIR_CI_MIN_FREE_GIB", "")
+    if ci_value:
+        if os.environ.get("CI") != "true":
+            print("PARAAIR_CI_MIN_FREE_GIB is ignored outside CI (CI=true). Use PARAAIR_MIN_FREE_GIB instead.",
+                  file=sys.stderr)
+        elif re.fullmatch(r"[0-9]{1,3}", ci_value):
+            floor = int(ci_value)
+        else:
+            raise SafeError("PARAAIR_CI_MIN_FREE_GIB must be a whole number of GiB from 0 to 999.")
+    value = os.environ.get("PARAAIR_MIN_FREE_GIB", "")
+    if value:
+        if not re.fullmatch(r"[0-9]{1,3}", value):
+            raise SafeError("PARAAIR_MIN_FREE_GIB must be a whole number of GiB from 0 to 999.")
+        floor = int(value)
+    return floor
+
+
 def main():
     parser = Parser(description=__doc__)
     parser.add_argument("--run", action="store_true", help="Actually run the bounded test; default is dry-run")
@@ -103,8 +127,10 @@ def main():
     if not args.local_fixture and (not args.endpoint or not args.bucket):
         raise SafeError("Live test requires an explicit endpoint and dedicated existing bucket.")
     credentials = None if args.local_fixture else credentials_from_pipe(args.credentials_fd)
-    if shutil.disk_usage(ROOT).free < 100 * 1024 ** 3:
-        raise SafeError("Refusing test with less than 100 GiB free disk space.")
+    min_free_gib = minimum_free_gib()
+    if shutil.disk_usage(ROOT).free < min_free_gib * 1024 ** 3:
+        raise SafeError(f"Not starting the test: it needs at least {min_free_gib} GiB free on the volume that holds "
+                        f"{ROOT}. Free some space, or set PARAAIR_MIN_FREE_GIB to a lower floor.")
     native = Native(args.library)
     # Bound even a native call that blocks past its provider request timeout.
     def timeout():

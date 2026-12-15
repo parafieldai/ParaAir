@@ -1,6 +1,6 @@
 # ParaAir on Windows (WinFsp Streaming Drive)
 
-Last updated: 2026-11-29
+Last updated: 2026-12-15
 
 ParaAir for Windows reuses the shared Swift `StreamDriveCore` engine (1 MiB/4 MiB block cache, durable SQLite write journal, background chunked uploader, conflict handling, change feed) and pairs it with a thin Windows WinFsp filesystem shell (`StreamDriveWinFsp` + `CWinFspBridge` + `paraair-winfsp`).
 
@@ -78,7 +78,7 @@ WinFsp is licensed under GPLv3 with a FLOSS exception. Because ParaAir is Apache
 
 ## Code signing
 
-Windows releases are set up to be signed for free through SignPath Foundation; until the application is approved they publish unsigned. Setup, the owner's steps and the required GitHub secret and variables: [windows-code-signing.md](windows-code-signing.md). The public policy page is <https://paraair.parafield.ai/code-signing>.
+Windows releases publish unsigned. SignPath Foundation declined ParaAir's application for free open source code signing on 2026-12-02, and there is no other signing arrangement yet. Because the files are unsigned, SmartScreen shows the publisher as unknown and may say "Windows protected your PC": check the file's SHA-256 against its `.sha256` file on the release, then choose **More info** and **Run anyway**. The public policy page is <https://paraair.parafield.ai/code-signing>. How signing was set up and how to restore it: [windows-code-signing.md](windows-code-signing.md).
 
 ## Live Windows runtime verification checklist
 

@@ -226,7 +226,7 @@ public final class ParaAirCloudHTTP: NSObject, URLSessionDataDelegate, @unchecke
         // A request refused before it is sent names the check that refused it, in the log and the message, never a
         // value: such a refusal leaves no other trace.
         func refuse(_ check: String) -> URLSessionTask? {
-            Self.logger.error("\(route) refused before sending: \(check)")
+            Self.logger.error("\(public: route) refused before sending: \(public: check)")
             completion(.failure(DriveError(EINVAL, "Invalid ParaAir Cloud request (\(check))", disposition: .attemptNotDispatched)))
             return nil
         }
@@ -261,7 +261,7 @@ public final class ParaAirCloudHTTP: NSObject, URLSessionDataDelegate, @unchecke
         // The service refused this version: the same answer, without asking again until the gate lets a call through.
         if !versionGate.admits(baseURL, path: request.path) {
             lock.unlock()
-            Self.logger.debug("\(route) 426 without sending: this version is refused")
+            Self.logger.debug("\(public: route) 426 without sending: this version is refused")
             completion(.success(ParaAirCloudVersionGate.refusedResponse)); return nil
         }
         var probe = false
@@ -325,9 +325,9 @@ public final class ParaAirCloudHTTP: NSObject, URLSessionDataDelegate, @unchecke
         let milliseconds = (DispatchTime.now().uptimeNanoseconds - state.started.uptimeNanoseconds) / 1_000_000
         switch result {
         case .success(let response):
-            Self.logger.debug("\(state.route) \(response.status) \(milliseconds)ms \(response.requestID ?? "-")")
+            Self.logger.debug("\(public: state.route) \(public: response.status) \(public: milliseconds)ms \(public: response.requestID ?? "-")")
         case .failure(let error):
-            Self.logger.notice("\(state.route) failed errno \(error.code) after \(milliseconds)ms")
+            Self.logger.notice("\(public: state.route) failed errno \(public: error.code) after \(public: milliseconds)ms")
         }
         completion?(result)
     }

@@ -2,6 +2,8 @@
 // Verifies site/download.js selects the right OS package (Mac .dmg vs Windows .msi),
 // swaps laptop/panel images and SVG hrefs, updates document.title and aria-labels,
 // and dispatches paraair-os-change events across OS detection, ?os= overrides, and clicks.
+// Also reads site/index.html, pricing.html and get-started.html: each button's data-win-download is the release MSI,
+// the portable ZIP link comes from the same release, and a Windows-only note links to /code-signing.
 //
 //   node scripts/check-download.mjs [path/to/download.js]
 import { readFileSync } from "node:fs";
@@ -159,5 +161,40 @@ assertState("interactive switched to windows", interactive, "windows");
 interactive.clickSwitch("mac");
 assertState("interactive switched back to mac", interactive, "mac");
 
+// The pages themselves: every download button offers the Mac .dmg by default and the Windows MSI installer
+// as data-win-download, the portable ZIP stays a secondary link from the same release, and the Windows copy
+// near the download says the build isn't code signed yet (with a link to /code-signing).
+const PAGES = ["index.html", "pricing.html", "get-started.html"];
+const RELEASE = "https://github.com/parafieldai/ParaAir/releases/download/";
+let pageChecks = 0;
+function pageFail(page, message) {
+  failed += 1;
+  console.error(`download check FAIL [${page}]: ${message}`);
+}
+for (const page of PAGES) {
+  const html = readFileSync(join(root, "site", page), "utf8");
+  const buttons = html.match(/<a\b[^>]*\bdata-release-download\b[^>]*>/g) ?? [];
+  if (!buttons.length) pageFail(page, "no data-release-download button");
+  const winTags = new Set();
+  for (const tag of buttons) {
+    const href = tag.match(/\bhref="([^"]*)"/)?.[1] ?? "";
+    const win = tag.match(/\bdata-win-download="([^"]*)"/)?.[1] ?? "";
+    if (!(href.startsWith(RELEASE) && href.endsWith(".dmg"))) pageFail(page, `button href is not a release .dmg: ${href}`);
+    const m = win.match(/^https:\/\/github\.com\/parafieldai\/ParaAir\/releases\/download\/v([^/]+)\/ParaAir-([^/]+)-windows-x64\.msi$/);
+    if (!m || m[1] !== m[2]) pageFail(page, `data-win-download is not the release MSI: ${win}`);
+    else winTags.add(m[1]);
+  }
+  const zips = [...html.matchAll(/<a\b[^>]*\bdata-win-zip\b[^>]*\bhref="([^"]*)"/g)].map((z) => z[1]);
+  if (!zips.length) pageFail(page, "no data-win-zip link to the portable ZIP");
+  for (const zip of zips) {
+    const m = zip.match(/^https:\/\/github\.com\/parafieldai\/ParaAir\/releases\/download\/v([^/]+)\/ParaAir-([^/]+)-windows-x64\.zip$/);
+    if (!m || m[1] !== m[2] || !winTags.has(m[1])) pageFail(page, `data-win-zip is not the portable ZIP from the MSI's release: ${zip}`);
+  }
+  const signingNote = /<p\b[^>]*\bdata-os="windows"[^>]*>[^]*?<\/p>/g;
+  const notes = [...html.matchAll(signingNote)].filter((p) => /SmartScreen/.test(p[0]) && /href="\/code-signing"/.test(p[0]));
+  if (!notes.length) pageFail(page, "no Windows-only note about SmartScreen that links to /code-signing");
+  pageChecks += 1;
+}
+
 if (failed > 0) process.exit(1);
-console.log(`download check PASS: ${checks.length} OS detection cases + image/title/aria swaps + interactive switch`);
+console.log(`download check PASS: ${checks.length} OS detection cases + image/title/aria swaps + interactive switch + ${pageChecks} pages (MSI, ZIP, signing note)`);

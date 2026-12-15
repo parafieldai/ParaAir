@@ -11,10 +11,28 @@ port="${PARAAIR_E2E_PORT:-8787}"
 [[ "$port" =~ ^[0-9]{2,5}$ ]] || { echo "PARAAIR_E2E_PORT must be a port number." >&2; exit 1; }
 base="http://127.0.0.1:$port"
 
-free_kib=$(df -Pk /System/Volumes/Data | awk 'NR==2 {print $4}')
-if [[ -z "$free_kib" || "$free_kib" -lt 104857600 ]]; then
-  echo "At least 100 GiB free on /System/Volumes/Data is required before the end-to-end run." >&2
-  df -h /System/Volumes/Data >&2
+# 10 GiB free on the volume that holds the repository is the default floor, as in
+# build-app.sh. PARAAIR_MIN_FREE_GIB sets a different floor; the older CI-only
+# PARAAIR_CI_MIN_FREE_GIB is honoured only when CI=true.
+min_free_gib=10
+if [[ -n "${PARAAIR_CI_MIN_FREE_GIB:-}" ]]; then
+  if [[ "${CI:-}" != true ]]; then
+    echo "PARAAIR_CI_MIN_FREE_GIB is ignored outside CI (CI=true). Use PARAAIR_MIN_FREE_GIB instead." >&2
+  elif [[ "$PARAAIR_CI_MIN_FREE_GIB" =~ ^[0-9]{1,3}$ ]]; then
+    min_free_gib=$((10#$PARAAIR_CI_MIN_FREE_GIB))
+  else
+    echo "PARAAIR_CI_MIN_FREE_GIB must be a whole number of GiB from 0 to 999." >&2; exit 1
+  fi
+fi
+if [[ -n "${PARAAIR_MIN_FREE_GIB:-}" ]]; then
+  [[ "$PARAAIR_MIN_FREE_GIB" =~ ^[0-9]{1,3}$ ]] || { echo "PARAAIR_MIN_FREE_GIB must be a whole number of GiB from 0 to 999." >&2; exit 1; }
+  min_free_gib=$((10#$PARAAIR_MIN_FREE_GIB))
+fi
+free_kib=$(df -Pk "$root" | awk 'NR==2 {print $4}')
+if [[ -z "$free_kib" || "$free_kib" -lt $((min_free_gib * 1024 * 1024)) ]]; then
+  echo "Not starting the end-to-end run: it needs at least $min_free_gib GiB free on the volume that holds $root." >&2
+  echo "Free some space, or set PARAAIR_MIN_FREE_GIB to a lower floor." >&2
+  df -h "$root" >&2
   exit 1
 fi
 [[ -d "$root/cloud" ]] || { echo "The ParaAir Cloud service (cloud/) is not in this checkout." >&2; exit 1; }

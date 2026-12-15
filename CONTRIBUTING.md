@@ -1,6 +1,6 @@
 # Contributing to ParaAir
 
-Last updated: 2026-10-13
+Last updated: 2026-12-15
 
 Issues and pull requests are welcome from anyone. This page covers building and testing locally, what CI checks on a pull request, and how outside contributions are reviewed. The full pipeline is described in [docs/ci-cd.md](docs/ci-cd.md). Security problems go through [SECURITY.md](SECURITY.md), never a public issue.
 
@@ -12,7 +12,9 @@ Issues and pull requests are welcome from anyone. This page covers building and 
 
 ## Build and test locally
 
-Requirements: an Apple Silicon Mac, Swift and Go. The app additionally needs **Xcode 27 (macOS 27 SDK)**, because it calls FSKit APIs introduced in macOS 27, and XcodeGen (`brew install xcodegen`). The contract checks need Node 22 or later. The build scripts refuse to start with less than 100 GiB free disk (this workspace's policy).
+Requirements: an Apple silicon Mac running macOS 27 with **Xcode 27 (macOS 27 SDK)**, Swift and Go. The app needs the macOS 27 SDK because it calls FSKit APIs introduced in macOS 27, and XcodeGen (`brew install xcodegen`). macOS 26 Tahoe is the last macOS for Intel Macs, so building ParaAir needs an Apple silicon Mac, even though the app it builds is universal and runs on Intel Macs. The contract checks need Node 22 or later. The build scripts produce a universal build (arm64 and x86_64) by default. With `--test`, on Apple silicon, the Intel slice's Go tests also run under Rosetta when it is installed. `STREAMDRIVE_NATIVE_ARCHS=arm64` builds one slice for a faster local build.
+
+`scripts/build-juicefs.sh` and `scripts/build-app.sh` check free space on the volume that holds the repository before they start, and stop if it is under 10 GiB. A full native and app build writes about 5 GiB under `.build` and `.build-native`. Set `PARAAIR_MIN_FREE_GIB` to use a different floor, for example `PARAAIR_MIN_FREE_GIB=20 scripts/build-app.sh`. CI still sets the older `PARAAIR_CI_MIN_FREE_GIB`, which the scripts honour only when `CI=true`.
 
 Each block below is what the CI job of the same name runs.
 

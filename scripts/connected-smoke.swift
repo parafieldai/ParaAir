@@ -56,6 +56,31 @@ private struct Options {
     }
 }
 
+/// 10 GiB free on the volume that holds the repository is the default floor, as in build-app.sh.
+/// PARAAIR_MIN_FREE_GIB sets a different floor; the older CI-only PARAAIR_CI_MIN_FREE_GIB is
+/// honoured only when CI=true.
+private func minimumFreeGiB() throws -> Int64 {
+    let environment = ProcessInfo.processInfo.environment
+    func parse(_ name: String, _ value: String) throws -> Int64 {
+        guard value.utf8.count <= 3, value.utf8.allSatisfy({ (48...57).contains($0) }), let number = Int64(value) else {
+            throw SmokeFailure(message: "\(name) must be a whole number of GiB from 0 to 999")
+        }
+        return number
+    }
+    var floor: Int64 = 10
+    if let value = environment["PARAAIR_CI_MIN_FREE_GIB"], !value.isEmpty {
+        if environment["CI"] != "true" {
+            fputs("PARAAIR_CI_MIN_FREE_GIB is ignored outside CI (CI=true). Use PARAAIR_MIN_FREE_GIB instead.\n", stderr)
+        } else {
+            floor = try parse("PARAAIR_CI_MIN_FREE_GIB", value)
+        }
+    }
+    if let value = environment["PARAAIR_MIN_FREE_GIB"], !value.isEmpty {
+        floor = try parse("PARAAIR_MIN_FREE_GIB", value)
+    }
+    return floor
+}
+
 /// Reports only explicitly selected nonsecret fields. The timeout thread never
 /// inspects a connection, native configuration, error body or Keychain payload.
 private final class Reporter: @unchecked Sendable {
@@ -130,9 +155,10 @@ private struct ConnectedSmoke {
             let data = try JSONSerialization.data(withJSONObject: plan, options: [.prettyPrinted, .sortedKeys])
             FileHandle.standardOutput.write(data); FileHandle.standardOutput.write(Data([10])); return
         }
+        let minFreeGiB = try minimumFreeGiB()
         let attributes = try FileManager.default.attributesOfFileSystem(forPath: options.projectRoot.path)
-        try require((attributes[.systemFreeSize] as? NSNumber)?.int64Value ?? 0 >= 100 * 1024 * 1024 * 1024,
-                    "At least 100 GiB free disk space is required")
+        try require((attributes[.systemFreeSize] as? NSNumber)?.int64Value ?? 0 >= minFreeGiB * 1024 * 1024 * 1024,
+                    "Not starting the smoke run: it needs at least \(minFreeGiB) GiB free on the volume that holds \(options.projectRoot.path). Free some space, or set PARAAIR_MIN_FREE_GIB to a lower floor")
         umask(0o077)
         let runtime = options.projectRoot.appendingPathComponent(".runtime", isDirectory: true)
         try require(runtime.resolvingSymlinksInPath().path.hasPrefix(options.projectRoot.path + "/"), "Runtime directory escapes the project")
