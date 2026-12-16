@@ -97,6 +97,8 @@ final class CloudAccountModel: ObservableObject {
     let policy: ParaAirCloudTransportPolicy
     /// The drive's team members, for Storage Settings' Members section.
     let members: CloudMembersModel
+    /// The workspace's agent logins, for Settings' Agent Logins page.
+    let agentLogins: CloudAgentLoginsModel
     /// Closing the signed-in account: its status, request and cancel.
     let deletion: CloudAccountDeletionModel
     private var deletionObservation: AnyCancellable?
@@ -161,10 +163,11 @@ final class CloudAccountModel: ObservableObject {
          summaryLoader: SummaryLoader? = nil, uploader: Uploader? = nil, driveLister: DriveLister? = nil,
          checkoutStarter: CheckoutStarter? = nil, portalStarter: PortalStarter? = nil, offerLoader: OfferLoader? = nil,
          membersService: CloudMembersService? = nil, deletionService: CloudAccountDeletionService? = nil,
-         openURL: (@MainActor (URL) -> Bool)? = nil) {
+         agentLoginsService: CloudAgentLoginsService? = nil, openURL: (@MainActor (URL) -> Bool)? = nil) {
         self.stateRoot = stateRoot.standardizedFileURL
         self.dependencies = dependencies
         members = CloudMembersModel(stateRoot: stateRoot, service: membersService ?? .live(dependencies))
+        agentLogins = CloudAgentLoginsModel(stateRoot: stateRoot, service: agentLoginsService ?? .live(dependencies))
         deletion = CloudAccountDeletionModel(stateRoot: stateRoot, service: deletionService ?? .live(dependencies))
         policy = dependencies.cloudPolicy
         let policy = dependencies.cloudPolicy
@@ -213,6 +216,11 @@ final class CloudAccountModel: ObservableObject {
         return me.workspaces.first { $0.id == id }
     }
     private var driveWorkspaceID: String? { profile?.cloudWorkspaceID ?? workspaceID }
+    /// This folder's ParaAir Cloud drive, once its workspace is known: the drive whose folders agent logins are given.
+    var cloudDriveID: String? {
+        guard workspace != nil, let profile, profile.backend == .paraairCloud else { return nil }
+        return profile.cloudDriveID
+    }
     /// What the drive's workspace needs before it can hold files, from the loaded summary (`.ready` while it isn't
     /// loaded): a new self-serve account's workspace has no storage until its free trial or a plan starts.
     var storageStep: ParaAirCloudStorageStep { summaryState == .loaded ? ParaAirCloudStorageStep.of(workspace) : .ready }
@@ -255,7 +263,7 @@ final class CloudAccountModel: ObservableObject {
             summary = nil; summaryState = .idle; summaryLoadedAt = nil; workspaceID = nil
             summaryRetry = BackgroundRetry()
         }
-        if signedInAccount == nil { endBilling(); members.hide(); deletion.hide() }
+        if signedInAccount == nil { endBilling(); members.hide(); agentLogins.hide(); deletion.hide() }
         else if pendingCheckout == nil, let key = pendingKey, let saved = Self.pendingCheckouts[key] { pendingCheckout = saved }
     }
 
@@ -565,7 +573,7 @@ final class CloudAccountModel: ObservableObject {
                 ?? CloudAccountCopies.Outcome(failed: others)
             log.notice("cloud signed out uploadFirst=\(uploadFirst) copies=\(copies.changed.count) copiesFailed=\(copies.failed.count) keychain=\(failure == nil)")
             summary = nil; summaryState = .idle; summaryLoadedAt = nil; workspaceID = nil
-            endBilling(); members.hide(); deletion.hide()
+            endBilling(); members.hide(); agentLogins.hide(); deletion.hide()
             phase = .signedOut
             reload()
             signOutFinished?(account.id, true)

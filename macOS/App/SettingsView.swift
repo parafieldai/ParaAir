@@ -4,7 +4,7 @@ import StreamDriveCore
 
 /// Settings' pages, one topic each, in the sidebar's order.
 enum SettingsPage: String, CaseIterable, Identifiable {
-    case general, drive, account, plan, members, storage, advanced, help
+    case general, drive, account, plan, members, agents, storage, advanced, help
 
     var id: String { rawValue }
 
@@ -15,6 +15,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         case .account: "Account"
         case .plan: "Plan"
         case .members: "Members"
+        case .agents: "Agent Logins"
         case .storage: "My Storage"
         case .advanced: "Advanced"
         case .help: "Help"
@@ -28,6 +29,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         case .account: "person.crop.circle"
         case .plan: "chart.pie"
         case .members: "person.2"
+        case .agents: "key"
         case .storage: "shippingbox"
         case .advanced: "slider.horizontal.3"
         case .help: "questionmark.circle"
@@ -129,7 +131,8 @@ struct SettingsView: View {
     // MARK: - Sidebar
 
     /// The pages that apply: a drive's page once there is one, the plan once signed in, members for a team.
-    /// Members is a page for a team's owners and admins; everyone else has nothing to do there.
+    /// Members is a page for a team's owners and admins, Agent Logins for any workspace's; everyone else has nothing to
+    /// do there.
     static func managesMembers(_ workspace: ParaAirCloudMe.Workspace?) -> Bool {
         guard let workspace, workspace.kind == "team" else { return false }
         return CloudMemberRules(viewerRole: ParaAirCloudMemberRole(rawValue: workspace.role), viewerUserID: "", ownerCount: 0).canManage
@@ -138,7 +141,8 @@ struct SettingsView: View {
     private var pages: [[SettingsPage]] {
         let signedIn = cloud.signedInAccount != nil
         return [home == nil ? [] : [.general] + (home?.input.hasDrive == true ? [.drive] : []),
-                [.account] + (signedIn ? [.plan] : []) + (signedIn && Self.managesMembers(cloud.workspace) ? [.members] : []),
+                [.account] + (signedIn ? [.plan] : []) + (signedIn && Self.managesMembers(cloud.workspace) ? [.members] : [])
+                    + (signedIn && CloudAgentLoginsModel.canManage(cloud.workspace) ? [.agents] : []),
                 [.storage],
                 home == nil ? [] : [.advanced, .help]]
     }
@@ -161,7 +165,7 @@ struct SettingsView: View {
     }
 
     /// The page on screen: a page that stopped applying (signed out, no drive) gives way to one that does.
-    private var shown: SettingsPage { pages.joined().contains(page) ? page : page == .plan || page == .members ? .account : pages.joined().first ?? .account }
+    private var shown: SettingsPage { pages.joined().contains(page) ? page : [.plan, .members, .agents].contains(page) ? .account : pages.joined().first ?? .account }
 
     private var detail: some View {
         ScrollView {
@@ -203,6 +207,11 @@ struct SettingsView: View {
             // A team drive's people, for its owners and admins.
             if let account = cloud.signedInAccount, let workspace = cloud.workspace {
                 CloudMembersSection(model: cloud.members, workspace: workspace, account: account) { page = .plan }
+            }
+        case .agents:
+            // Logins for agents, each limited to the folders it is given, for the workspace's owners and admins.
+            if let account = cloud.signedInAccount, let workspace = cloud.workspace {
+                CloudAgentLoginsSection(model: cloud.agentLogins, workspace: workspace, account: account, driveID: cloud.cloudDriveID)
             }
         case .storage: StoragePage(model: storage, result: $storageResult) { storageResult = nil; addingStorage = true }
         case .advanced: if let home { AdvancedPage(home: home, cloud: cloud) }
