@@ -113,7 +113,7 @@ final class FakeParaAirCloud: @unchecked Sendable {
     var billingConfigured = true
     /// The service's `DISCLOSURE_VERSION` (cloud src/billing/disclosure.ts); a checkout naming another is 409
     /// `disclosure_outdated`.
-    var disclosureVersion = "A-2026-11-27"
+    var disclosureVersion = "A-2026-12-16"
     /// `BILLING_TRIAL_DAYS` on Stripe: the free trial a workspace's first checkout starts with, once per user (0: none).
     var trialDays = 0
     /// `STRIPE_MANAGED_PAYMENTS`: Link (Stripe Managed Payments) is the merchant of record instead of Parafield Inc. On
@@ -1081,9 +1081,9 @@ final class FakeParaAirCloud: @unchecked Sendable {
                            : "We will email you 25 to 30 days before each yearly renewal.")
         }
         bullets.append(team
-            ? "The owner, or an admin with billing access, can cancel any time online in the ParaAir app (Storage Settings > Manage Plan) or at \(accountURL). "
+            ? "The owner, or an admin with billing access, can cancel any time online in the ParaAir app (Settings > Plan > Manage Plan) or at \(accountURL). "
                 + "Cancel before your renewal date to avoid the next charge."
-            : "Cancel any time online: in the ParaAir app (Storage Settings > Manage Plan) or at \(accountURL). Cancel before your renewal date "
+            : "Cancel any time online: in the ParaAir app (Settings > Plan > Manage Plan) or at \(accountURL). Cancel before your renewal date "
                 + "to avoid the next charge. You keep access until the end of the \(period) you paid for.")
         bullets.append("Full refund if you ask within 14 days of \(trial ? "your" : "this") first payment (once per person)\(yearly ? " or within 14 days of any yearly renewal charge" : "").")
         bullets.append("We will email you at least 14 days before any price change, and you can cancel first.")
@@ -1098,7 +1098,7 @@ final class FakeParaAirCloud: @unchecked Sendable {
         // The short screen's lines (disclosure.ts, A-draft-2026-11-26).
         let price = team ? "\(unit) per member per \(period) plus tax (\(total) for \(seats) member\(seats == 1 ? "" : "s")"
             + "\(storageTb > 0 ? " and \(storageTb) TB added storage" : ""))" : "\(total) per \(period) plus tax"
-        let place = "in ParaAir (Storage Settings > Manage Plan) or at \(accountURL)"
+        let place = "in ParaAir (Settings > Plan > Manage Plan) or at \(accountURL)"
         let who = team ? "The owner or a billing admin can cancel" : "Cancel"
         var summary = [trial ? "Free for \(trialDays) days, then \(price), renewing automatically every \(period) until you cancel."
                              : "\(price), charged today and renewing automatically every \(period) until you cancel.",
