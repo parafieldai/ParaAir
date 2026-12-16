@@ -335,7 +335,7 @@ public struct CloudflareClientRegistration: Codable, Sendable {
               let data = try? Data(contentsOf: url), let value = try? JSONDecoder().decode(Self.self, from: data),
               !value.clientID.isEmpty, value.clientID.count <= 1024, value.callbackPort > 1023,
               value.clientID.range(of: "^[A-Za-z0-9_-]+$", options: .regularExpression) != nil else {
-            throw DriveError(ENOENT, "This development build needs a registered Cloudflare OAuth client. Configure its public client ID in Connections.")
+            throw DriveError(ENOENT, "This development build needs a registered Cloudflare OAuth client. Configure its public client ID in Settings > My Storage.")
         }
         return value
     }

@@ -6,6 +6,8 @@ import StreamDriveCore
 /// page, and setup's sign-in step. The plan and its usage have their own page (CloudPlanPage).
 struct CloudAccountSection: View {
     @ObservedObject var model: CloudAccountModel
+    /// The window this section is in, so closing it ends only a sign-in started here.
+    var window: CloudAccountModel.SignInWindow = .settings
     var onDriveReady: (URL) -> Void = { _ in }
     @State private var finderName = CloudDriveSetup.defaultFinderName
 
@@ -35,7 +37,7 @@ struct CloudAccountSection: View {
                     .foregroundStyle(Air.quiet).fixedSize(horizontal: false, vertical: true)
             }
             .multilineTextAlignment(.center)
-            Button("Sign In") { model.signIn(onReady: onDriveReady) }
+            Button("Sign In") { model.signIn(from: window, onReady: onDriveReady) }
                 .controlSize(.extraLarge)
                 .buttonStyle(.airProminent)
                 .disabled(model.isBusy || model.baseURL == nil)

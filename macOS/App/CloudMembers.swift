@@ -82,8 +82,16 @@ struct CloudSeatPresentation: Equatable {
     /// Inviting now buys a seat: the app asks first.
     var invitationBuysSeat: Bool
     var notice: String?
+    /// The workspace has no seats to give (no Team plan yet): the plan comes first, and nobody can be invited until then.
+    var needsTeamPlan = false
+
+    static let teamPlanLine = "Choose a Team plan to invite people."
 
     static func make(seats: Int, used: Int, billedTeam: Bool) -> CloudSeatPresentation {
+        // "1 of 0 seats used… Every seat is taken" would read as a full plan; there is no plan to fill.
+        guard seats > 0 else {
+            return .init(line: teamPlanLine, fraction: nil, full: true, invitationBuysSeat: false, notice: nil, needsTeamPlan: true)
+        }
         let line = "\(used) of \(seats) seat\(seats == 1 ? "" : "s") used"
         let full = used >= seats
         let fraction = seats > 0 ? min(1, max(0, Double(used) / Double(seats))) : nil
@@ -359,12 +367,14 @@ final class CloudMembersModel: ObservableObject {
     nonisolated static func article(_ role: String) -> String { role == ParaAirCloudMemberRole.admin.rawValue || role == ParaAirCloudMemberRole.owner.rawValue ? "an" : "a" }
 }
 
-/// Storage Settings' Members section: the drive's team, its seats and its people. Owners and admins invite, change
-/// roles and remove; everyone else sees who manages it.
+/// Settings' Members page: the drive's team, its seats and its people. Owners and admins invite, change roles and remove;
+/// the page isn't listed for anyone else (SettingsView.managesMembers), and says who manages it if reached anyway.
 struct CloudMembersSection: View {
     @ObservedObject var model: CloudMembersModel
     let workspace: ParaAirCloudMe.Workspace
     let account: CloudAccount
+    /// Settings > Plan, where a Team plan is chosen.
+    var choosePlan: () -> Void = {}
 
     var body: some View {
         AirSection {
@@ -428,7 +438,7 @@ struct CloudMembersSection: View {
                 MemberRow(member: member, rules: model.rules, work: model.work,
                           change: { model.change(member, to: $0) }, remove: { model.requestRemoval(member) })
             }
-            invite
+            if model.seats?.needsTeamPlan != true { invite }
         }
         if let outcome = model.outcome {
             if outcome.problem { ErrorLine(text: outcome.text) }
@@ -438,7 +448,14 @@ struct CloudMembersSection: View {
     }
 
     @ViewBuilder private func seats(_ list: ParaAirCloudMemberList) -> some View {
-        if let seats = model.seats {
+        if let seats = model.seats, seats.needsTeamPlan {
+            LabeledContent {
+                AirButton("Choose a Team plan in Settings > Plan", label: "Choose Plan", action: choosePlan)
+            } label: {
+                Text("Seats")
+                Text(seats.line)
+            }
+        } else if let seats = model.seats {
             VStack(alignment: .leading, spacing: 6) {
                 LabeledContent("Seats") {
                     Text(seats.line).monospacedDigit()

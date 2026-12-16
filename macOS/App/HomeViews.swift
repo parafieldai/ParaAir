@@ -88,7 +88,8 @@ struct DriveHomeContent: View {
         let listsDrives = !presentation.drives.isEmpty
         return VStack(spacing: 0) {
             AirScene(mood: StatusLabel.mood(presentation.status.tone), planeShare: 0.26)
-                .frame(minHeight: 180, maxHeight: .infinity).airHorizonFade()
+                // The switch's picture takes room the valley gives up, so the drives below it still fit.
+                .frame(minHeight: glance.pictured ? 110 : 180, maxHeight: .infinity).airHorizonFade()
             VStack(spacing: Air.Space.section) {
                 DriveHero(name: listsDrives ? "ParaAir" : input.driveName ?? "ParaAir", icon: listsDrives ? nil : details.driveIcon,
                           // Every drive's state is on its own row; a summary over them would only say it twice.
@@ -177,11 +178,20 @@ private struct DriveHero: View {
             if showsStatus, let line = glance.line {
                 Text(line).foregroundStyle(Air.quiet).fixedSize(horizontal: false, vertical: true).padding(.top, Air.Space.sm)
             }
+            // "Use the switch pictured here": the picture is here.
+            if showsStatus, glance.pictured { SwitchPicture().padding(.top, Air.Space.md) }
+            if let note = glance.note {
+                Text(note).font(.callout).foregroundStyle(Air.quiet).fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled).padding(.top, Air.Space.sm)
+            }
             if presentation.showsPrimary {
                 ActionRow(presentation: presentation, actions: actions, explain: glance.more == nil ? nil : explain)
                     .controlSize(.extraLarge).padding(.top, Air.Space.page)
-            } else if glance.more != nil {
-                AirButton("What’s wrong", label: "Details", action: explain).buttonStyle(.airText).padding(.top, Air.Space.md)
+            }
+            // The full wording is one click away whenever there is more than the words above, whatever buttons the row has.
+            if glance.more != nil, !(presentation.showsPrimary && ActionRow.drawsExplain(presentation)) {
+                AirButton("What’s wrong, and what to do", label: glance.moreTitle, action: explain).buttonStyle(.airText)
+                    .padding(.top, Air.Space.md)
             }
         }
         .multilineTextAlignment(.center)
@@ -308,6 +318,8 @@ struct MenuBarPanel: View {
         let glance = HomeGlance.make(presentation, input)
         let listsDrives = !presentation.drives.isEmpty
         let urgent = glance.items.filter { $0.tone == .problem || $0.tone == .attention }
+        // One thing that needs attention, with its own button: its words and the button are here, as in the window.
+        let inline = urgent.count == 1 && urgent[0].action != nil && urgent[0].actionTitle != nil ? urgent.first : nil
         VStack(alignment: .leading, spacing: Air.Space.lg) {
             HStack(spacing: Air.Space.md) {
                 DriveMark(icon: listsDrives ? nil : details.driveIcon, mood: StatusLabel.mood(presentation.status.tone), size: 42)
@@ -317,7 +329,8 @@ struct MenuBarPanel: View {
                     if listsDrives, !presentation.showsPrimary {
                         Text("\(presentation.drives.count) drives").font(.subheadline).foregroundStyle(Air.quiet)
                     } else {
-                        StatusLine(title: glance.title, tone: glance.isNextStep ? .neutral : presentation.status.tone).font(.subheadline)
+                        // A new drive's next step reads calmly; a drive that worked and needs its switch, its OK or a reopen warns.
+                        StatusLine(title: glance.title, tone: glance.isNewDriveStep ? .neutral : presentation.status.tone).font(.subheadline)
                     }
                 }
                 .accessibilityElement(children: .combine)
@@ -327,14 +340,27 @@ struct MenuBarPanel: View {
             if let line = glance.line {
                 Text(line).foregroundStyle(Air.quiet).fixedSize(horizontal: false, vertical: true).help(glance.more ?? "")
             }
+            if glance.pictured { SwitchPicture() }
+            // macOS's own words about the mount that failed: they say what to fix, so they are read, not hovered.
+            if let said = glance.said {
+                Text(said).font(.callout).foregroundStyle(Air.quiet).lineLimit(5).fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled).help(said)
+            }
+            if let note = glance.note {
+                Text(note).font(.callout).foregroundStyle(Air.quiet).fixedSize(horizontal: false, vertical: true)
+            }
             if presentation.showsPrimary { ActionRow(presentation: presentation, actions: actions, fills: true).controlSize(.large) }
             if listsDrives {
                 VStack(spacing: 14) { ForEach(presentation.drives) { DriveListRow(row: $0, perform: actions.drive) } }
             }
             VStack(alignment: .leading, spacing: Air.Space.md) {
                 AirHairline()
-                // The window explains it and has its fix; the panel only says it is there.
-                if !urgent.isEmpty { AttentionLine(items: urgent, open: actions.showHome) }
+                if let inline {
+                    PanelNotice(item: inline, actions: actions)
+                } else if !urgent.isEmpty {
+                    // Several, or one with no button of its own: the window explains each and has its fix.
+                    AttentionLine(items: urgent, open: actions.showHome)
+                }
                 if input.updateTitle != nil, let install = actions.checkForUpdates {
                     UpdateReadyRow(title: input.updateTitle ?? "", install: install)
                 }
@@ -356,6 +382,32 @@ struct MenuBarPanel: View {
             .fixedSize()
             .accessibilityLabel("More")
             .help("More")
+    }
+}
+
+/// The one thing that needs attention, in the panel: what it is, a line on why, and its button.
+private struct PanelNotice: View {
+    let item: HomeGlance.Item
+    let actions: HomeActions
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 0) {
+            AirRowSymbol(name: StatusLabel.symbol(item.tone), color: StatusLabel.color(item.tone)).padding(.top, 1)
+            VStack(alignment: .leading, spacing: 6) {
+                Text(item.title).fixedSize(horizontal: false, vertical: true)
+                if let text = item.line ?? item.more {
+                    Text(text).font(.callout).foregroundStyle(Air.quiet).lineLimit(4).fixedSize(horizontal: false, vertical: true)
+                        .help(item.more ?? text)
+                }
+                if let action = item.action, let title = item.actionTitle {
+                    AirButton(title, label: HomeGlance.button(action, title).label) { actions.perform(action) }
+                        .controlSize(.small).padding(.top, 2)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .airArrival()
+        .accessibilityElement(children: .contain)
     }
 }
 
@@ -464,6 +516,11 @@ struct ActionRow: View {
         if presentation.offersTryAgain { retry } else { actionsFor(presentation.primary) }
     }
 
+    /// The row draws `explain` itself (Fix beside Retry, Details beside a lone main button); otherwise the screen offers it.
+    static func drawsExplain(_ presentation: HomePresentation) -> Bool {
+        presentation.offersTryAgain || presentation.primary.enabled && !presentation.offersCheckAgain && !presentation.offersOpenInFinder
+    }
+
     private var retry: some View {
         AirGlassGroup {
             HStack(spacing: 10) {
@@ -498,7 +555,7 @@ struct ActionRow: View {
                         if presentation.offersOpenInFinder {
                             AirButton("Open in Finder", label: "Open", symbol: "folder", fills: fills) { actions.perform(.openInFinder) }
                         }
-                        if let explain, !presentation.offersCheckAgain, !presentation.offersOpenInFinder {
+                        if let explain, Self.drawsExplain(presentation) {
                             AirButton("Why, and what to do", label: "Details", fills: fills, action: explain)
                         }
                     }
@@ -553,7 +610,7 @@ struct DriveListRow: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("ParaAir stops listing, connecting and renewing this drive. Its files in storage and its state folder on this Mac stay; "
-                 + "Choose State Folder… brings it back.")
+                 + "choosing that folder in Settings > Advanced brings it back.")
         }
     }
 
@@ -616,6 +673,48 @@ struct UpdateReadyRow: View {
         }
         .airArrival()
         .accessibilityElement(children: .contain)
+    }
+}
+
+/// The top of every Settings page while the drive needs something: the home window's few words and its main button, so a
+/// problem shows wherever someone is looking.
+struct SettingsBanner: View {
+    let banner: HomeGlance.Banner
+    let actions: HomeActions
+    /// A page of this window.
+    let openPage: (SettingsPage) -> Void
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: Air.Radius.sheet, style: .continuous)
+        HStack(alignment: .center, spacing: Air.Space.md) {
+            Image(systemName: StatusLabel.symbol(banner.tone)).font(.title3).foregroundStyle(StatusLabel.color(banner.tone))
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(banner.title).fontWeight(.medium).fixedSize(horizontal: false, vertical: true)
+                if let line = banner.line {
+                    Text(line).font(.callout).foregroundStyle(Air.quiet).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .accessibilityElement(children: .combine)
+            Spacer(minLength: Air.Space.sm)
+            button
+        }
+        .padding(.horizontal, Air.Space.lg).padding(.vertical, Air.Space.md)
+        .background(Air.card, in: shape)
+        .overlay(shape.strokeBorder(Air.cardEdge))
+        .accessibilityElement(children: .contain)
+        .airArrival()
+    }
+
+    @ViewBuilder private var button: some View {
+        if let action = banner.action, let title = banner.actionTitle {
+            let label = action == .connectDrive && title == "Try Again" ? "Retry" : HomeGlance.button(action, title).label
+            AirButton(title, label: label) { actions.perform(action) }.buttonStyle(.airProminent)
+        } else if let page = banner.page {
+            AirButton("Open \(page.title) in Settings", label: "Manage") { openPage(page) }
+        } else if banner.showsHome {
+            AirButton("Show in the ParaAir window", label: "Show", action: actions.showHome)
+        }
     }
 }
 

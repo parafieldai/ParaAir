@@ -92,10 +92,22 @@ extension MenuModel {
 
     /// What Settings' own pages show and do: the home window's values and actions, and the switches kept there.
     func settingsHome(openWindow: OpenWindowAction) -> SettingsHome {
-        SettingsHome(input: homeInputs(), details: homeDetails(), actions: homeActions(openWindow: openWindow),
-                     connectAutomatically: Binding(get: { self.mountOnLaunch }, set: { self.mountOnLaunch = $0 }), loginItem: loginItem,
-                     checkUpdatesAutomatically: updater.isAvailable
-                        ? Binding(get: { self.updater.automaticallyChecks }, set: { self.updater.automaticallyChecks = $0 }) : nil)
+        let root = stateRoot
+        // Settings > Drive > Customize opens over Settings, not in the home window behind it.
+        let editor: (() -> AnyView)? = profiles.first.map { profile in
+            { [weak self] in
+                AnyView(DriveAppearanceView(profile: profile, stateRoot: root) { updated in
+                    guard let self else { return }
+                    self.reload()
+                    if self.isMounted(updated) { self.addToSidebar(updated, automatically: false) }
+                })
+            }
+        }
+        return SettingsHome(input: homeInputs(), details: homeDetails(), actions: homeActions(openWindow: openWindow),
+                            connectAutomatically: Binding(get: { self.mountOnLaunch }, set: { self.mountOnLaunch = $0 }), loginItem: loginItem,
+                            checkUpdatesAutomatically: updater.isAvailable
+                                ? Binding(get: { self.updater.automaticallyChecks }, set: { self.updater.automaticallyChecks = $0 }) : nil,
+                            appearanceEditor: editor)
     }
 
     func homeActions(openWindow: OpenWindowAction) -> HomeActions {

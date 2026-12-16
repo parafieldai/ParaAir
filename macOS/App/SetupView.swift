@@ -54,8 +54,10 @@ struct SetupView: View {
 
         private var started: Bool {
             switch account.phase {
-            case .signingIn, .choosingDrive, .signedIn: true
-            case .notConfigured, .signedOut, .failed: false
+            // Only a sign-in under way or its drive choice: an account already signed in with no drive here is a fresh
+            // start, whose question (and its Back) comes first.
+            case .signingIn, .choosingDrive: true
+            case .notConfigured, .signedOut, .failed, .signedIn: false
             }
         }
     }
@@ -119,10 +121,12 @@ private struct SetupScreens: View {
         .ignoresSafeArea(edges: .top)
         .airAnimation(.smooth(duration: 0.45), value: screen)
         .airAnimation(value: showsMore)
-        .onAppear { if glance.opensDetails { showsMore = true } }
+        // A step tried once that didn't take opens its directions, unless its picture says it: the picture comes first, and
+        // both don't fit the window.
+        .onAppear { if glance.opensDetails, !glance.pictured { showsMore = true } }
         // Closing the window gives up on a sign-in started here and still waiting for the browser, as closing Settings does.
-        .onDisappear { if choseCloud, let account = setup.cloud?.account, account.phase == .signingIn { account.cancelSignIn() } }
-        .onChange(of: glance.title) { showsMore = glance.opensDetails }
+        .onDisappear { setup.cloud?.account.cancelSignIn(startedIn: .setup) }
+        .onChange(of: glance.title) { showsMore = glance.opensDetails && !glance.pictured }
         .toolbar {
             if #available(macOS 26.0, *) { ToolbarSpacer(.flexible) } else { ToolbarItem { Spacer() } }
             ToolbarItem(placement: .primaryAction) {
@@ -178,7 +182,7 @@ private struct SetupScreens: View {
             }
         case .signIn:
             if let cloud = setup.cloud {
-                ScrollView { CloudAccountSection(model: cloud.account, onDriveReady: cloud.driveReady) }.scrollBounceBehavior(.basedOnSize)
+                ScrollView { CloudAccountSection(model: cloud.account, window: .setup, onDriveReady: cloud.driveReady) }.scrollBounceBehavior(.basedOnSize)
             }
         case .other:
             if let more = glance.more {
@@ -324,6 +328,9 @@ struct SwitchPicture: View {
                 .resizable().aspectRatio(contentMode: .fit)
                 .clipShape(shape)
                 .overlay(shape.strokeBorder(Air.cardEdge))
+                // Its full height at the width it has: a tight window shrinks the valley above, never the picture.
+                .fixedSize(horizontal: false, vertical: true)
+                .layoutPriority(1)
                 .accessibilityLabel("System Settings, File System Extensions: \(ExtensionSetupGuidance.switchName), switched on")
         }
     }

@@ -391,8 +391,8 @@ struct AirOutlineButtonStyle: PrimitiveButtonStyle {
     }
 }
 
-/// A button in one or two words, with a symbol where it helps. Its full name is its tooltip and what VoiceOver reads, so
-/// a short label never leaves anyone guessing.
+/// A button in one or two words, with a symbol where it helps. Its full name is its tooltip and VoiceOver's hint, so a short
+/// label never leaves anyone guessing; its spoken name starts with the word on it, so Voice Control's "Click Open" finds it.
 struct AirButton: View {
     let name: String
     let label: String
@@ -415,8 +415,12 @@ struct AirButton: View {
             .frame(maxWidth: fills ? .infinity : nil)
         }
         .help(name)
-        .accessibilityLabel(name)
+        .accessibilityLabel(spokenName)
+        .accessibilityHint(spokenName == name ? "" : name)
     }
+
+    /// The full name when it starts with the visible word ("Open in Finder" for Open), else the visible word.
+    var spokenName: String { name.lowercased().hasPrefix(label.lowercased()) ? name : label }
 }
 
 /// Text only, quiet until hovered: for small actions beside a heading.

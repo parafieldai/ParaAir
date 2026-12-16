@@ -82,6 +82,7 @@ struct AddStorageSheet: View {
             }
         } actions: {
             if !model.isReconnecting {
+                // Back forgets the sign-in too, so choosing the same kind again starts over (ConnectionsModel.selectProvider).
                 Button("Back") { model.cancel(); connecting = false; chosen = false }.disabled(connecting)
             } else {
                 AirButton("Add Different Storage Instead", label: "Add New") { model.beginNewConnection(); chosen = false }.disabled(model.isBusy)
@@ -124,10 +125,22 @@ struct AddStorageSheet: View {
     // MARK: Cloudflare R2
 
     @ViewBuilder private var r2Token: some View {
+        // How to connect comes first: someone without an API token signs in instead.
+        if !model.isReconnecting { accessSwitch }
         AirHint("In R2, choose Manage API tokens and create one with Object Read & Write for this bucket. Cloudflare shows the secret only once.",
                 title: "Where to find these", link: ("Open R2 in Cloudflare", "https://dash.cloudflare.com/?to=/:account/r2/overview"))
         AirFieldRow(title: "Account ID") { TextField("Account ID", text: $model.r2AccountID, prompt: Text("32 characters, shown in R2")) }
-        AirFieldRow(title: "Bucket") { TextField("Bucket", text: $model.bucketName, prompt: Text("existing-bucket-name")) }
+        HStack(alignment: .top, spacing: Air.Space.md) {
+            AirFieldRow(title: "Bucket") { TextField("Bucket", text: $model.bucketName, prompt: Text("existing-bucket-name")) }
+            // A bucket made in the EU or US jurisdiction has its own address; the wrong one fails as "bucket not found".
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Location").font(.callout).foregroundStyle(Air.quiet)
+                AirMenuPicker("Bucket location", selection: $model.r2Jurisdiction, value: Self.jurisdictionTitle(model.r2Jurisdiction)) {
+                    ForEach([CloudflareR2Provider.Jurisdiction.standard, .eu, .us], id: \.self) { Text(Self.jurisdictionTitle($0)).tag($0) }
+                }
+            }
+            .fixedSize()
+        }
         AirFieldRow(title: "Access key ID") { SecureField("Access key ID", text: $model.accessKey) }
         AirFieldRow(title: "Secret access key", note: "Kept in this Mac’s Keychain.") { SecureField("Secret access key", text: $model.secretKey) }
     }
@@ -142,7 +155,9 @@ struct AddStorageSheet: View {
             if !model.isReconnecting { accessSwitch }
             if Bundle.main.object(forInfoDictionaryKey: "StreamDriveCloudflareClientID") == nil { developerSignIn }
         } else if model.cloudflareAccounts.isEmpty {
-            Text("No authorized Cloudflare accounts were returned.").foregroundStyle(Air.quiet)
+            Text("No authorized Cloudflare accounts were returned. Sign in again and allow access to an account with R2.")
+                .foregroundStyle(Air.quiet).fixedSize(horizontal: false, vertical: true)
+            signInAgain
         } else {
             LabeledContent("Account") {
                 AirMenuPicker("Account", selection: Binding(get: { model.cloudflareAccountID }, set: { model.selectCloudflareAccount($0) }),
@@ -153,6 +168,19 @@ struct AddStorageSheet: View {
             }
             .disabled(model.isReconnecting)
             if !model.cloudflareAccountID.isEmpty { cloudflareBucket }
+            signInAgain
+        }
+    }
+
+    /// Signed in, perhaps as the wrong person or with too little access: signing in again is always one click away.
+    private var signInAgain: some View {
+        HStack(spacing: Air.Space.sm) {
+            Text(model.provider == .awsS3 ? "Signed in to AWS." : "Signed in to Cloudflare.").font(.callout).foregroundStyle(Air.quiet)
+            AirButton(model.provider == .awsS3 ? "Sign in to AWS again" : "Sign in to Cloudflare again", label: "Sign In Again") {
+                model.provider == .awsS3 ? model.signInAWS() : model.signInCloudflare()
+            }
+            .buttonStyle(.airText)
+            .disabled(model.isBusy || model.provider == .awsS3 && (model.awsStartURL.isEmpty || model.awsSSORegion.isEmpty))
         }
     }
 
@@ -203,7 +231,9 @@ struct AddStorageSheet: View {
                 .disabled(model.isReconnecting)
             AirFieldRow(title: "Identity Center region") { TextField("Identity Center region", text: $model.awsSSORegion, prompt: Text("us-east-1")) }
         } else if model.awsAccounts.isEmpty {
-            Text("No AWS accounts are assigned to this sign-in.").foregroundStyle(Air.quiet)
+            Text("No AWS accounts are assigned to this sign-in. Sign in again as someone with an account assigned, or ask your administrator.")
+                .foregroundStyle(Air.quiet).fixedSize(horizontal: false, vertical: true)
+            signInAgain
         } else {
             LabeledContent("Account") {
                 AirMenuPicker("AWS account", selection: Binding(get: { model.awsAccountID }, set: { model.selectAWSAccount($0) }),
@@ -229,6 +259,7 @@ struct AddStorageSheet: View {
                 TextField("Bucket region", text: $model.bucketRegion, prompt: Text("us-west-2"))
             }
             .disabled(model.isReconnecting)
+            signInAgain
         }
     }
 
@@ -258,18 +289,14 @@ struct AddStorageSheet: View {
     private var more: some View {
         DisclosureGroup("More options", isExpanded: $showsMore) {
             VStack(alignment: .leading, spacing: 18) {
-                AirFieldRow(title: "Name in ParaAir") { TextField("Name", text: $model.connectionName, prompt: Text("Shown in ParaAir")) }
-                if model.provider == .cloudflareR2, !signsIn {
-                    LabeledContent("Bucket location") {
-                        AirMenuPicker("Bucket location", selection: $model.r2Jurisdiction, value: Self.jurisdictionTitle(model.r2Jurisdiction)) {
-                            ForEach([CloudflareR2Provider.Jurisdiction.standard, .eu, .us], id: \.self) { Text(Self.jurisdictionTitle($0)).tag($0) }
-                        }
-                    }
+                AirFieldRow(title: "Name in ParaAir", note: "Starts as the bucket’s name.") {
+                    TextField("Name", text: $model.connectionName, prompt: Text("Shown in ParaAir"))
                 }
                 if model.provider == .backblazeB2 || model.provider == .customS3 {
                     AirFieldRow(title: "Session token (optional)") { SecureField("Session token", text: $model.sessionToken) }
                 }
-                if model.provider == .cloudflareR2, !model.isReconnecting { accessSwitch }
+                // Signed in with Cloudflare: the way back to an API token, out of the way of the bucket choice.
+                if model.provider == .cloudflareR2, signsIn, !model.isReconnecting { accessSwitch }
             }
         }
     }
