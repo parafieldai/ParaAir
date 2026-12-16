@@ -4,7 +4,8 @@
 Times HTTPS requests with curl: time to first byte for small requests to the ParaAir Cloud service, the
 Cloudflare API (which bring-your-own R2 drives signed in with Cloudflare use) and Backblaze B2's S3 endpoint,
 and bulk download and upload rates against Cloudflare's public speed test. curl takes whatever route the
-system gives a command-line tool; pass --proxy to take another one. Reports the median and the spread.
+system gives a command-line tool; pass --proxy to take another one, or --curl to run a copy of curl under its own
+name (a per-process proxy rule can then route it like the drive under test). Reports the median and the spread.
 """
 import argparse
 import json
@@ -26,8 +27,11 @@ def summary(values):
     return {"median": statistics.median(values), "min": min(values), "max": max(values), "n": len(values)} if values else None
 
 
+CURL = "curl"
+
+
 def curl(url, proxy, *extra):
-    cmd = ["curl", "-sS", "-o", "/dev/null", "-w", FORMAT, "--max-time", "120", *extra, url]
+    cmd = [CURL, "-sS", "-o", "/dev/null", "-w", FORMAT, "--max-time", "120", *extra, url]
     if proxy:
         cmd[1:1] = ["--proxy", proxy]
     process = subprocess.run(cmd, capture_output=True, text=True, timeout=150)
@@ -46,15 +50,18 @@ def bulk_ok(result, field, size):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--proxy", help="curl --proxy value, for a route other than the default")
+    parser.add_argument("--curl", default="curl", help="curl binary to run (a renamed copy can match its own route rule)")
     parser.add_argument("--samples", type=int, default=7)
     parser.add_argument("--bulk-mib", type=int, default=64)
     parser.add_argument("--bulk-samples", type=int, default=3)
     args = parser.parse_args()
-    report = {"proxy": args.proxy, "ttfbMilliseconds": {}, "bulk": {}}
-    trace = subprocess.run(["curl", "-sS", "--max-time", "20"] + (["--proxy", args.proxy] if args.proxy else []) +
+    global CURL
+    CURL = args.curl
+    report = {"proxy": args.proxy, "curl": args.curl, "ttfbMilliseconds": {}, "bulk": {}}
+    trace = subprocess.run([CURL, "-sS", "--max-time", "20"] + (["--proxy", args.proxy] if args.proxy else []) +
                            ["https://cloud.parafield.ai/cdn-cgi/trace"], capture_output=True, text=True)
     report["cloudflareTrace"] = {k: v for k, v in (line.split("=", 1) for line in trace.stdout.splitlines() if "=" in line)
-                                 if k in ("colo", "loc", "http", "tls")}
+                                 if k in ("colo", "loc", "http", "tls", "ip")}
     for name, url in TTFB_TARGETS.items():
         curl(url, args.proxy)  # warm DNS and the route; not counted
         runs = [curl(url, args.proxy) for _ in range(args.samples)]
