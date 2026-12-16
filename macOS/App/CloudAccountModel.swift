@@ -270,9 +270,10 @@ final class CloudAccountModel: ObservableObject {
     /// Opens the loopback PKCE sign-in. `onReady` receives the state folder once a drive
     /// is ready there: at once for an account that already has a drive, otherwise after
     /// the drive choice.
-    func signIn(onReady: @escaping (URL) -> Void = { _ in }) {
+    func signIn(from window: SignInWindow = .settings, onReady: @escaping (URL) -> Void = { _ in }) {
         guard !isBusy, let issuer = baseURL else { return }
         switch phase { case .signingIn, .choosingDrive: return; default: break }
+        signInWindow = window
         let id = UUID(); generation = id
         message = nil; authorizationURL = nil; phase = .signingIn
         let root = stateRoot, policy = policy, vault = dependencies.cloudVault
@@ -322,6 +323,17 @@ final class CloudAccountModel: ObservableObject {
                 self.phase = .failed(Self.message(error))
             }
         }
+    }
+
+    /// Where a sign-in was started: closing that window gives up on one still waiting for the browser; closing another
+    /// window leaves it running.
+    enum SignInWindow: Equatable { case settings, setup }
+    private(set) var signInWindow: SignInWindow?
+
+    /// Closing `window` ends the sign-in it started, and only that one.
+    func cancelSignIn(startedIn window: SignInWindow) {
+        guard signInWindow == window else { return }
+        cancelSignIn()
     }
 
     func cancelSignIn() {

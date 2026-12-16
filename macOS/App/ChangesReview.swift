@@ -35,7 +35,7 @@ struct ChangesReviewView: View {
                 Text("These changes can’t upload by themselves. Until you choose, your copy stays on this Mac.")
                     .foregroundStyle(Air.quiet).fixedSize(horizontal: false, vertical: true)
                 if decisions.count > Self.listLimit {
-                    ScrollView { list }.frame(height: CGFloat(Self.listLimit) * 68 + 34)
+                    ScrollView { list }.frame(height: CGFloat(Self.listLimit) * 84 + 34)
                 } else {
                     list
                 }
@@ -49,7 +49,7 @@ struct ChangesReviewView: View {
     private var list: some View {
         AirRows {
             ForEach(decisions) { decision in
-                ReviewRow(decision: decision, reason: reason(decision), detail: detail(decision), busy: busyPath == decision.path,
+                ReviewRow(decision: decision, reason: reason(decision), facts: facts(decision), detail: detail(decision), busy: busyPath == decision.path,
                           enabled: busyPath == nil, actions: actions)
             }
         }
@@ -74,7 +74,13 @@ struct ChangesReviewView: View {
         case .refused(cloud: false): parts.append("Not uploaded: \(ownerName ?? "another Mac") took over this drive")
         case .forbidden: parts.append("Not uploaded: your access here doesn’t allow this change")
         }
-        if let folder = decision.folder { parts.append("in " + folder) }
+        return (parts + [facts(decision)]).joined(separator: " · ")
+    }
+
+    /// Where it is, its size and when it was made: "In Footage/Day 2 · 4.2 GB · changed 3 hours ago".
+    func facts(_ decision: PendingDecision) -> String {
+        var parts: [String] = []
+        parts.append(decision.folder.map { "In " + $0 } ?? "At the top of the drive")
         parts.append(ByteCountFormatter.string(fromByteCount: decision.size, countStyle: .file))
         if let modified = decision.modified {
             let formatter = RelativeDateTimeFormatter()
@@ -88,7 +94,9 @@ struct ChangesReviewView: View {
 private struct ReviewRow: View {
     let decision: PendingDecision
     let reason: String
-    /// The whole story (its folder, size and age), as the row's tooltip.
+    /// Its folder, size and age, on a line of their own.
+    let facts: String
+    /// The whole story, as the row's tooltip and spoken name.
     let detail: String
     let busy: Bool
     let enabled: Bool
@@ -104,6 +112,7 @@ private struct ReviewRow: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text(decision.name).fontWeight(.medium).foregroundStyle(Air.ink).lineLimit(1).truncationMode(.middle)
                 Text(reason).foregroundStyle(Air.quiet).lineLimit(1)
+                Text(facts).font(.callout).foregroundStyle(Air.quiet).lineLimit(2).fixedSize(horizontal: false, vertical: true)
             }
             .help(detail)
             .accessibilityElement(children: .ignore)
@@ -113,10 +122,11 @@ private struct ReviewRow: View {
             // A change refused to this member may still be welcome as a new file (a folder where members may only
             // create), and can always be kept outside the drive.
             if decision.kind == .conflict || decision.kind == .forbidden {
-                Button("Save Copy") { actions.saveCopy(decision) }
+                // Each asks something first (a name, a folder), so each ends in an ellipsis.
+                Button("Save Copy…") { actions.saveCopy(decision) }
             }
             if decision.kind != .conflict {
-                Button("Export") { actions.export(decision) }
+                Button("Export…") { actions.export(decision) }
             }
             // A fixed slot for the last action, so the actions line up from row to row whichever pair a row offers.
             Button(decision.kind == .conflict ? "Keep Theirs" : "Discard Mine") { actions.discard(decision) }

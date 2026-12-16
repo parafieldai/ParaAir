@@ -103,7 +103,7 @@ final class MenuModel: ObservableObject {
     @Published private var connectionErrors: [String: String] = [:]
     @Published private var connectionOutcomes: [String: RenewalOutcome] = [:]
     @Published private var cloudOutcomes: [String: RenewalOutcome] = [:]
-    /// The selected folder's ParaAir Cloud account, shared with Storage Settings.
+    /// The selected folder's ParaAir Cloud account, shared with Settings.
     @Published private(set) var cloudAccount: CloudAccountModel
     let activity = DriveActivityMonitor(isMounted: { profile in
         profile.mountPoint.map { ParaAirVolumes.mountedPaths().contains($0) } ?? false
@@ -206,7 +206,7 @@ final class MenuModel: ObservableObject {
         didSet { if volumesHelperState != oldValue { updatePermissionWatch() } }
     }
     @Published var sidebarMessage: String?
-    /// Presentation requests shared by the home window, menu bar panel and Storage Settings.
+    /// Presentation requests shared by the home window, menu bar panel and Settings.
     @Published var appearanceOpen = false
     /// The sheet listing conflicts and refused changes, and the file whose decision is running.
     @Published var reviewOpen = false
@@ -501,7 +501,7 @@ final class MenuModel: ObservableObject {
     /// nothing in them waits to upload: Remove from List, done for the person, so a signed-out account's drive doesn't
     /// stay listed as needing sign-in. Never the selected folder, and never a folder holding another kind of drive.
     /// `accountID`: only that account's folders (after its sign-out); nil: any signed-out account's (after switching
-    /// to another folder). Their files in storage and their state folders stay; Choose State Folder… brings them back.
+    /// to another folder). Their files in storage and their state folders stay; choosing a folder in Settings > Advanced brings it back.
     func forgetSignedOutFolders(accountID: String? = nil) {
         let selected = stateRoot.standardizedFileURL
         let candidates = knownStateRoots().filter { $0 != selected && mountingFolder != $0.path }
@@ -862,14 +862,14 @@ final class MenuModel: ObservableObject {
     }
 
     private static func otherDriveNotice(_ profile: DriveProfile, root: URL) -> String {
-        "“\(profile.finderName)” didn’t connect at login. Choose its state folder, \(root.path), with Choose State Folder… to review it."
+        "“\(profile.finderName)” didn’t connect at login. Choose its state folder, \(root.path), in Settings > Advanced to review it."
     }
 
     private static func otherDriveUnpaidNotice(_ profile: DriveProfile, root: URL, step: ParaAirCloudStorageStep?) -> String {
         if let days = step?.trialDays {
-            return "“\(profile.finderName)” has no storage yet. Choose its state folder, \(root.path), with Choose State Folder… to start your \(days)-day free trial."
+            return "“\(profile.finderName)” has no storage yet. Choose its state folder, \(root.path), in Settings > Advanced to start your \(days)-day free trial."
         }
-        return "“\(profile.finderName)” has no storage yet. Choose its state folder, \(root.path), with Choose State Folder… to choose a plan."
+        return "“\(profile.finderName)” has no storage yet. Choose its state folder, \(root.path), in Settings > Advanced to choose a plan."
     }
 
     /// The first drive of another folder that didn't connect at login.
@@ -894,7 +894,7 @@ final class MenuModel: ObservableObject {
     }
 
     /// Remove from List: ParaAir forgets another folder's drive. It is no longer listed, renewed, mounted at login or
-    /// followed for changes. Its files in storage and its state folder stay, and Choose State Folder… brings it back.
+    /// followed for changes. Its files in storage and its state folder stay, and choosing that folder in Settings > Advanced brings it back.
     /// Never the selected folder, nor a drive that is mounted or mounting.
     func requestForgetKnownFolder(_ url: URL) {
         let initial = ParaAirVolumes.mountedByStateRoot()
@@ -1507,11 +1507,17 @@ final class MenuModel: ObservableObject {
             // Right after an update macOS turns the switch off (seen on 27.3: FSKit rewrote its enabled list as Sparkle
             // swapped the app, before ParaAir re-registered anything). Say so plainly; no polling waits for it.
             extensionOffAfterUpdate = launchedNewBuild
-            // Show the one-click step at once, once per launch: the drives that were connected wait for it.
+            // Show the one-click step at once, once per launch: the drives that were connected wait for it. Only when the
+            // home window has it to show (setup's switch step, or the notice beside a mounted drive); otherwise the next
+            // check tries again, so the window never opens on a screen that doesn't mention the switch.
             if !shownTurnedOff {
-                shownTurnedOff = true
-                AppLog.setup.notice("extension was on before and is off now afterUpdate=\(self.launchedNewBuild); showing the switch step")
-                windowRequest = "connections"
+                if HomePresentation.make(homeInputs()).asksForSwitch {
+                    shownTurnedOff = true
+                    AppLog.setup.notice("extension was on before and is off now afterUpdate=\(self.launchedNewBuild); showing the switch step")
+                    windowRequest = "connections"
+                } else {
+                    AppLog.setup.notice("extension was on before and is off now afterUpdate=\(self.launchedNewBuild); no screen shows the switch yet")
+                }
             }
         }
         AppLog.setup.notice("extension refresh trigger=\(trigger, privacy: .public) state=\(String(describing: self.extensionState), privacy: .public) matchingModules=\(self.matchingModuleCount)")
@@ -1775,19 +1781,19 @@ final class MenuModel: ObservableObject {
         if let error = renewal.errors[id], renewal.outcomes[id]?.blocksAutoMount ?? true { return error }
         guard renewal.outcomes[id]?.blocksAutoMount != true,
               let record = try? ConnectionStore(root: root).load(id), record.state == .storageReady else {
-            return "Reconnect your saved storage connection in Storage settings."
+            return "Reconnect your saved storage connection in Settings > My Storage."
         }
         return nil
     }
     private func cloudIssue(_ profile: DriveProfile, root: URL, outcomes: [String: RenewalOutcome]) -> String? {
         guard let id = profile.cloudAccountID, let account = try? CloudAccountStore(root: root).load(id),
               account.state == .signedIn else {
-            return "Sign in to ParaAir Cloud in Storage Settings."
+            return "Sign in to ParaAir Cloud in Settings > Account."
         }
         switch outcomes[id] {
-        case .authorizationEnded?: return "Your ParaAir Cloud sign-in ended. Sign in again in Storage Settings."
+        case .authorizationEnded?: return "Your ParaAir Cloud sign-in ended. Sign in again in Settings > Account."
         case let outcome? where outcome.blocksAutoMount:
-            return "ParaAir Cloud sign-in couldn’t be renewed. Sign in again in Storage Settings."
+            return "ParaAir Cloud sign-in couldn’t be renewed. Sign in again in Settings > Account."
         default: return nil
         }
     }

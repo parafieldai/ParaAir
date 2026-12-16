@@ -109,6 +109,9 @@ final class OAuthRenewalTests: XCTestCase {
             let report = await ConnectionRenewal(root: root, vault: vault, transport: RenewalTransport(replies)).renewDueConnections()
             XCTAssertTrue(report.renewed.isEmpty); XCTAssertNotNil(report.errors[record.id])
             XCTAssertFalse(report.errors[record.id]!.contains("secret-must-not-leak"))
+            // The app's Settings window has no Connections or Storage Settings page any more.
+            XCTAssertFalse(report.errors[record.id]!.contains("Connections") || report.errors[record.id]!.contains("Storage Settings")
+                           || report.errors[record.id]!.contains("Storage settings"), report.errors[record.id]!)
             XCTAssertEqual(try vault.load(id: record.id).oauth, previous.oauth)
             XCTAssertEqual(try store.load(record.id).state, .storageReady)
         }
@@ -158,6 +161,7 @@ final class OAuthRenewalTests: XCTestCase {
             XCTAssertNotEqual(outcome, .changed)
             let message = try XCTUnwrap(report.errors[record.id])
             XCTAssertFalse(message.contains("changed during renewal"), message)
+            XCTAssertEqual(message, "Saved credentials belong to a different storage target. Sign in again in Settings > My Storage.")
             XCTAssertTrue(report.renewed.isEmpty)
         }
         XCTAssertEqual(try vault.load(id: record.id).oauth, previous.oauth)
@@ -208,7 +212,7 @@ final class OAuthRenewalTests: XCTestCase {
         XCTAssertEqual(saved.s3?.accessKey, "prior-key"); XCTAssertEqual(saved.storageExpiresAt, previous.storageExpiresAt)
     }
 
-    private let registrationMessage = "This build has no Cloudflare OAuth client registration, so sign-in can't be renewed. Add the public client ID in Storage Settings, or rebuild with STREAMDRIVE_CLOUDFLARE_CLIENT_ID."
+    private let registrationMessage = "This build has no Cloudflare OAuth client registration, so sign-in can't be renewed. Add the public client ID in Settings > My Storage, or rebuild with STREAMDRIVE_CLOUDFLARE_CLIENT_ID."
 
     func testMissingCloudflareRegistrationIsReportedDistinctlyWithoutNetwork() async throws {
         let root = try fixture(registration: false), store = ConnectionStore(root: root), vault = TestConnectionVault(), record = record()

@@ -44,6 +44,8 @@ struct SettingsHome {
     var loginItem: LoginItemModel?
     /// Sparkle's automatic check setting; nil where the updater isn't available.
     var checkUpdatesAutomatically: Binding<Bool>?
+    /// The drive's name and icon editor, shown as a sheet of this window; nil falls back to `actions.editAppearance`.
+    var appearanceEditor: (() -> AnyView)? = nil
 }
 
 /// Settings: a sidebar of topics and one page at a time, so nobody meets every setting at once. Anything else in ParaAir
@@ -108,8 +110,8 @@ struct SettingsView: View {
         .onChange(of: cloud.planSheetPresented) { _, shown in if shown { page = .plan } }
         .onChange(of: reconnectRequest) { applyReconnectRequest() }
         .onChange(of: storage.isBusy) { applyReconnectRequest() }
-        // A sign-in running in setup's window isn't this window's to end.
-        .onDisappear { storage.cancel(); if shown == .account { cloud.cancelSignIn() } }
+        // Only a sign-in this window started ends with it: one running in setup's window isn't this window's to end.
+        .onDisappear { storage.cancel(); cloud.cancelSignIn(startedIn: .settings) }
         // The members list also decides how many seats a team's plan starts with, so it loads whichever page is shown.
         .onChange(of: cloud.workspace, initial: true) { loadMembers() }
         .onChange(of: cloud.signedInAccount) { loadMembers() }
@@ -127,10 +129,16 @@ struct SettingsView: View {
     // MARK: - Sidebar
 
     /// The pages that apply: a drive's page once there is one, the plan once signed in, members for a team.
+    /// Members is a page for a team's owners and admins; everyone else has nothing to do there.
+    static func managesMembers(_ workspace: ParaAirCloudMe.Workspace?) -> Bool {
+        guard let workspace, workspace.kind == "team" else { return false }
+        return CloudMemberRules(viewerRole: ParaAirCloudMemberRole(rawValue: workspace.role), viewerUserID: "", ownerCount: 0).canManage
+    }
+
     private var pages: [[SettingsPage]] {
         let signedIn = cloud.signedInAccount != nil
         return [home == nil ? [] : [.general] + (home?.input.hasDrive == true ? [.drive] : []),
-                [.account] + (signedIn ? [.plan] : []) + (signedIn && cloud.workspace?.kind == "team" ? [.members] : []),
+                [.account] + (signedIn ? [.plan] : []) + (signedIn && Self.managesMembers(cloud.workspace) ? [.members] : []),
                 [.storage],
                 home == nil ? [] : [.advanced, .help]]
     }
@@ -160,6 +168,10 @@ struct SettingsView: View {
             VStack(alignment: .leading, spacing: Air.Space.section) {
                 // In the window the page's name is in the title bar, as System Settings has it.
                 if !live { Text(shown.title).airDisplay(Air.Size.title) }
+                // What the home window says needs attention, on every page: the Settings window is sometimes the only one open.
+                if let home, let banner = HomeGlance.banner(for: home.input) {
+                    SettingsBanner(banner: banner, actions: home.actions) { page = $0 }
+                }
                 content
             }
             .frame(maxWidth: 520, alignment: .leading)
@@ -181,7 +193,7 @@ struct SettingsView: View {
         case .general: if let home { GeneralPage(home: home) }
         case .drive: if let home { DrivePage(home: home) }
         case .account:
-            CloudAccountSection(model: cloud) { root in
+            CloudAccountSection(model: cloud, window: .settings) { root in
                 let needsPlan = cloud.storageStep.offersCheckout
                 onCloudDriveReady(root)
                 if !needsPlan, !cloud.planSheetPresented { openWindow(id: "connections") }
@@ -190,7 +202,7 @@ struct SettingsView: View {
         case .members:
             // A team drive's people, for its owners and admins.
             if let account = cloud.signedInAccount, let workspace = cloud.workspace {
-                CloudMembersSection(model: cloud.members, workspace: workspace, account: account)
+                CloudMembersSection(model: cloud.members, workspace: workspace, account: account) { page = .plan }
             }
         case .storage: StoragePage(model: storage, result: $storageResult) { storageResult = nil; addingStorage = true }
         case .advanced: if let home { AdvancedPage(home: home, cloud: cloud) }
@@ -272,12 +284,17 @@ private struct GeneralPage: View {
 
 private struct DrivePage: View {
     let home: SettingsHome
+    @State private var customizing = false
 
     var body: some View {
         let input = home.input, details = home.details, actions = home.actions
         AirSection {
             LabeledContent {
-                AirButton("Change the drive’s name and icon", label: "Customize", action: actions.editAppearance).disabled(!details.canEditAppearance)
+                // In this window, over this page: the home window may be closed or behind.
+                AirButton("Change the drive’s name and icon", label: "Customize") {
+                    if home.appearanceEditor != nil { customizing = true } else { actions.editAppearance() }
+                }
+                .disabled(!details.canEditAppearance)
             } label: {
                 Text(input.driveName ?? "Drive")
                 Text(details.storageSummary ?? "Saved storage connection")
@@ -290,9 +307,9 @@ private struct DrivePage: View {
                 Text("Location")
                 Text(input.mounted ? details.mountPath ?? "Mounted" : "Not connected")
             }
-            if input.mounted {
+            if input.mounted || input.sidebarMessage != nil {
                 LabeledContent {
-                    AirButton("Add to Finder’s sidebar", label: "Add", action: actions.addToSidebar)
+                    if input.mounted { AirButton("Add to Finder’s sidebar", label: "Add", action: actions.addToSidebar) }
                 } label: {
                     Text("Finder sidebar")
                     if let note = input.sidebarMessage { Text(note) }
@@ -301,6 +318,7 @@ private struct DrivePage: View {
         } header: {
             Text("In Finder")
         }
+        .sheet(isPresented: $customizing) { home.appearanceEditor?() }
         if let backup = input.indexBackup {
             AirSection {
                 LabeledContent {
@@ -330,10 +348,12 @@ private struct AdvancedPage: View {
                 Text(home.details.stateFolder).textSelection(.enabled)
             }
             LabeledContent {
-                AirButton("File System Extension Settings", label: "Open", action: actions.openExtensionSettings)
+                let on = home.input.extensionState == .enabled
+                AirButton(on ? "File System Extension Settings" : "Turn on \(ExtensionSetupGuidance.switchName) in System Settings",
+                          label: on ? "Open" : "Turn On", action: actions.openExtensionSettings)
             } label: {
                 Text("File system extension")
-                Text("ParaAir’s switch in System Settings.")
+                Text(Self.extensionLine(home.input))
             }
             LabeledContent {
                 AirButton("Refresh Status", label: "Refresh", action: actions.refresh)
@@ -351,6 +371,18 @@ private struct AdvancedPage: View {
             }
         }
         if cloud.policy.allowsLoopbackHTTP { CloudDeveloperAddress(model: cloud) }
+    }
+
+    /// The switch as FSKit last reported it, and what to do when it isn't on.
+    static func extensionLine(_ input: HomeInputs) -> String {
+        switch input.extensionState {
+        case .enabled: return "On"
+        case .disabled: return "Off. Turn it on in System Settings."
+        case .unchecked: return input.checkingExtension ? "Checking…" : "Not checked yet"
+        case .notDiscovered: return "Not listed by macOS yet. Quit and reopen ParaAir."
+        case .ambiguous: return "More than one ParaAir is installed. Keep the one in Applications."
+        case .failed: return "macOS didn’t answer. Refresh to check again."
+        }
     }
 }
 
@@ -433,7 +465,13 @@ private struct StoragePage: View {
                 }
             }
             if let error = model.error { ErrorLine(text: error) }
-            Button("Add Storage", systemImage: "plus") { acted = false; edit() }.controlSize(.large)
+            HStack(spacing: Air.Space.md) {
+                Button("Add Storage", systemImage: "plus") { acted = false; edit() }.controlSize(.large)
+                Spacer(minLength: 0)
+                // A connection renewed or added elsewhere (the paraair command line, another window) shows without reopening.
+                AirButton("Refresh the list of saved storage", label: "Refresh", symbol: "arrow.clockwise") { model.reload() }
+                    .buttonStyle(.airText).disabled(model.isBusy)
+            }
         }
     }
 }
@@ -450,8 +488,7 @@ private struct SavedConnectionRow: View {
             Image(systemName: connection.provider.symbol).font(.title3).foregroundStyle(Air.quiet).frame(width: 24).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 3) {
                 Text(connection.name).fontWeight(.medium)
-                Text(connection.state == .storageReady ? connection.bucket ?? connection.providerTitle : ConnectionsModel.stateTitle(connection.state))
-                    .foregroundStyle(Air.quiet)
+                Text(Self.subtitle(connection)).foregroundStyle(Air.quiet)
             }
             .help([connection.providerTitle, ConnectionsModel.stateTitle(connection.state), connection.bucket].compactMap { $0 }.joined(separator: " · "))
             .accessibilityElement(children: .combine)
@@ -472,6 +509,14 @@ private struct SavedConnectionRow: View {
             .menuStyle(.button).buttonStyle(.airText).menuIndicator(.hidden).fixedSize()
             .accessibilityLabel("More for \(connection.name)")
         }
+    }
+}
+
+extension SavedConnectionRow {
+    /// "Cloudflare R2 · studio-footage"; a connection that needs something says so first ("Sign-in required · …").
+    static func subtitle(_ connection: StorageConnection) -> String {
+        let place = [connection.providerTitle, connection.bucket].compactMap { $0 }.joined(separator: " · ")
+        return connection.state == .storageReady ? place : "\(ConnectionsModel.stateTitle(connection.state)) · \(place)"
     }
 }
 

@@ -113,6 +113,8 @@ struct HomePresentation: Equatable {
     /// and refuse every file) and offers the trial instead.
     static let startTrialTitle = "Start your free trial"
     static let choosePlanTitle = "Choose a plan"
+    /// A payment page for the plan is open and not paid yet (CloudUsage.pendingCheckout).
+    static let paymentOpenDetail = "Your payment page is still open. Finish paying there to give this drive storage, or choose another plan."
 
     enum Action: Equatable {
         case addStorage, createDrive, signInAgain, openSystemSettings, connectDrive, openInFinder
@@ -170,12 +172,12 @@ struct HomePresentation: Equatable {
         var actionTitle: String?
         /// Why it needs sign-in or didn't connect, as a sentence that follows its name.
         var issue: String?
-        /// Its folder becomes the selected one first: Storage Settings shows the selected folder's connections.
+        /// Its folder becomes the selected one first: Settings shows the selected folder's connections.
         var switchesFolder = false
         /// False while the action can't run yet (a mount or drive creation is running).
         var enabled = true
         /// Remove from List… is offered: another folder's drive that isn't mounted or connecting. The selected drive
-        /// never is (Choose State Folder… replaces it).
+        /// never is (choosing another state folder in Settings > Advanced replaces it).
         var removable = false
     }
     static let selectedDriveID = "selected"
@@ -305,6 +307,7 @@ struct HomePresentation: Equatable {
                 result = .init(status: .init(title: Self.noStorageTitle,
                                              // Only the owner can start a plan; anyone else is sent to them.
                                              detail: control == nil ? cloud.billing.noStorageDetail ?? "Ask the workspace owner to choose a ParaAir Cloud plan to add files to this drive."
+                                                 : control?.title == CloudBillingPresentation.finishPayment.title ? Self.paymentOpenDetail
                                                  : cloud.workspace?.billing?.trialDays.map {
                                                      "Start your \($0)-day free trial to add files to this drive. Nothing is charged before it ends."
                                                  } ?? "Choose a ParaAir Cloud plan to add files to this drive.",
@@ -357,7 +360,7 @@ struct HomePresentation: Equatable {
             // Setup's next step for a new drive with no storage yet: the trial, before the drive goes into Finder.
             let days = cloud.workspace?.billing?.trialDays
             result = .init(status: .init(title: days == nil ? Self.choosePlanTitle : Self.startTrialTitle,
-                                         detail: days.map { "Your ParaAir Cloud drive is ready. Start your \($0)-day free trial to give it storage, and ParaAir puts it in Finder. Nothing is charged before the trial ends." }
+                                         detail: control.title == CloudBillingPresentation.finishPayment.title ? Self.paymentOpenDetail : days.map { "Your ParaAir Cloud drive is ready. Start your \($0)-day free trial to give it storage, and ParaAir puts it in Finder. Nothing is charged before the trial ends." }
                                              ?? "Your ParaAir Cloud drive is ready. Choose a plan to give it storage, and ParaAir puts it in Finder.",
                                          tone: .attention),
                            primary: .init(action: .choosePlan, title: control.title))
@@ -395,7 +398,8 @@ struct HomePresentation: Equatable {
 
         if let error = input.error { result.notices.append(.init(id: "error", text: error, tone: .problem)) }
         if let copies = otherCopiesNotice(input.otherCopies) { result.notices.append(copies) }
-        // The no-storage status already says what the billing notice would; the notice stays in Storage Settings.
+        if input.mounted, let off = extensionOffNotice(input, drives: 1) { result.notices.insert(off, at: 0) }
+        // The no-storage status already says what the billing notice would; the notice stays in Settings > Plan.
         let suppressesBilling = [Self.noStorageTitle, Self.startTrialTitle, Self.choosePlanTitle].contains(result.status.title)
         result.notices += selectedDriveNotices(input, named: nil, mountDrive: nil, billing: !suppressesBilling,
                                                listed: false)
@@ -432,6 +436,7 @@ struct HomePresentation: Equatable {
 
         if let error = input.error { result.notices.append(.init(id: "error", text: error, tone: .problem)) }
         if let copies = otherCopiesNotice(input.otherCopies) { result.notices.append(copies) }
+        if anyMounted, let off = extensionOffNotice(input, drives: rows.count) { result.notices.insert(off, at: 0) }
         if !input.hasDrive, let connection = input.readyConnectionName {
             result.notices.append(.init(id: "ready-connection", text: "\(connection) is ready. Create a drive to see it in Finder.",
                                         tone: .neutral, action: .createDrive, actionTitle: "Create Drive…"))
@@ -521,7 +526,7 @@ struct HomePresentation: Equatable {
         let failed = rows.filter { $0.state == .off && $0.issue != nil }
         if !rows.isEmpty, signIn.count == rows.count {
             return .init(title: "Storage access needed",
-                         detail: rows.count == 1 ? "Sign in again in Storage Settings to connect \(rows[0].name)."
+                         detail: rows.count == 1 ? "Sign in again in Settings > \(rows[0].storage.hasPrefix(cloudStoragePrefix) ? "Account" : "My Storage") to connect \(rows[0].name)."
                              : "None of your drives can reach its storage. Sign in again for each one below.",
                          tone: .problem)
         }
@@ -584,6 +589,31 @@ struct HomePresentation: Equatable {
             notices.append(named(.init(id: "index-backup", text: problem, tone: .attention)))
         }
         return notices
+    }
+
+    static let extensionOffID = "extension-off"
+    static let extensionOffActionTitle = "Open System Settings"
+
+    /// The switch is off while a drive is still mounted: macOS keeps a mounted drive open, so the status reads Connected,
+    /// yet the next mount (after an eject, a restart or a sign-in) fails. Said once, beside the status, with the button
+    /// that opens the switch. `drives`: how many drives are listed, for the wording.
+    static func extensionOffNotice(_ input: HomeInputs, drives: Int) -> Notice? {
+        guard input.extensionState == .disabled else { return nil }
+        let switchName = ExtensionSetupGuidance.switchName
+        let lead = input.extensionTurnedOff && input.extensionOffAfterUpdate
+            ? "macOS turned \(switchName) off during the update."
+            : "\(switchName) is switched off in System Settings."
+        let rest = drives > 1
+            ? " Connected drives stay open for now, but won’t connect again after they’re ejected or your Mac restarts."
+            : " Your drive stays connected for now, but won’t connect again after it’s ejected or your Mac restarts."
+        return .init(id: extensionOffID, text: lead + rest + " Switch it back on in the File System Extensions list.",
+                     tone: .attention, action: .openSystemSettings, actionTitle: extensionOffActionTitle)
+    }
+
+    /// Something on screen asks for the switch: setup's step (the status, with Check Again) or the notice beside a
+    /// mounted drive. The app opens the home window for it only when this is true.
+    var asksForSwitch: Bool {
+        (showsPrimary && offersCheckAgain && primary.action == .openSystemSettings) || notices.contains { $0.id == Self.extensionOffID }
     }
 
     /// Another registered copy can make macOS use its extension instead of this one's.

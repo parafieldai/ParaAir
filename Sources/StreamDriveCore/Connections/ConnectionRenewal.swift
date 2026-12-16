@@ -187,15 +187,15 @@ public actor ConnectionRenewal {
         if let error = error as? RenewalError {
             switch error {
             case .changed: return "Connection changed during renewal. Its current credentials were retained."
-            case .bindingMismatch: return "Saved credentials belong to a different storage target. Sign in again in Connections."
-            case .manualCredentials: return "This connection needs renewed storage credentials in Connections."
+            case .bindingMismatch: return "Saved credentials belong to a different storage target. Sign in again in Settings > My Storage."
+            case .manualCredentials: return "This connection needs renewed storage credentials in Settings > My Storage."
             case .registrationMissing:
-                return "This build has no Cloudflare OAuth client registration, so sign-in can't be renewed. Add the public client ID in Storage Settings, or rebuild with STREAMDRIVE_CLOUDFLARE_CLIENT_ID."
+                return "This build has no Cloudflare OAuth client registration, so sign-in can't be renewed. Add the public client ID in Settings > My Storage, or rebuild with STREAMDRIVE_CLOUDFLARE_CLIENT_ID."
             }
         }
         if let error = error as? OAuthError {
             switch error {
-            case .expired, .authorizationDenied, .missingRefreshToken: return "Authorization cannot be renewed. Sign in again in Connections."
+            case .expired, .authorizationDenied, .missingRefreshToken: return "Authorization cannot be renewed. Sign in again in Settings > My Storage."
             default: return error.localizedDescription
             }
         }
@@ -203,7 +203,7 @@ public actor ConnectionRenewal {
             return "Saved credentials are unavailable to this build. Automatic access is paused until the connection is updated. No password dialog will be opened."
         }
         if let error = error as? DriveError, error.code == EAGAIN { return error.message }
-        if error is DriveError { return "Connection credentials or registration are unavailable. Open Storage settings to review access." }
+        if error is DriveError { return "Connection credentials or registration are unavailable. Open Settings > My Storage to review access." }
         return "Storage authorization could not be renewed. Existing credentials were retained."
     }
 }

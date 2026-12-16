@@ -43,7 +43,7 @@ final class ConnectionsModel: ObservableObject {
     @Published private(set) var cloudflareAccountID = ""
     @Published private(set) var cloudflareBuckets: [CloudflareBucket] = []
     @Published private(set) var cloudflareBucketListState: BucketListState = .notLoaded
-    @Published var cloudflareBucketName = ""
+    @Published var cloudflareBucketName = "" { didSet { followBucket(cloudflareBucketName) } }
     @Published var cloudflareNewBucketName = ""
     @Published private(set) var cloudflareAccess: CloudflareAccess = .apiToken
     @Published var r2AccountID = ""
@@ -55,7 +55,7 @@ final class ConnectionsModel: ObservableObject {
     @Published private(set) var awsAccountID = ""
     @Published private(set) var awsRoles: [AWSAccountRole] = []
     @Published var awsRoleName = ""
-    @Published var bucketName = ""
+    @Published var bucketName = "" { didSet { followBucket(bucketName) } }
     @Published var bucketRegion = ""
     @Published var endpoint = ""
     @Published var accessKey = ""
@@ -116,8 +116,21 @@ final class ConnectionsModel: ObservableObject {
         catch { self.error = Self.safeMessage(error) }
     }
 
+    /// The connection's name follows its bucket until someone types their own: "studio-footage", not "Cloudflare R2".
+    private var suggestedName: String?
+    private func followBucket(_ bucket: String) {
+        guard reconnectTarget == nil else { return }
+        let name = connectionName
+        guard name.isEmpty || name == provider.title || name == suggestedName else { return }
+        let trimmed = bucket.trimmingCharacters(in: .whitespacesAndNewlines)
+        connectionName = trimmed.isEmpty ? provider.title : trimmed
+        suggestedName = connectionName
+    }
+
+    /// A kind chosen from the list starts fresh, the same kind again included: a sign-in left from before (Back, then
+    /// the same provider) never carries over.
     func selectProvider(_ value: ConnectionProvider) {
-        guard provider != value, reconnectTarget == nil else { return }
+        guard reconnectTarget == nil else { return }
         cancel(); clearAuthorization(); provider = value; connectionName = value.title
         bucketName = ""; bucketRegion = ""; endpoint = ""; awsStartURL = ""; awsSSORegion = ""
         status = value == .cloudflareR2 && cloudflareAccess == .apiToken ? "Enter your R2 API token’s keys and the bucket it can reach."

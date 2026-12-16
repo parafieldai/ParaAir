@@ -13,6 +13,9 @@ struct UISnapshots {
         try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
         let app = NSApplication.shared
         app.setActivationPolicy(.prohibited)
+        // What an assistive app sets on a process (this one only): SwiftUI then builds its accessibility elements, which
+        // checkViews reads.
+        app.accessibilitySetValue(true, forAttribute: NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface"))
         HomeImages.extensionSwitch = HomeImages.load(URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().appendingPathComponent("Resources/ExtensionSwitch.png"))
 
@@ -26,6 +29,8 @@ struct UISnapshots {
         failures += checkUpdateRequired()
         failures += checkButtonHeights()
         failures += checkGlance()
+        failures += checkViews()
+        failures += checkStorageForm()
         failures += checkReconnect()
         failures += checkLegalLinks()
         failures += checkLaunchGaps()
@@ -35,7 +40,8 @@ struct UISnapshots {
 
         for (name, input) in homeScenarios {
             for appearance in [NSAppearance.Name.aqua, .darkAqua]
-            where appearance == .aqua || name.hasPrefix("1-") || name.hasPrefix("5-") || name.hasPrefix("9-") || name.hasPrefix("26-") {
+            where appearance == .aqua || name.hasPrefix("1-") || name.hasPrefix("5-") || name.hasPrefix("9-") || name.hasPrefix("26-")
+                || name.hasPrefix("46-") {
                 let view = DriveHomeContent(input: input, details: details(for: input), actions: HomeActions(), skipsWelcome: true)
                 try render(view, size: CGSize(width: 440, height: 580), appearance: appearance,
                            to: output.appendingPathComponent("home-\(name)-\(suffix(appearance)).png"))
@@ -54,12 +60,14 @@ struct UISnapshots {
         where ["1-first-run", "3-turn-on", "5-connected", "6-connected-sign-in", "10-cloud-quota-blocked", "11-cloud-signed-out",
                "14-cloud-past-due", "15-cloud-read-only", "16-cloud-pending-deletion", "17-owned-elsewhere",
                "19-uploads-failing", "20-conflicts", "22-cloud-no-storage", "26-drives-one-needs-sign-in", "28-drives-all-blocked",
-               "29-drives-connecting", "31-drives-switch-off", "38-cloud-update-required", "39-drives-update-required", "41-cloud-start-trial"].contains(name) {
+               "29-drives-connecting", "31-drives-switch-off", "38-cloud-update-required", "39-drives-update-required", "41-cloud-start-trial",
+               "8-connecting", "12-other-folder", "25-still-off", "36-couldnt-connect", "37-allow-login-items", "44-off-after-update",
+               "46-off-after-update-mounted", "47-drives-off-after-update-mounted", "48-cloud-payment-pending"].contains(name) {
             let view = MenuBarPanel(input: input, details: details(for: input), actions: HomeActions())
             // Dark too for the states people see most: the menu bar panel follows the system appearance.
             for appearance in [NSAppearance.Name.aqua, .darkAqua]
             where appearance == .aqua || ["1-first-run", "5-connected", "6-connected-sign-in", "11-cloud-signed-out", "19-uploads-failing",
-                                          "26-drives-one-needs-sign-in"].contains(name) {
+                                          "26-drives-one-needs-sign-in", "46-off-after-update-mounted"].contains(name) {
                 try render(view, size: nil, appearance: appearance, to: output.appendingPathComponent("menu-\(name)-\(suffix(appearance)).png"))
             }
         }
@@ -505,6 +513,20 @@ struct UISnapshots {
         updateRequiredListed.otherDrives = [fixtureParaOS]
         var updateRequiredOff = updateRequired
         updateRequiredOff.mounted = false
+        // The update turned the switch off while the drive stayed mounted (the real Mac, 2026-12-16): the drive reads
+        // Connected, and a notice asks for the switch before the next mount needs it.
+        var offAfterUpdateMounted = connected
+        offAfterUpdateMounted.sidebarMessage = nil
+        offAfterUpdateMounted.extensionState = .disabled
+        offAfterUpdateMounted.extensionTurnedOff = true; offAfterUpdateMounted.extensionOffAfterUpdate = true
+        var drivesOffAfterUpdate = allConnected
+        drivesOffAfterUpdate.uploadActivity = nil
+        drivesOffAfterUpdate.extensionState = .disabled
+        drivesOffAfterUpdate.extensionTurnedOff = true; drivesOffAfterUpdate.extensionOffAfterUpdate = true
+        var drivesStillOff = switchOffSeveral; drivesStillOff.extensionStillOff = true
+        // A payment page is open and not paid yet: Finish Payment, not a new plan choice.
+        var paymentPending = noStorage
+        paymentPending.cloudUsage?.pendingCheckout = true
         return [("1-first-run", firstRun), ("2-storage-ready", ready), ("3-turn-on", turnOn),
                 ("4-checking", checking), ("5-connected", connected), ("6-connected-sign-in", mountedIssue),
                 ("7-sign-in-needed", issue), ("8-connecting", connecting),
@@ -521,7 +543,9 @@ struct UISnapshots {
                 ("38-cloud-update-required", updateRequired), ("39-drives-update-required", updateRequiredListed),
                 ("40-cloud-update-required-off", updateRequiredOff), ("41-cloud-start-trial", startTrial),
                 ("42-cloud-dispute", dispute), ("43-cloud-plans-unavailable", nothingToBuy),
-                ("44-off-after-update", offAfterUpdate), ("45-drives-other-needs-login-items", otherNeedsLoginItems)]
+                ("44-off-after-update", offAfterUpdate), ("45-drives-other-needs-login-items", otherNeedsLoginItems),
+                ("46-off-after-update-mounted", offAfterUpdateMounted), ("47-drives-off-after-update-mounted", drivesOffAfterUpdate),
+                ("48-cloud-payment-pending", paymentPending), ("49-drives-still-off", drivesStillOff)]
     }()
 
     /// Drives of other state folders (folders of their own under Cloud Drives, and an older one kept for login).
@@ -740,10 +764,15 @@ struct UISnapshots {
                                      cloud: SetupCloud(account: setupAccount, driveReady: { _ in }, chosen: true), skipsWelcome: true)
         try render(setup, size: CGSize(width: 440, height: 580), appearance: .aqua, to: output.appendingPathComponent("home-setup-sign-in-light.png"))
         let setupWindow = host(setup)
-        setupAccount.signIn()
+        setupAccount.signIn(from: .setup)
         settle { setupAccount.authorizationURL != nil }
         RunLoop.main.run(until: Date().addingTimeInterval(0.6))
         if setupAccount.phase != .signingIn { failures.append("setup keeps a sign-in it started: \(setupAccount.phase)") }
+        // Closing Settings, on any page, leaves a sign-in setup started alone.
+        let settingsWindow = host(SettingsView(stateRoot: setupRoot, pageRequest: .constant(.account), vault: MemoryVault(), cloudAccount: setupAccount))
+        settingsWindow.contentView = nil; settingsWindow.close()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        if setupAccount.phase != .signingIn { failures.append("closing Settings doesn't end a sign-in setup started: \(setupAccount.phase)") }
         setupWindow.contentView = nil; setupWindow.close()
         settle { setupAccount.phase != .signingIn }
         if setupAccount.phase == .signingIn { failures.append("closing setup ends its sign-in") }
@@ -2506,7 +2535,8 @@ struct UISnapshots {
             guard !presentation.drives.isEmpty else { continue }
             let names = presentation.drives.map(\.name)
             for notice in presentation.notices where (notice.tone == .attention || notice.tone == .problem)
-                && !["error", "other-copies", "folder"].contains(notice.id) {
+                // About the Mac, not one drive: ParaAir's other copies, its switch, a folder's own sentence.
+                && !["error", "other-copies", "folder", HomePresentation.extensionOffID].contains(notice.id) {
                 expect(names.contains { notice.text.hasPrefix($0 + ": ") }, "\(name): \(notice.id) names its drive: \(notice.text)")
             }
         }
@@ -2643,9 +2673,23 @@ struct UISnapshots {
                                    appearance: appearance, to: output.appendingPathComponent("settings-\(page.rawValue)-\(suffix(appearance)).png"))
             }
         }
+        // Settings while the drive needs something: the home window's words and button on top of every page.
+        let attention = Dictionary(uniqueKeysWithValues: homeScenarios)
+        for (scenario, pages) in [("46-off-after-update-mounted", [SettingsPage.general, .advanced, .drive]),
+                                  ("48-cloud-payment-pending", [.general]), ("36-couldnt-connect", [.general]),
+                                  ("26-drives-one-needs-sign-in", [.general])] {
+            for page in pages {
+                for appearance in page == .general && scenario.hasPrefix("46-") ? [NSAppearance.Name.aqua, .darkAqua] : [.aqua] {
+                    try renderSettings(page, attention[scenario]!, loginItem: LoginItemModel(service: FixtureLoginItemService(.enabled), rememberChoice: {}),
+                                       appearance: appearance,
+                                       to: output.appendingPathComponent("settings-attention-\(scenario)-\(page.rawValue)-\(suffix(appearance)).png"))
+                }
+            }
+        }
         // The sheets the home window opens: how to fix a drive that didn't connect, and everything that needs attention.
         let scenarios = Dictionary(uniqueKeysWithValues: homeScenarios)
-        for (name, scenario) in [("fix", "36-couldnt-connect"), ("details", "6-connected-sign-in")] {
+        for (name, scenario) in [("fix", "36-couldnt-connect"), ("details", "6-connected-sign-in"), ("still-off", "25-still-off"),
+                                 ("drives-switch-off", "31-drives-switch-off")] {
             let home = scenarios[scenario]!, full = HomePresentation.make(home)
             try render(DetailsSheet(presentation: full, glance: .make(full, home), actions: HomeActions()), size: nil, appearance: .aqua,
                        to: output.appendingPathComponent("sheet-\(name)-light.png"))
@@ -2792,6 +2836,215 @@ struct UISnapshots {
         afterUpdate.renewalError = "Couldn’t renew."
         expect(HomeGlance.make(.make(afterUpdate), afterUpdate).items.first { $0.id == "renewal" }?.pageExplains == false, "a page that doesn't repeat a message isn't opened instead of it")
         expect(HomeGlance.split("One. Two.").first == "One." && HomeGlance.split("One. Two.").rest == "Two." && HomeGlance.split("One.").rest == nil, "sentences split")
+        return failures
+    }
+
+    /// What a view draws, as VoiceOver reads it: every element's label, value, title and hint, laid out offscreen.
+    @MainActor
+    static func spoken<V: View>(_ view: V, size: CGSize? = nil) -> [String] {
+        let host = NSHostingView(rootView: view.environment(\.controlActiveState, .key).environment(\.airAmbientMotion, false))
+        host.frame = NSRect(origin: .zero, size: size ?? host.fittingSize)
+        let window = KeyLookingWindow(contentRect: host.frame, styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        var found: [String] = []
+        var seen = Set<ObjectIdentifier>()
+        // SwiftUI's elements answer the NSAccessibility methods by message, not through the Swift protocol.
+        func ask(_ object: NSObject, _ name: String) -> Any? {
+            let selector = NSSelectorFromString(name)
+            guard object.responds(to: selector) else { return nil }
+            return object.perform(selector)?.takeUnretainedValue()
+        }
+        func walk(_ element: Any, depth: Int) {
+            guard depth < 60, let element = element as? NSObject, seen.insert(ObjectIdentifier(element)).inserted else { return }
+            for name in ["accessibilityLabel", "accessibilityTitle", "accessibilityValue", "accessibilityHelp"] {
+                if let text = ask(element, name) as? String, !text.isEmpty { found.append(text) }
+            }
+            for child in ask(element, "accessibilityChildren") as? [Any] ?? [] { walk(child, depth: depth + 1) }
+        }
+        walk(host, depth: 0)
+        window.contentView = nil; window.close()
+        return found
+    }
+
+    /// What the views draw from the glance: the explanation behind every state that has one, the note, the switch notice
+    /// in the home window, the panel and Settings, and the panel's one urgent item with its button.
+    @MainActor
+    static func checkViews() -> [String] {
+        var failures: [String] = []
+        let probe = spoken(Text("Probe"))
+        guard probe.contains("Probe") else { return ["views: the accessibility tree is unavailable offscreen: \(probe)"] }
+        func expect(_ condition: Bool, _ message: String) { if !condition { failures.append("views: " + message) } }
+        let scenarios = Dictionary(uniqueKeysWithValues: homeScenarios)
+        func home(_ input: HomeInputs) -> [String] {
+            spoken(DriveHomeContent(input: input, details: details(for: input), actions: HomeActions(), skipsWelcome: true),
+                   size: CGSize(width: 440, height: 760))
+        }
+        func panel(_ input: HomeInputs) -> [String] { spoken(MenuBarPanel(input: input, details: details(for: input), actions: HomeActions())) }
+        func settings(_ input: HomeInputs, _ page: SettingsPage) -> [String] {
+            let home = SettingsHome(input: input, details: details(for: input), actions: HomeActions(), connectAutomatically: .constant(true),
+                                    loginItem: nil, checkUpdatesAutomatically: nil)
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent("paraair-ui-views-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+            return spoken(SettingsView(stateRoot: root, pageRequest: .constant(page), vault: MemoryVault(), home: home),
+                          size: CGSize(width: 760, height: 560))
+        }
+        func has(_ words: [String], _ text: String) -> Bool { words.contains { $0.contains(text) } }
+
+        // Every state with more to say than its few words offers it: Details, Fix, or the state's own "Show me how".
+        for (name, input) in homeScenarios.sorted(by: { $0.0 < $1.0 }) {
+            let full = HomePresentation.make(input), glance = HomeGlance.make(full, input)
+            // Setup's storage question answers "how it works" with its two choices, each with its own line.
+            guard let more = glance.more, !(full.primary.action == .addStorage && !full.steps.isEmpty) else { continue }
+            let words = home(input)
+            let offered = has(words, glance.moreTitle) || has(words, "Need help?") || has(words, "Details") || has(words, "Fix")
+                || words.contains { $0.contains(String(more.prefix(40))) }
+            expect(offered, "\(name): the explanation behind “\(glance.title)” is offered (\(glance.moreTitle))")
+        }
+        // The states the audit found hiding theirs, each by name.
+        for name in ["31-drives-switch-off", "6-connected-sign-in", "38-cloud-update-required", "22-cloud-no-storage", "8-connecting"] {
+            let input = scenarios[name]!, glance = HomeGlance.make(.make(input), input)
+            expect(glance.more != nil, "\(name) has an explanation")
+        }
+        expect(has(home(scenarios["31-drives-switch-off"]!), "Show me how"), "several drives with the switch off: Show me how beside Open and Check")
+        expect(has(home(scenarios["6-connected-sign-in"]!), "Details"), "storage access interrupted while mounted: Details beside Sign In and Open")
+
+        // The drive's note: Finder's sidebar, and a sidebar request made before the drive was mounted.
+        expect(has(home(scenarios["5-connected"]!), "Client Footage is in Finder’s Favorites."), "the sidebar note is under the drive's state")
+        var notMounted = scenarios["7-sign-in-needed"]!
+        notMounted.sidebarMessage = "Mount the drive before adding it to Finder’s sidebar."
+        let notMountedGlance = HomeGlance.make(.make(notMounted), notMounted)
+        expect(notMountedGlance.note == notMounted.sidebarMessage, "a sidebar message is the glance's note")
+        expect(has(home(notMounted), "Mount the drive before adding it"), "the note shows while not mounted too")
+
+        // Still opening: macOS's late reply stays on screen while the drive connects.
+        let connecting = scenarios["8-connecting"]!
+        let connectingGlance = HomeGlance.make(.make(connecting), connecting)
+        expect(connectingGlance.line == "macOS is still opening the drive.", "the mount-pending message is the state's line: \(connectingGlance.line ?? "nil")")
+        expect(has(home(connecting), "macOS is still opening the drive"), "the home window shows it while connecting")
+        expect(has(panel(connecting), "macOS is still opening the drive"), "the panel shows it while connecting")
+
+        // The switch off with the drive mounted: the home window, the panel and Settings all ask for it.
+        for name in ["46-off-after-update-mounted", "47-drives-off-after-update-mounted"] {
+            let input = scenarios[name]!
+            let full = HomePresentation.make(input), glance = HomeGlance.make(full, input)
+            expect(full.asksForSwitch && full.notices.contains { $0.id == HomePresentation.extensionOffID && $0.action == .openSystemSettings },
+                   "\(name): the extension-off notice with Open System Settings")
+            expect(full.notices.first { $0.id == HomePresentation.extensionOffID }?.text.hasPrefix("macOS turned ParaAir file system off during the update") == true,
+                   "\(name): after an update it says so")
+            expect(glance.items.first?.title == "Turn ParaAir back on", "\(name): its title")
+            expect(has(home(input), "Turn ParaAir back on"), "\(name): the home window shows it")
+            let menu = panel(input)
+            expect(has(menu, "Turn ParaAir back on") && has(menu, "Open Settings"), "\(name): the panel shows it with its button")
+            let banner = HomeGlance.banner(full, glance)
+            expect(banner?.action == .openSystemSettings && banner?.title == "Turn ParaAir back on", "\(name): the Settings banner")
+            for page in [SettingsPage.general, .advanced] {
+                let words = settings(input, page)
+                expect(has(words, "Turn ParaAir back on") && has(words, "Open Settings"), "\(name): Settings > \(page.title) shows the banner and its button")
+            }
+            expect(has(settings(input, .advanced), "Off. Turn it on in System Settings."), "\(name): Advanced says the switch is off")
+        }
+        var plainOff = scenarios["5-connected"]!; plainOff.extensionState = .disabled
+        expect(HomePresentation.make(plainOff).notices.first?.text.hasPrefix("ParaAir file system is switched off") == true,
+               "without an update the notice doesn't blame one")
+        expect(has(settings(scenarios["5-connected"]!, .advanced), "On"), "Advanced says the switch is on")
+        expect(HomeGlance.banner(for: scenarios["5-connected"]!) == nil, "nothing to say, no banner")
+        expect(!has(settings(scenarios["5-connected"]!, .general), "Turn ParaAir back on"), "no banner on a connected drive")
+        // The app opens its window for the switch only when that window shows it.
+        var stillConnecting = scenarios["8-connecting"]!; stillConnecting.extensionState = .disabled; stillConnecting.extensionTurnedOff = true
+        expect(!HomePresentation.make(stillConnecting).asksForSwitch, "a drive still connecting shows no switch step yet")
+        for name in ["3-turn-on", "31-drives-switch-off", "44-off-after-update", "46-off-after-update-mounted"] {
+            expect(HomePresentation.make(scenarios[name]!).asksForSwitch, "\(name) shows the switch")
+        }
+
+        // The panel: one urgent item with a button is said and answered there; setup steps keep their warning.
+        let conflicts = scenarios["20-conflicts"]!
+        expect(has(panel(conflicts), "Review"), "the panel shows the urgent item's button")
+        for name in ["44-off-after-update", "37-allow-login-items"] {
+            let input = scenarios[name]!
+            expect(!HomeGlance.make(.make(input), input).isNewDriveStep, "\(name) warns in the panel")
+        }
+        for name in ["24-turn-on-first", "41-cloud-start-trial"] {
+            let input = scenarios[name]!
+            expect(HomeGlance.make(.make(input), input).isNewDriveStep, "\(name) is a new drive's step, without a warning")
+        }
+        var ambiguous = scenarios["3-turn-on"]!; ambiguous.extensionState = .ambiguous
+        expect(!HomeGlance.make(.make(ambiguous), ambiguous).isNewDriveStep, "Two copies found warns")
+        // A failed mount's macOS message is read in the panel, not only hovered.
+        var failed = scenarios["36-couldnt-connect"]!
+        failed.mountMessage = "macOS couldn’t mount the drive (error 22)."
+        expect(HomeGlance.make(.make(failed), failed).said == failed.mountMessage && has(panel(failed), "error 22"), "the panel shows macOS's words")
+        // "Use the switch pictured here" comes with the picture.
+        let stillOff = scenarios["25-still-off"]!
+        expect(HomeGlance.make(.make(stillOff), stillOff).pictured, "the still-off line goes with the switch picture")
+        let pictureName = "System Settings, File System Extensions: \(ExtensionSetupGuidance.switchName), switched on"
+        expect(has(home(stillOff), pictureName), "setup's still-off screen draws the picture")
+        var severalStillOff = scenarios["31-drives-switch-off"]!; severalStillOff.extensionStillOff = true
+        expect(HomeGlance.make(.make(severalStillOff), severalStillOff).pictured && has(home(severalStillOff), pictureName),
+               "with several drives too, the home window draws the picture its line points at")
+        expect(has(panel(stillOff), pictureName), "and the panel")
+
+        // Finish Payment, not Choose Plan, while a payment page is open.
+        let pending = HomePresentation.make(scenarios["48-cloud-payment-pending"]!)
+        expect(pending.primary.title == "Finish Payment…" && HomeGlance.button(pending.primary.action, pending.primary.title).label == "Finish Payment",
+               "an open payment reads Finish Payment: \(pending.primary.title)")
+        expect(HomeGlance.button(CloudBillingPresentation.finishPayment) == "Finish Payment", "the billing control too")
+        let pendingGlance = HomeGlance.make(pending, scenarios["48-cloud-payment-pending"]!)
+        expect(pendingGlance.line == "Finish paying to add files." && pending.status.detail == HomePresentation.paymentOpenDetail,
+               "an open payment doesn't offer a trial: \(pendingGlance.line ?? "nil")")
+        var pendingSetup = scenarios["41-cloud-start-trial"]!; pendingSetup.cloudUsage?.pendingCheckout = true
+        let pendingSetupFull = HomePresentation.make(pendingSetup)
+        expect(pendingSetupFull.primary.title == "Finish Payment…" && HomeGlance.make(pendingSetupFull, pendingSetup).title == "Finish your payment",
+               "setup's trial step with an open payment says Finish your payment")
+        // A drive's folder notice leads with its own news.
+        var adopted = scenarios["9-cloud-ready"]!
+        adopted.folderNotice = "Your ParaAir Cloud drive is saved. ParaAir switches to it when the current drive finishes connecting."
+        expect(HomeGlance.make(.make(adopted), adopted).items.first { $0.id == "folder" }?.title == "Your ParaAir Cloud drive is saved",
+               "the folder switch isn't called a drive that didn't connect")
+        // Older page names are read as today's pages.
+        expect(HomeGlance.named("Sign in to ParaAir Cloud in Storage Settings.") == "Sign in to ParaAir Cloud in Settings > Account."
+               && HomeGlance.named("Cloudflare sign-in expired. Sign in again in Storage Settings.") == "Cloudflare sign-in expired. Sign in again in Settings > My Storage."
+               && HomeGlance.named("Authorization cannot be renewed. Sign in again in Connections.") == "Authorization cannot be renewed. Sign in again in Settings > My Storage.",
+               "Storage Settings and Connections become the page that has them")
+        let summary = HomePresentation.summary([.init(id: "a", name: "R2 Test", storage: "Cloudflare R2 · x", state: .needsSignIn, stateTitle: "", tone: .attention)])
+        expect(summary.detail == "Sign in again in Settings > My Storage to connect R2 Test.", "the summary names the page: \(summary.detail)")
+
+        // Members: no Team plan yet is a plan to choose, not a full one.
+        let noPlan = CloudSeatPresentation.make(seats: 0, used: 1, billedTeam: false)
+        expect(noPlan.needsTeamPlan && noPlan.line == CloudSeatPresentation.teamPlanLine && noPlan.notice == nil, "no seats: choose a Team plan")
+        expect(SettingsView.managesMembers(fixtureTeam(billing: nil)) && !SettingsView.managesMembers(fixtureTeam(billing: nil, role: "member"))
+               && !SettingsView.managesMembers(fixtureTeam(billing: nil, role: "viewer")), "Members is listed for owners and admins only")
+        // Buttons say their visible word first, with the full name as the hint.
+        expect(AirButton("Open System Settings", label: "Open Settings") {}.spokenName == "Open Settings"
+               && AirButton("Open in Finder", label: "Open") {}.spokenName == "Open in Finder", "spoken names start with the visible word")
+        return failures
+    }
+
+    /// Adding storage: the name follows the bucket until someone types one, and choosing a kind always starts fresh.
+    @MainActor
+    static func checkStorageForm() -> [String] {
+        var failures: [String] = []
+        func expect(_ condition: Bool, _ message: String) { if !condition { failures.append("storage form: " + message) } }
+        let model = ConnectionsModel(stateRoot: FileManager.default.temporaryDirectory, vault: MemoryVault())
+        model.selectProvider(.backblazeB2)
+        expect(model.connectionName == "Backblaze B2", "a new form is named for its kind: \(model.connectionName)")
+        model.bucketName = "archive-b2"
+        expect(model.connectionName == "archive-b2", "the name follows the bucket: \(model.connectionName)")
+        model.bucketName = "archive-b2-new"
+        expect(model.connectionName == "archive-b2-new", "and keeps following it")
+        model.connectionName = "Archive"
+        model.bucketName = "other"
+        expect(model.connectionName == "Archive", "a typed name stays")
+        model.selectProvider(.backblazeB2)
+        expect(model.bucketName.isEmpty && model.connectionName == "Backblaze B2", "the same kind again starts fresh")
+        model.selectProvider(.cloudflareR2)
+        model.bucketName = "studio-footage"
+        expect(model.connectionName == "studio-footage", "an R2 token connection is named for its bucket")
+        model.reconnect(StorageConnection(provider: .backblazeB2, name: "Archive B2", state: .disconnected, bucket: "archive-b2",
+                                          endpoint: "https://s3.us-west-004.backblazeb2.com", region: "us-west-004"))
+        expect(model.connectionName == "Archive B2", "reconnecting keeps the saved name")
         return failures
     }
 

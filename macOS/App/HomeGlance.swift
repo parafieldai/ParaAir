@@ -9,6 +9,8 @@ struct HomeGlance: Equatable {
     struct Item: Equatable, Identifiable {
         var id: String
         var title: String
+        /// One short line under the title, where the title alone doesn't say why it matters.
+        var line: String? = nil
         var more: String?
         var tone: HomePresentation.Tone
         var action: HomePresentation.Action?
@@ -33,8 +35,15 @@ struct HomeGlance: Equatable {
     /// setup's one-question screen, and no warning symbol.
     var isNextStep = false
     var items: [Item] = []
-    /// A good-news note that belongs with the drive's details ("… is in Finder's Favorites.").
+    /// A note that belongs with the drive's details ("… is in Finder's Favorites.", "Mount the drive before adding it…").
     var note: String?
+    /// What macOS said about the attempt that just failed, in its own words: shown as it is, never only as a tooltip.
+    var said: String?
+    /// The line points at the picture of the switch ("Use the switch pictured here."), so the picture goes with it.
+    var pictured = false
+    /// The next step of setting up a new drive (its first switch, its trial or plan), not a working drive that needs
+    /// something: the menu bar shows it without a warning symbol.
+    var isNewDriveStep = false
 
     static func make(_ presentation: HomePresentation, _ input: HomeInputs) -> HomeGlance {
         var presentation = presentation
@@ -44,15 +53,24 @@ struct HomeGlance: Equatable {
         result.isNextStep = !input.mounted && input.otherDrives.isEmpty
             && (presentation.offersCheckAgain || [HomePresentation.startTrialTitle, HomePresentation.choosePlanTitle,
                                                   HomePresentation.volumesApprovalTitle].contains(presentation.status.title))
+        result.isNewDriveStep = result.isNextStep
+            && ([HomePresentation.startTrialTitle, HomePresentation.choosePlanTitle].contains(presentation.status.title)
+                || !input.hasDrive && presentation.status.title == turnOnTitle)
         for notice in presentation.notices {
             switch notice.id {
             case "sidebar":
                 result.note = notice.text
             case "upload-waiting" where result.line == nil && presentation.drives.isEmpty:
                 result.line = notice.text.trimmingCharacters(in: ["."])
+            // Still opening: the state's spinner says it is under way, and macOS's reply, while it is late, is its line.
+            case "mount" where presentation.drives.isEmpty && input.mounting:
+                let (first, rest) = split(notice.text)
+                if result.line == nil { result.line = first }
+                if rest != nil { result.more = [notice.text, result.more].compactMap { $0 }.joined(separator: "\n\n") }
             // What macOS said about this attempt explains the state above it, so it reads there, not as a second problem.
-            case "mount" where presentation.drives.isEmpty && (input.mounting || input.mountFailed):
+            case "mount" where presentation.drives.isEmpty && input.mountFailed:
                 result.more = [notice.text, result.more].compactMap { $0 }.joined(separator: "\n\n")
+                result.said = notice.text
             // The drive's own row carries why it needs attention.
             case let id where id.hasPrefix("drive-") && presentation.drives.contains { "drive-" + $0.id == id && $0.issue != nil }:
                 break
@@ -63,9 +81,64 @@ struct HomeGlance: Equatable {
         return result
     }
 
-    /// Messages written elsewhere (renewal, the command line's, the service's) know the Settings window by its older name.
+    /// Messages written elsewhere (renewal, the command line's, the service's) know the Settings window by its older
+    /// names: Storage Settings, or Connections. Each is named by the page that has it now.
     static func named(_ text: String) -> String {
-        text.replacingOccurrences(of: "Storage Settings", with: "Settings").replacingOccurrences(of: "Storage settings", with: "Settings")
+        let page = text.contains("ParaAir Cloud") ? "Settings > Account" : "Settings > My Storage"
+        return text
+            .replacingOccurrences(of: "Storage Settings > Manage Plan", with: "Settings > Plan > Manage Plan")
+            .replacingOccurrences(of: "Storage Settings", with: page)
+            .replacingOccurrences(of: "Storage settings", with: page)
+            .replacingOccurrences(of: "in Connections", with: "in Settings > My Storage")
+    }
+
+    // MARK: - Settings
+
+    /// What the Settings window says at the top of its pages while something needs attention: the same few words and the
+    /// same main button as the home window, so a problem is never only in a window that isn't open.
+    struct Banner: Equatable {
+        var title: String
+        var line: String?
+        var tone: HomePresentation.Tone
+        var action: HomePresentation.Action?
+        var actionTitle: String?
+        /// Managed on a page of Settings itself.
+        var page: SettingsPage?
+        /// Several things: the home window lists them.
+        var showsHome = false
+    }
+
+    static func banner(for input: HomeInputs) -> Banner? {
+        let presentation = HomePresentation.make(input)
+        return banner(presentation, make(presentation, input))
+    }
+
+    static func banner(_ presentation: HomePresentation, _ glance: HomeGlance) -> Banner? {
+        let urgent: Set<HomePresentation.Tone> = [.attention, .problem]
+        let status = presentation.status
+        if urgent.contains(status.tone) {
+            // The drive's own state: its main button, or Try Again after a mount that failed.
+            if presentation.offersTryAgain {
+                return Banner(title: glance.title, line: glance.line, tone: status.tone, action: .connectDrive, actionTitle: "Try Again")
+            }
+            if presentation.showsPrimary {
+                let primary = presentation.primary
+                return Banner(title: glance.title, line: glance.line, tone: status.tone,
+                              action: primary.enabled ? primary.action : nil, actionTitle: primary.enabled ? primary.title : nil)
+            }
+            // Several drives, some of which need something: each row has its own button in the home window.
+            return Banner(title: glance.title, line: glance.line, tone: status.tone, showsHome: true)
+        }
+        let items = glance.items.filter { urgent.contains($0.tone) }
+        if items.count == 1, let item = items.first {
+            return Banner(title: item.title, line: item.line, tone: item.tone, action: item.action, actionTitle: item.actionTitle,
+                          page: item.action == nil ? item.page : nil, showsHome: item.action == nil && item.page == nil)
+        }
+        if items.count > 1 {
+            let worst = items.contains { $0.tone == .problem } ? HomePresentation.Tone.problem : .attention
+            return Banner(title: "\(items.count) things need attention", line: nil, tone: worst, showsHome: true)
+        }
+        return nil
     }
 
     // MARK: - Buttons
@@ -80,7 +153,7 @@ struct HomeGlance: Equatable {
         case .addStorage: ("Set Up", "plus")
         case .createDrive: ("Create", "plus")
         case .connectDrive: ("Connect", "bolt.horizontal")
-        case .choosePlan: (title.contains("Trial") ? "Start Trial" : "Choose Plan", nil)
+        case .choosePlan: (title.contains("Trial") ? "Start Trial" : title.contains("Payment") ? "Finish Payment" : "Choose Plan", nil)
         case .reviewChanges: ("Review", nil)
         case .showOtherCopies: ("Show", nil)
         case .removeFromList: ("Remove", nil)
@@ -94,6 +167,9 @@ struct HomeGlance: Equatable {
     }
 
     // MARK: - The state
+
+    /// HomePresentation's status for a switch that was never on.
+    static let turnOnTitle = "Turn on ParaAir in System Settings"
 
     private static func status(_ presentation: HomePresentation, _ input: HomeInputs) -> HomeGlance {
         let status = presentation.status
@@ -118,8 +194,12 @@ struct HomeGlance: Equatable {
         case HomePresentation.noStorageTitle:
             // Only the owner can start a plan; anyone else is sent to them.
             let line = presentation.primary.action != .choosePlan ? "Ask the owner to choose a plan."
+                : presentation.status.detail == HomePresentation.paymentOpenDetail ? "Finish paying to add files."
                 : input.cloudUsage?.workspace?.billing?.trialDays != nil ? "Start your free trial to add files." : "Choose a plan to add files."
             return say("No storage yet", line)
+        case HomePresentation.startTrialTitle where status.detail == HomePresentation.paymentOpenDetail,
+             HomePresentation.choosePlanTitle where status.detail == HomePresentation.paymentOpenDetail:
+            return say("Finish your payment", "Your payment page is still open.")
         case HomePresentation.startTrialTitle: return say(status.title, "Nothing is charged before it ends.")
         case HomePresentation.choosePlanTitle: return say(status.title, "Your drive needs storage first.")
         case HomePresentation.updateRequiredTitle: return say(status.title, "This version no longer works with ParaAir Cloud.")
@@ -127,10 +207,11 @@ struct HomeGlance: Equatable {
         case HomePresentation.offAfterUpdateTitle:
             return say("Turn ParaAir back on", "macOS switched it off during the update.", "Show me how")
         case "ParaAir’s switch is off again": return say("Turn ParaAir back on", "macOS switched it off.", "Show me how")
-        case "Turn on ParaAir in System Settings": return say("Turn on ParaAir", switchLine, "Show me how")
+        case turnOnTitle: return say("Turn on ParaAir", switchLine, "Show me how")
         case "That switch didn’t save":
             var result = say("Not on yet", "Use the switch pictured here.", "Show me how")
             result.opensDetails = true
+            result.pictured = presentation.showsSwitchPicture
             return result
         case "macOS hasn’t listed ParaAir yet": return say("Reopen ParaAir", "macOS hasn’t found it yet.")
         case "Another copy of ParaAir is installed": return say("Two copies found", "Keep the one in Applications.")
@@ -153,7 +234,9 @@ struct HomeGlance: Equatable {
         func changes(_ count: Int?) -> String { count == 1 ? "1 change" : "\(count ?? 0) changes" }
         let short: String?
         switch notice.id {
-        case "folder": short = "A drive didn’t connect at login"
+        // A folder's notice names its drive and what happened in its first sentence ("“Client Footage” didn’t connect at
+        // login", "Your ParaAir Cloud drive is saved"): that is its title, below.
+        case HomePresentation.extensionOffID: short = "Turn ParaAir back on"
         case "renewal": short = "Couldn’t renew your sign-in"
         case "account-deletion": short = "Account deletion is scheduled"
         case "read-only": short = "Read-only"
@@ -180,7 +263,13 @@ struct HomeGlance: Equatable {
         case "renewal": input.storageKind == .paraairCloud ? .account : .storage
         default: nil
         }
-        return Item(id: notice.id, title: title, more: title == notice.text.trimmingCharacters(in: ["."]) ? nil : notice.text,
+        let line: String? = switch notice.id {
+        case HomePresentation.extensionOffID:
+            input.extensionTurnedOff && input.extensionOffAfterUpdate ? "macOS switched it off during the update."
+                : "Drives can’t connect again until it’s on."
+        default: nil
+        }
+        return Item(id: notice.id, title: title, line: line, more: title == notice.text.trimmingCharacters(in: ["."]) ? nil : notice.text,
                     tone: notice.tone, action: notice.action, actionTitle: notice.actionTitle, page: page)
     }
 

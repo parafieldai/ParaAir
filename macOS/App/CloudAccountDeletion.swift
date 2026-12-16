@@ -41,7 +41,7 @@ enum CloudAccountDeletionText {
 
     /// The home window's notice: the date, and where to cancel.
     static func homeNotice(_ date: Date, timeZone: TimeZone = .current) -> String {
-        "Your ParaAir Cloud account will be deleted on \(when(date, timeZone: timeZone)). To keep it, choose Cancel Deletion in Storage Settings."
+        "Your ParaAir Cloud account will be deleted on \(when(date, timeZone: timeZone)). To keep it, choose Cancel Deletion in Settings > Account."
     }
 
     static func grace(_ days: Int) -> String {
@@ -63,7 +63,7 @@ enum CloudAccountDeletionText {
         case "sole_owner":
             return "You’re the only owner of \(name), which has other members. Make one of them an owner in Members, or remove them, first."
         case "subscription_active":
-            return "\(name) has a plan that renews. Cancel it with Manage Plan… first; the account can be deleted once the plan no longer renews."
+            return "\(name) has a plan that renews. Cancel it with Manage Plan… in Settings > Plan first; the account can be deleted once the plan no longer renews."
         case "payment_pending":
             return "A payment for \(name)’s plan is still going through. Try again once it finishes."
         default:
