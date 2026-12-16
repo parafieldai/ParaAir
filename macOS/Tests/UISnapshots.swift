@@ -98,6 +98,7 @@ struct UISnapshots {
         failures += try renderCloudStorage(output: output)
         failures += try renderBilling(output: output)
         failures += try renderMembers(output: output)
+        failures += try renderAgentLogins(output: output)
         failures += try renderAccountDeletion(output: output)
 
         if failures.isEmpty {
@@ -1145,6 +1146,251 @@ struct UISnapshots {
         expect(!failing.members.canInvite, "after a failed refresh, Refresh comes before the next invitation")
         owner.members.hide()
         expect(owner.members.list == .idle && owner.members.workspace == nil, "signing out forgets the list")
+        return failures
+    }
+
+    // MARK: Agent logins
+
+    static let fixtureAgentToken = "pcs_cred_01J9ZX5Q4WJ3M8K2V7N6R1T0ZA.Qm9vS2VlcGVyLWZpeHR1cmUtdG9rZW4tbm90LXJlYWwx"
+
+    /// A workspace's agent logins: one writing to Finance, one that only adds to the Inbox, one with no folder yet and
+    /// one revoked.
+    static func fixtureAgentCredentials() -> [ParaAirCloudServiceCredential] {
+        [ParaAirCloudServiceCredential(id: "cred_01J9ZX5Q4WJ3M8K2V7N6R1T0YA", name: "Finance collector", createdAt: "2026-12-01T09:00:00.000Z",
+                                       createdBy: fixtureEmail, lastUsedAt: "2026-12-15T18:20:00.000Z", revokedAt: nil),
+         ParaAirCloudServiceCredential(id: "cred_01J9ZX5Q4WJ3M8K2V7N6R1T0YB", name: "Inbox sorter", createdAt: "2026-12-10T11:00:00.000Z",
+                                       createdBy: fixtureEmail, lastUsedAt: nil, revokedAt: nil),
+         ParaAirCloudServiceCredential(id: "cred_01J9ZX5Q4WJ3M8K2V7N6R1T0YC", name: "Research bot", createdAt: "2026-11-20T15:00:00.000Z",
+                                       createdBy: "jonas@example.com", lastUsedAt: nil, revokedAt: nil),
+         ParaAirCloudServiceCredential(id: "cred_01J9ZX5Q4WJ3M8K2V7N6R1T0YD", name: "Old importer", createdAt: "2026-10-02T08:00:00.000Z",
+                                       createdBy: fixtureEmail, lastUsedAt: "2026-11-30T07:00:00.000Z", revokedAt: "2026-12-05T10:00:00.000Z")]
+    }
+
+    static func fixtureAgentRules() -> [ParaAirCloudAccessRule] {
+        [ParaAirCloudAccessRule(credential: "cred_01J9ZX5Q4WJ3M8K2V7N6R1T0YA", name: "Finance collector", path: "/Admin/Finance",
+                                access: "write", updatedAt: "2026-12-01T09:01:00.000Z"),
+         ParaAirCloudAccessRule(credential: "cred_01J9ZX5Q4WJ3M8K2V7N6R1T0YB", name: "Inbox sorter", path: "/Inbox",
+                                access: "create", updatedAt: "2026-12-10T11:01:00.000Z"),
+         ParaAirCloudAccessRule(role: "members", path: "/", access: "write", updatedAt: "2026-10-01T09:00:00.000Z")]
+    }
+
+    /// Settings' Agent Logins page and its sheet for owners, admins and everyone else, and the model's rules: a new
+    /// login is sent once and its token shown once, never printed and forgotten when the sheet closes; an uncertain
+    /// answer reloads the list and says to check it; revoking asks first. The fixture service records every call;
+    /// nothing reaches a network.
+    @MainActor
+    static func renderAgentLogins(output: URL) throws -> [String] {
+        var failures: [String] = []
+        func expect(_ condition: Bool, _ message: String) { if !condition { failures.append("agent logins: " + message) } }
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent("paraair-ui-agents-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let vault = MemoryVault()
+        let dependencies = EngineOpenDependencies(cloudVault: vault, cloudConfiguration: .ephemeral,
+                                                  cloudPolicy: .init(allowsLoopbackHTTP: false))
+        let size = CGSize(width: 760, height: 760)
+        let timeout = DriveError(ETIMEDOUT, "ParaAir Cloud did not respond in time", disposition: .ambiguous)
+        final class Copies { var values: [String] = [] }
+        let copies = Copies()
+        func model(_ name: String, _ me: ParaAirCloudMe, _ box: AgentLoginsBox, drive: Bool = true) throws -> CloudAccountModel {
+            let root = try seedSignedIn(base.appendingPathComponent(name, isDirectory: true), vault: vault, drive: drive,
+                                        workspaceID: drive ? fixtureWorkspaceID : nil)
+            let cloud = CloudAccountModel(stateRoot: root, dependencies: dependencies, baseURL: { _ in fixtureIssuer },
+                                          summaryLoader: { _ in (me, fixtureWorkspaceID) }, uploader: { _, _ in UploadActivity() },
+                                          driveLister: { _, _ in (fixtureDrives, me) }, membersService: MembersBox(fixtureMembers()).service,
+                                          deletionService: DeletionBox(nil).service, agentLoginsService: box.service)
+            cloud.reloadSummary()
+            settle { cloud.summaryState == .loaded }
+            if let workspace = cloud.workspace, let account = cloud.signedInAccount {
+                cloud.agentLogins.show(workspace: workspace, account: account, driveID: cloud.cloudDriveID)
+            } else {
+                failures.append("agent logins: \(name) resolves the drive's workspace")
+            }
+            settle { !cloud.agentLogins.refreshing }
+            return cloud
+        }
+        // The page as Settings shows it, and the sheet on its own (an offscreen capture has no sheet window).
+        func snap(_ cloud: CloudAccountModel, _ name: String, _ appearances: [NSAppearance.Name] = [.aqua]) throws {
+            for appearance in appearances {
+                try render(SettingsView(stateRoot: cloud.stateRoot, pageRequest: .constant(.agents), vault: MemoryVault(), cloudAccount: cloud),
+                           size: size, appearance: appearance, to: output.appendingPathComponent("settings-agents-\(name)-\(suffix(appearance)).png"))
+            }
+        }
+        func sheet(_ cloud: CloudAccountModel, _ name: String, _ appearances: [NSAppearance.Name] = [.aqua]) throws {
+            for appearance in appearances {
+                try render(CloudAgentLoginSheet(model: cloud.agentLogins), size: nil, appearance: appearance,
+                           to: output.appendingPathComponent("settings-agents-sheet-\(name)-\(suffix(appearance)).png"))
+            }
+        }
+        func done(_ logins: CloudAgentLoginsModel) { settle { logins.work == nil && !logins.refreshing } }
+        func browsed(_ logins: CloudAgentLoginsModel) { settle { if case .loaded = logins.folders { return true } else { return false } } }
+        let personal = fixtureMe(stored: 212_000_000_000)
+
+        // Who sees the page: owners and admins of any workspace.
+        func workspace(_ role: String, _ kind: String = "personal") -> ParaAirCloudMe.Workspace {
+            fixtureMe(stored: 1, kind: kind, role: role).workspaces[0]
+        }
+        expect(CloudAgentLoginsModel.canManage(workspace("owner")) && CloudAgentLoginsModel.canManage(workspace("admin", "team"))
+               && !CloudAgentLoginsModel.canManage(workspace("member", "team")) && !CloudAgentLoginsModel.canManage(workspace("viewer", "team"))
+               && !CloudAgentLoginsModel.canManage(nil), "owners and admins manage agent logins, members and viewers don't")
+        expect(SettingsPage.agents.title == "Agent Logins", "the page's name")
+
+        // An owner's list: active logins newest first with their folders, revoked ones apart.
+        let ownerBox = AgentLoginsBox()
+        let owner = try model("owner", personal, ownerBox)
+        let logins = owner.agentLogins
+        logins.copy = { copies.values.append($0) }
+        expect(ownerBox.count(.credentials) == 1 && ownerBox.count(.rules) == 1, "the list and the drive's rules load once")
+        expect(logins.logins?.map(\.credential.name) == ["Inbox sorter", "Finance collector", "Research bot", "Old importer"],
+               "active logins newest first, then revoked")
+        expect(logins.logins.map { $0.map(CloudAgentLoginText.folders) } == [["Add files · /Inbox"], ["Full write · /Admin/Finance"], [], []],
+               "each login lists its own folders and nothing else")
+        expect(CloudAgentLoginText.detail(fixtureAgentCredentials()[1]).hasSuffix("Never used")
+               && CloudAgentLoginText.detail(fixtureAgentCredentials()[3]).hasPrefix("Revoked "), "rows say when made, used and revoked")
+        expect(logins.activeCount == 3 && logins.canStartNew, "a new login can be made")
+        try snap(owner, "owner", [.aqua, .darkAqua])
+
+        // New login: name, folder, access; the folder browser lists folders only.
+        logins.startNew()
+        expect(logins.sheet == .new && logins.step == .form && !logins.canSubmit, "the sheet opens on an empty form")
+        logins.name = "pcs_cred_01J9ZX5Q4WJ3M8K2V7N6R1T0ZA.x"
+        expect(!logins.canSubmit, "a pasted token isn't taken as a name")
+        logins.name = "Receipts agent"
+        expect(logins.canSubmit, "a name, the whole drive and Read are enough")
+        try sheet(owner, "new", [.aqua, .darkAqua])
+        logins.chooseFolder()
+        browsed(logins)
+        expect(logins.folders == .loaded(["/Admin", "/Inbox", "/Reports"]), "the drive's top folders")
+        try sheet(owner, "folder-top")
+        logins.browse("/Admin")
+        browsed(logins)
+        expect(logins.folders == .loaded(["/Admin/Finance", "/Admin/Legal"]), "a folder's folders")
+        try sheet(owner, "folder-admin")
+        logins.browse("/Admin/Finance")
+        browsed(logins)
+        logins.useFolder()
+        logins.level = .create
+        expect(logins.step == .form && logins.folder == "/Admin/Finance", "the chosen folder fills the form")
+        try sheet(owner, "new-filled")
+
+        // Create: sent once, then the folder is given; the token shows once.
+        logins.submit()
+        done(logins)
+        let made = ownerBox.madeIDs.last
+        expect(ownerBox.count(.create("Receipts agent")) == 1, "a new login is sent once")
+        expect(made.map { ownerBox.count(.grant($0, "/Admin/Finance", .create)) == 1 } == true, "its folder is given to the new credential id")
+        expect(logins.step == .token && logins.reveal?.token == fixtureAgentToken && logins.reveal?.access.problem == false,
+               "the token shows once the login has its folder")
+        if let reveal = logins.reveal {
+            expect(!String(describing: reveal).contains(reveal.token) && !String(reflecting: reveal).contains(reveal.token)
+                   && !String(describing: Mirror(reflecting: reveal).children.map(\.value)).contains(reveal.token),
+                   "printing or dumping the reveal leaves the token out")
+        }
+        expect(ownerBox.count(.credentials) == 2, "the list reloads after a new login")
+        try sheet(owner, "token", [.aqua, .darkAqua])
+        logins.copyToken()
+        expect(copies.values == [fixtureAgentToken] && logins.reveal?.copied == true, "Copy puts the token on the pasteboard and says so")
+        try sheet(owner, "token-copied")
+        logins.closeSheet()
+        expect(logins.reveal == nil && logins.sheet == nil && logins.name.isEmpty, "closing the sheet forgets the token")
+        expect(logins.outcome == .init(text: "Made Receipts agent. It can read and add files in /Admin/Finance.", problem: false), "the page says what was made")
+        expect(logins.logins?.first?.credential.name == "Receipts agent" && logins.logins?.first?.folders == [.init(path: "/Admin/Finance", access: .create)],
+               "the new login heads the list with its folder")
+        try snap(owner, "made")
+
+        // Another folder for a login that has none.
+        let research = fixtureAgentCredentials()[2]
+        logins.startGrant(research)
+        expect(logins.sheet == .grant(research) && logins.canSubmit, "Give Folder Access opens the form without a name")
+        logins.chooseFolder(); browsed(logins); logins.browse("/Reports"); browsed(logins); logins.useFolder()
+        logins.level = .read
+        try sheet(owner, "grant")
+        logins.submit()
+        done(logins)
+        expect(ownerBox.count(.grant(research.id, "/Reports", .read)) == 1 && logins.sheet == nil
+               && logins.outcome?.text == "Research bot can read /Reports.", "a folder is given and the sheet closes")
+
+        // Revoke asks first and is sent once.
+        let inbox = fixtureAgentCredentials()[1]
+        logins.requestRevoke(inbox)
+        expect(logins.pendingRevoke == inbox && ownerBox.count(.revoke(inbox.id)) == 0, "Revoke… asks first")
+        logins.confirmRevoke()
+        done(logins)
+        expect(ownerBox.count(.revoke(inbox.id)) == 1 && logins.logins?.first { $0.id == inbox.id }?.isActive == false,
+               "a confirmed revocation is sent once and the login moves to Revoked")
+        expect(logins.outcome?.text == "Revoked Inbox sorter. Its token no longer works, and its folder access is gone.", "revoking says what it did")
+        try snap(owner, "revoked")
+
+        // The folder couldn't be given: the login exists, so its token still shows, with the problem.
+        let grantBox = AgentLoginsBox()
+        grantBox.grantFailure = DriveError(EACCES, "ParaAir Cloud refused the request", disposition: .attemptNotDispatched)
+        let grantFails = try model("grant-fails", personal, grantBox)
+        grantFails.agentLogins.startNew(); grantFails.agentLogins.name = "Night agent"
+        grantFails.agentLogins.submit()
+        done(grantFails.agentLogins)
+        expect(grantFails.agentLogins.reveal?.token == fixtureAgentToken && grantFails.agentLogins.reveal?.access.problem == true,
+               "a login whose folder wasn't given still shows its token")
+        try sheet(grantFails, "token-no-folder")
+
+        // An uncertain answer: not sent again, the list reloads, the sheet says to check it.
+        let uncertainBox = AgentLoginsBox()
+        uncertainBox.createFailure = timeout
+        let uncertain = try model("uncertain", personal, uncertainBox)
+        uncertain.agentLogins.startNew(); uncertain.agentLogins.name = "Night agent"
+        uncertain.agentLogins.submit()
+        done(uncertain.agentLogins)
+        expect(uncertainBox.count(.create("Night agent")) == 1 && uncertainBox.count(.credentials) == 2, "a lost answer isn't resent; the list reloads")
+        expect(uncertain.agentLogins.sheetError == CloudAgentLoginsModel.uncertainCreate && uncertain.agentLogins.reveal == nil
+               && uncertain.agentLogins.step == .form, "the sheet says the login may have been made")
+        try sheet(uncertain, "uncertain")
+        // The service's limit, in the page's words.
+        uncertainBox.createFailure = DriveError(EBUSY, "This workspace already has 20 active service credentials. Revoke one first",
+                                                disposition: .attemptNotDispatched)
+        uncertain.agentLogins.submit()
+        done(uncertain.agentLogins)
+        expect(uncertain.agentLogins.sheetError == CloudAgentLoginsModel.limitReached, "the limit says to revoke one")
+
+        // Twenty active logins: no new one.
+        let fullBox = AgentLoginsBox(credentials: (0..<20).map { index in
+            ParaAirCloudServiceCredential(id: "cred_01J9ZX5Q4WJ3M8K2V7N6R1T" + String(format: "%03d", index), name: "Agent \(index + 1)",
+                                          createdAt: "2026-12-01T09:00:00.000Z", createdBy: fixtureEmail, lastUsedAt: nil, revokedAt: nil)
+        })
+        let full = try model("full", personal, fullBox)
+        expect(full.agentLogins.atLimit && !full.agentLogins.canStartNew, "twenty active logins are the most")
+        full.agentLogins.startNew()
+        expect(full.agentLogins.sheet == nil, "no sheet at the limit")
+
+        // No logins yet; and a Mac without a ParaAir Cloud drive can list but not give folders.
+        let empty = try model("empty", personal, AgentLoginsBox(credentials: [], rules: []))
+        expect(empty.agentLogins.logins == [] && empty.agentLogins.canStartNew, "an empty list offers the first login")
+        try snap(empty, "empty", [.aqua, .darkAqua])
+        let noDriveBox = AgentLoginsBox()
+        let noDrive = try model("no-drive", personal, noDriveBox, drive: false)
+        expect(noDrive.cloudDriveID == nil && noDrive.agentLogins.logins?.count == 4 && noDriveBox.count(.rules) == 0
+               && !noDrive.agentLogins.canStartNew, "without a drive the list shows and nothing new is made")
+        try snap(noDrive, "no-drive")
+
+        // An admin of a team manages them; a member is asked nothing.
+        let admin = try model("admin", fixtureMe(stored: 1_240_000_000_000, kind: "team", role: "admin", seats: 5), AgentLoginsBox())
+        expect(admin.agentLogins.canManage && admin.agentLogins.logins?.count == 4, "a team's admin manages its agent logins")
+        let memberBox = AgentLoginsBox()
+        let member = try model("member", fixtureMe(stored: 1_240_000_000_000, kind: "team", role: "member", seats: 5), memberBox)
+        expect(!member.agentLogins.canManage && memberBox.count(.credentials) == 0 && member.agentLogins.list == .idle,
+               "members and viewers don't list agent logins")
+
+        // A list that can't load says so, with Retry.
+        let failingBox = AgentLoginsBox()
+        failingBox.listFailure = DriveError(ENETDOWN, "This Mac is offline", disposition: .attemptNotDispatched)
+        let failing = try model("failing", personal, failingBox)
+        expect(failing.agentLogins.list == .failed("This Mac is offline."), "a list that can't load says why")
+        try snap(failing, "failed")
+
+        // Signing out while a token is on screen forgets it.
+        let late = try model("sign-out", personal, AgentLoginsBox())
+        late.agentLogins.startNew(); late.agentLogins.name = "Night agent"; late.agentLogins.submit()
+        done(late.agentLogins)
+        expect(late.agentLogins.reveal != nil, "the token is on screen")
+        late.agentLogins.hide()
+        expect(late.agentLogins.reveal == nil && late.agentLogins.sheet == nil && late.agentLogins.list == .idle, "signing out forgets the token and list")
         return failures
     }
 
@@ -3444,6 +3690,76 @@ final class MembersBox: @unchecked Sendable {
                     self.value.workspace.seatsUsed = self.value.members.count
                 }
             })
+    }
+}
+
+/// The agent logins service of the snapshots: answers from fixture credentials, rules and folders, applies creates,
+/// grants and revocations to them, and records every call.
+final class AgentLoginsBox: @unchecked Sendable {
+    enum Call: Equatable {
+        case credentials, rules, create(String), grant(String, String, ParaAirCloudAccessLevel), revoke(String), folders(String)
+    }
+    private let lock = NSLock()
+    private var credentialList: [ParaAirCloudServiceCredential]
+    private var ruleList: [ParaAirCloudAccessRule]
+    private var log: [Call] = []
+    private var failures: (list: DriveError?, create: DriveError?, grant: DriveError?) = (nil, nil, nil)
+    private var made: [String] = []
+    var listFailure: DriveError? { get { lock.withLock { failures.list } } set { lock.withLock { failures.list = newValue } } }
+    var createFailure: DriveError? { get { lock.withLock { failures.create } } set { lock.withLock { failures.create = newValue } } }
+    var grantFailure: DriveError? { get { lock.withLock { failures.grant } } set { lock.withLock { failures.grant = newValue } } }
+    /// Ids of the credentials made, oldest first.
+    var madeIDs: [String] { lock.withLock { made } }
+    static let tree = ["/": ["/Admin", "/Inbox", "/Reports"], "/Admin": ["/Admin/Finance", "/Admin/Legal"]]
+
+    init(credentials: [ParaAirCloudServiceCredential] = UISnapshots.fixtureAgentCredentials(),
+         rules: [ParaAirCloudAccessRule] = UISnapshots.fixtureAgentRules()) {
+        credentialList = credentials; ruleList = rules
+    }
+    func count(_ call: Call) -> Int { lock.withLock { log.filter { $0 == call }.count } }
+
+    var service: CloudAgentLoginsService {
+        CloudAgentLoginsService(
+            credentials: { _, _, _ in
+                try self.lock.withLock {
+                    self.log.append(.credentials)
+                    if let failure = self.failures.list { throw failure }
+                    return self.credentialList
+                }
+            },
+            rules: { _, _, _ in self.lock.withLock { self.log.append(.rules); return self.ruleList } },
+            create: { _, _, _, name in
+                try self.lock.withLock {
+                    self.log.append(.create(name))
+                    if let failure = self.failures.create { throw failure }
+                    let credential = ParaAirCloudServiceCredential(id: "cred_01J9ZX5Q4WJ3M8K2V7N6R1T0ZA", name: name,
+                                                                   createdAt: "2026-12-16T09:00:00.000Z", createdBy: UISnapshots.fixtureEmail,
+                                                                   lastUsedAt: nil, revokedAt: nil)
+                    self.credentialList.append(credential); self.made.append(credential.id)
+                    return ParaAirCloudCreatedCredential(credential: credential, token: UISnapshots.fixtureAgentToken)
+                }
+            },
+            grant: { _, _, _, credential, path, level in
+                try self.lock.withLock {
+                    self.log.append(.grant(credential, path, level))
+                    if let failure = self.failures.grant { throw failure }
+                    let rule = ParaAirCloudAccessRule(credential: credential, name: "agent", path: path, access: level.rawValue,
+                                                      updatedAt: "2026-12-16T09:00:01.000Z")
+                    self.ruleList.removeAll { $0.credential == credential && $0.path == path }
+                    self.ruleList.append(rule)
+                    return rule
+                }
+            },
+            revoke: { _, _, _, id in
+                self.lock.withLock {
+                    self.log.append(.revoke(id))
+                    if let index = self.credentialList.firstIndex(where: { $0.id == id }), self.credentialList[index].revokedAt == nil {
+                        self.credentialList[index].revokedAt = "2026-12-16T10:00:00.000Z"
+                    }
+                    self.ruleList.removeAll { $0.credential == id }
+                }
+            },
+            folders: { _, _, _, path in self.lock.withLock { self.log.append(.folders(path)); return Self.tree[path] ?? [] } })
     }
 }
 

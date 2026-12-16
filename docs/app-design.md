@@ -1,6 +1,6 @@
 # ParaAir app design
 
-Last updated: 2026-12-15
+Last updated: 2026-12-16
 
 The Mac app's interface language is **Air**: the system's own controls, a paper airplane over a quiet valley, and few
 words. Its values live in `macOS/App/AirStyle.swift`, the valley in `AirScene.swift` and the short wording in
@@ -51,9 +51,10 @@ every size and needs no image. It is drawn once per size and mood: nothing in it
 - **Home window**: the drive's name, state and one action, at the bottom; the valley takes whatever room is left, so no state
   leaves an empty part. More drives are rows. Notices are one line: one goes to its page or its sheet, several are counted.
 - **Sheets** (`AirSheet`) hold one task and are as tall as it is: why a drive can't connect and the steps to fix it, what needs
-  attention, adding storage, choosing a plan.
-- **Settings** (`SettingsView`): a sidebar and one topic per page: General, Drive, Account, Plan, Members (teams), My Storage,
-  Advanced, Help. A row is a name, at most one line about it, and its control. `HomeActions.openSettings` opens a page.
+  attention, adding storage, choosing a plan, a new agent login (name, folder, access, then its token once).
+- **Settings** (`SettingsView`): a sidebar and one topic per page: General, Drive, Account, Plan, Members (teams), Agent Logins
+  (owners and admins), My Storage, Advanced, Help. A row is a name, at most one line about it, and its control.
+  `HomeActions.openSettings` opens a page.
 - **Menu bar panel**: state, action, drives, and one line for what needs attention. Its menu is Settings, updates, help, Quit.
 - **Adding storage** (`AddStorageSheet`): which kind, signing in where the provider has that, then only what is still needed.
   Directions sit behind "Where to find these" (`AirHint`), and what most people never change behind More options.

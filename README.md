@@ -157,6 +157,8 @@ paraair access set /Volumes/Team/inbox --role members --level create --json
 
 A service credential is a login for a backend (a job that collects records, a relay) to one workspace, limited to the folders you give it. Any workspace's owners and admins can make them, Personal or Team, with their own sign-in on this Mac. Give each backend its own credential and only the folder it needs, never your own sign-in.
 
+In the Mac app the same credentials are **Settings > Agent Logins**, listed for a workspace's owners and admins: New Agent Login names one, picks its folder on this Mac's ParaAir Cloud drive and its access (Read, Add files or Full write, the `read`, `create` and `write` levels below), then shows the token once with a Copy button. The list shows when each was made and last used and its folders; its menu gives a login another folder or revokes it after asking. The app keeps no copy of the token either, and sends a new login once, as the command does. Rules at `none` and removing one folder rule stay in `paraair access`. The Windows app has no such page yet.
+
 ```sh
 paraair cloud-drives --cloud-account ID --json                      # the drive's workspaceId
 paraair credentials create --cloud-account ID --workspace WS --name "report collector" --json

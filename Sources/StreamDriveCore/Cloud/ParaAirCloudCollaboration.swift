@@ -161,6 +161,12 @@ public struct ParaAirCloudAccessRule: Codable, Equatable, Sendable {
     public var access: String
     public var updatedAt: String
 
+    public init(userId: String? = nil, email: String? = nil, role: String? = nil, credential: String? = nil, name: String? = nil,
+                path: String, access: String, updatedAt: String) {
+        self.userId = userId; self.email = email; self.role = role; self.credential = credential; self.name = name
+        self.path = path; self.access = access; self.updatedAt = updatedAt
+    }
+
     public func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         if let role { try container.encode(role, forKey: .role) }
@@ -187,6 +193,11 @@ public struct ParaAirCloudServiceCredential: Codable, Equatable, Sendable {
     public var lastUsedAt: String?
     public var revokedAt: String?
 
+    public init(id: String, name: String, createdAt: String, createdBy: String?, lastUsedAt: String?, revokedAt: String?) {
+        self.id = id; self.name = name; self.createdAt = createdAt; self.createdBy = createdBy
+        self.lastUsedAt = lastUsedAt; self.revokedAt = revokedAt
+    }
+
     public func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(id, forKey: .id); try container.encode(name, forKey: .name)
@@ -206,6 +217,8 @@ public struct ParaAirCloudServiceCredential: Codable, Equatable, Sendable {
 public struct ParaAirCloudCreatedCredential: Sendable, CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     public let credential: ParaAirCloudServiceCredential
     public let token: String
+
+    public init(credential: ParaAirCloudServiceCredential, token: String) { self.credential = credential; self.token = token }
 
     public var description: String { "ParaAirCloudCreatedCredential(\(credential.id), token: <redacted>)" }
     public var debugDescription: String { description }
