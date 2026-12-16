@@ -7,6 +7,28 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <description>ParaAir updates</description>
     <language>en</language>
     <item>
+      <title>ParaAir 0.1.0 alpha 27</title>
+      <pubDate>Wed, 16 Dec 2026 01:44:51 GMT</pubDate>
+      <sparkle:version>146</sparkle:version>
+      <sparkle:shortVersionString>0.1.0</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>15.6</sparkle:minimumSystemVersion>
+      <sparkle:fullReleaseNotesLink>https://github.com/parafieldai/ParaAir/releases/tag/v0.1.0-alpha.27</sparkle:fullReleaseNotesLink>
+      <description><![CDATA[<ul>
+<li><strong>A redesigned Mac app.</strong> Each screen does one thing. The home window shows your drive, its state and one button. Setup asks one question at a time, with ParaAir Cloud sign-in in the same window. Settings has a sidebar with one page per topic, replacing Storage Settings and the Advanced section. Native Liquid Glass on macOS 26 and later.</li>
+<li><strong>Drives connect on macOS 26 again.</strong> Since alpha 16, drives on macOS 26 failed with "Couldn't connect". ParaAir now uses the same route as on macOS 15, and macOS 26 no longer needs the extra /Volumes approval in Login Items.</li>
+<li><strong>Problems are always visible.</strong> If ParaAir file system is off, even while a drive is still mounted or right after an update, ParaAir says so in the window, the menu bar and at the top of Settings, with a button that opens the right place in System Settings. Explanations are one click away under Details.</li>
+<li><strong>Much less work in the background.</strong> While idle, ParaAir reuses one connection to ParaAir Cloud, keeps its sign-in in memory instead of reading the Keychain every minute, and checks sign-ins at most every 5 minutes instead of every 30 seconds. On a test Mac, background activity over 15 idle minutes fell by about 90%. Applies on Windows too.</li>
+<li><strong>Turning on ParaAir file system is noticed at once,</strong> without polling, and drives waiting for approval stay queued and connect once you approve.</li>
+<li><strong>Plans:</strong> while a payment is waiting, the button says Finish Payment. Plans are under Settings &gt; Plan.</li>
+<li><strong>Adding storage:</strong> Cloudflare R2's sign-in option and bucket location (Standard, EU, US) are in the main form, and Cloudflare or AWS sign-in can be started again if no accounts came back.</li>
+<li><strong>Quieter notifications.</strong> On a new install, notices go quietly to Notification Center without a permission prompt.</li>
+<li><strong><code>paraair mount</code> on macOS 15</strong> stops with a clear message when ParaAir file system is off.</li>
+<li><strong>Update checks include the build number,</strong> so we can count how many copies of each alpha are in use. Nothing else is sent; see the Privacy Policy.</li>
+</ul>
+]]></description>
+      <enclosure url="https://github.com/parafieldai/ParaAir/releases/download/v0.1.0-alpha.27/ParaAir-0.1.0-alpha.27.zip" length="106548112" type="application/octet-stream" sparkle:edSignature="+jHYxrQ7x31/cpXfpFL34THyGfeVLGUJrwiqB76ra8tuoWjM5zq4vo7x+TxiQ7pM9+BpY7+dTlhuKdfpzju/Cw=="/>
+    </item>
+    <item>
       <title>ParaAir 0.1.0 alpha 23</title>
       <pubDate>Tue, 15 Dec 2026 09:12:30 GMT</pubDate>
       <sparkle:version>136</sparkle:version>
@@ -321,6 +343,6 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
   </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: 7ZJa+PoJM8uDrSm3d42HMKvCQXEoJmjz7qXaY/RtCvPRMeKq3TG7iv9I8Zx0U2Ud2ASDeKVhVWL/byDiY/sfBg==
-length: 28026
+edSignature: d0Ea5exhodYdtYyicpf+PK7yUu3DbhzPgB+HN1I3+gedgRipoyIJZiJLqvTGR1rQLwS04USmDL34tofNx+AbBw==
+length: 31058
 -->
