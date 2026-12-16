@@ -31,9 +31,9 @@ struct HomeInputs: Equatable {
     var mountMessage: String?
     /// The selected drive's last mount didn't connect it (MenuModel.mountFailed).
     var mountFailed = false
-    /// macOS 26: the drive waits for ParaAir's /Volumes helper to be allowed in Login Items & Extensions.
+    /// The drive waits for ParaAir's /Volumes helper to be allowed in Login Items & Extensions.
     var needsVolumesApproval = false
-    /// macOS 26: another folder's drive waits for the /Volumes helper (its name), while the selected one doesn't.
+    /// Another folder's drive waits for the /Volumes helper (its name), while the selected one doesn't.
     var volumesApprovalOther: String?
     /// The drive `mountMessage` is about, recorded when the message was written; nil when it is about no single drive
     /// (System Settings didn't open). Named before the message while drives are listed.

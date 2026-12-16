@@ -3,7 +3,7 @@ import Security
 import ServiceManagement
 import StreamDriveCore
 
-/// ParaAir's /Volumes helper on macOS 26 (macOS/VolumesHelper). Without FSKit's own mount (macOS 27) a user's process
+/// ParaAir's /Volumes helper (macOS/VolumesHelper), on macOS 27 without FSKit's own mount, where a user's process
 /// can't make a folder in /Volumes, where Finder lists drives. The helper, a small root launchd job the app registers
 /// with SMAppService, makes the drive's folder there and gives it to the user; ParaAir then mounts the drive on it as
 /// the user. The user approves the helper once in System Settings › General › Login Items & Extensions.

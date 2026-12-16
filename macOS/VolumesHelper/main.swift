@@ -1,7 +1,7 @@
 import Foundation
 import Security
 
-// ParaAirVolumes: ParaAir's root helper on macOS 26, registered by the app with SMAppService and started by launchd on
+// ParaAirVolumes: ParaAir's root helper on macOS 27 without FSKit's own mount, registered by the app with SMAppService and started by launchd on
 // demand. It makes the drive's folder directly in /Volumes for the user who asks and nothing else; the user's own
 // process then mounts the drive there. Built from this file and Sources/StreamDriveCore/VolumesFolder.swift only.
 
@@ -9,7 +9,7 @@ import Security
 /// "<app>.volumes") and the requirement for clients: that app, signed by the same team. Not its command-line tool,
 /// which any process of the user can run: the app asks only for a drive it is about to mount, and removes the folder
 /// again if that mount fails, so nothing else can make empty folders in /Volumes that a real disk's name would then
-/// avoid. (On macOS 26 the CLI asks the app to mount a drive in /Volumes; it never calls this helper.)
+/// avoid. (The CLI asks the app to mount a drive in /Volumes; it never calls this helper.)
 func signingIdentity() -> (service: String, clientRequirement: String)? {
     var code: SecCode?
     guard SecCodeCopySelf([], &code) == errSecSuccess, let code else { return nil }

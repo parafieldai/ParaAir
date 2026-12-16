@@ -51,39 +51,61 @@ func selectedProfile(_ args: [String]) -> String? {
     return nil
 }
 
-/// Resolves a macOS 15 stand-in block device carrying ParaAir's block-0 marker (`PARAAIR-DRIVE-1`)
-/// to its drive state folder inside the shared app group container.
-struct StandInDisk {
+/// Resolves a stand-in block device (macOS 15.6 to 26) carrying ParaAir's block-0 marker (`PARAAIR-DRIVE-1`)
+/// to its drive state folder: one inside the shared app group container, or one the marker's bookmark gives access to.
+/// Access through a bookmark lasts while this object lives, so whoever uses `stateRoot` keeps it.
+final class StandInDisk {
     let stateRoot: URL
     let profile: String?
+    private let scopedURL: URL?
 
     init?(resource: FSBlockDeviceResource) {
-        let length = 4096
+        let length = StandInDiskConfig.headerBytes
         var buffer = [UInt8](repeating: 0, count: length)
         let count = (try? buffer.withUnsafeMutableBytes { try resource.read(into: $0, startingAt: 0, length: length) }) ?? 0
         guard count > StandInDiskConfig.magic.count,
-              let parsed = StandInDiskConfig.parseMarker(Data(buffer.prefix(count))),
-              let container = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: StandInDiskConfig.appGroup) else { return nil }
-        let resolvedContainer = container.resolvingSymlinksInPath().standardizedFileURL.path
-        let prefix = resolvedContainer.hasSuffix("/") ? resolvedContainer : resolvedContainer + "/"
-        let candidate = container.appendingPathComponent(parsed.state, isDirectory: true).resolvingSymlinksInPath().standardizedFileURL
-        guard candidate.path.hasPrefix(prefix) else { return nil }
-        stateRoot = candidate
+              let parsed = StandInDiskConfig.parseMarker(Data(buffer.prefix(count))) else { return nil }
         profile = parsed.profile
+        switch parsed.state {
+        case .appGroup(let relative):
+            guard let container = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: StandInDiskConfig.appGroup) else { return nil }
+            let resolvedContainer = container.resolvingSymlinksInPath().standardizedFileURL.path
+            let prefix = resolvedContainer.hasSuffix("/") ? resolvedContainer : resolvedContainer + "/"
+            let candidate = container.appendingPathComponent(relative, isDirectory: true).resolvingSymlinksInPath().standardizedFileURL
+            guard candidate.path.hasPrefix(prefix) else { return nil }
+            stateRoot = candidate
+            scopedURL = nil
+        case .bookmark(let data):
+            // `stale` only says the bookmark should be made again before it is kept, and this one never is.
+            var stale = false
+            guard let url = try? URL(resolvingBookmarkData: data, options: [.withoutUI, .withoutMounting],
+                                     relativeTo: nil, bookmarkDataIsStale: &stale), url.isFileURL else {
+                Logger(subsystem: "dev.streamdrive.app.filesystem", category: "mount").error("Stand-in disk bookmark did not resolve")
+                return nil
+            }
+            scopedURL = url.startAccessingSecurityScopedResource() ? url : nil
+            stateRoot = url.standardizedFileURL
+        }
     }
+
+    deinit { scopedURL?.stopAccessingSecurityScopedResource() }
 }
 
 final class StreamDriveFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations, FSManageableResourceMaintenanceOperations {
     private var scopedURL: URL?
     private var scopeStarted = false
     private var volume: StreamDriveVolume?
+    /// Kept while the drive is loaded: it holds the access to the drive's state folder.
+    private var standInDisk: StandInDisk?
 
     func probeResource(resource: FSResource, replyHandler: @escaping (FSProbeResult?, Error?) -> Void) {
         if let device = resource as? FSBlockDeviceResource {
             // Only claim a stand-in disk carrying ParaAir's exact marker; never claim any other disk.
             guard let disk = StandInDisk(resource: device) else { replyHandler(.notRecognized, nil); return }
             do {
-                let mount = try FinderMountResource(stateRoot: disk.stateRoot, requestedProfile: disk.profile)
+                let mount = try withExtendedLifetime(disk) {
+                    try FinderMountResource(stateRoot: disk.stateRoot, requestedProfile: disk.profile)
+                }
                 replyHandler(.usable(name: mount.profile.finderName, containerID: FSContainerIdentifier(uuid: mount.identifier)), nil)
             } catch { replyHandler(nil, filesystemError(error)) }
             return
@@ -122,6 +144,7 @@ final class StreamDriveFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperation
                     self?.containerStatus = active ? .active : .ready
                 }
                 volume = loaded
+                standInDisk = disk
                 containerStatus = .ready
                 replyHandler(loaded, nil)
             } catch { replyHandler(nil, filesystemError(error)) }
@@ -160,6 +183,7 @@ final class StreamDriveFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperation
                         replyHandler: @escaping (Error?) -> Void) {
         // deactivate/synchronize have already persisted pending writes.
         volume = nil
+        standInDisk = nil
         if scopeStarted { scopedURL?.stopAccessingSecurityScopedResource() }
         scopedURL = nil; scopeStarted = false
         containerStatus = .notReady(status: POSIXError(.ENOTCONN))

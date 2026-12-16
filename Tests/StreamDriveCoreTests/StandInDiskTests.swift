@@ -3,21 +3,59 @@ import XCTest
 
 final class StandInDiskTests: XCTestCase {
     func testMarkerRoundTrip() throws {
-        let data = try StandInDiskConfig.markerData(relativeState: "StreamDrive", profile: "Demo")
+        let data = try StandInDiskConfig.markerData(state: .appGroup("StreamDrive"), profile: "Demo")
         XCTAssertEqual(data.count, StandInDiskConfig.imageBytes)
-        let parsed = StandInDiskConfig.parseMarker(data.prefix(4096))
-        XCTAssertEqual(parsed?.state, "StreamDrive")
+        let parsed = StandInDiskConfig.parseMarker(data.prefix(StandInDiskConfig.headerBytes))
+        XCTAssertEqual(parsed?.state, .appGroup("StreamDrive"))
         XCTAssertEqual(parsed?.profile, "Demo")
     }
 
     func testMarkerRejectsTraversalAndAbsolutePaths() throws {
-        XCTAssertThrowsError(try StandInDiskConfig.markerData(relativeState: "/etc", profile: "Demo"))
-        XCTAssertThrowsError(try StandInDiskConfig.markerData(relativeState: "../escape", profile: "Demo"))
-        XCTAssertThrowsError(try StandInDiskConfig.markerData(relativeState: "", profile: "Demo"))
+        XCTAssertThrowsError(try StandInDiskConfig.markerData(state: .appGroup("/etc"), profile: "Demo"))
+        XCTAssertThrowsError(try StandInDiskConfig.markerData(state: .appGroup("../escape"), profile: "Demo"))
+        XCTAssertThrowsError(try StandInDiskConfig.markerData(state: .appGroup(""), profile: "Demo"))
         let bad = Data("PARAAIR-DRIVE-1\n{\"state\":\"../escape\",\"profile\":\"Demo\"}\n".utf8)
         XCTAssertNil(StandInDiskConfig.parseMarker(bad))
         let nonParaAir = Data("NOT-PARAAIR-DISK".utf8)
         XCTAssertNil(StandInDiskConfig.parseMarker(nonParaAir))
+        for body in ["{\"profile\":\"Demo\"}", "{\"bookmark\":\"\"}", "{\"bookmark\":\"not base64!\"}",
+                     "{\"bookmark\":\"AAAA\",\"state\":\"../escape\"}"] {
+            XCTAssertNil(StandInDiskConfig.parseMarker(Data("PARAAIR-DRIVE-1\n\(body)\n".utf8)), body)
+        }
+        XCTAssertThrowsError(try StandInDiskConfig.markerData(state: .bookmark(Data()), profile: "Demo"))
+        XCTAssertThrowsError(try StandInDiskConfig.markerData(state: .bookmark(Data(count: StandInDiskConfig.headerBytes)), profile: "Demo"))
+    }
+
+    /// macOS 26 keeps state folders in Application Support, outside the app group: the marker carries a bookmark that
+    /// leads back to the same folder, still fits the header with a long path, and is found in the header alone.
+    func testMarkerCarriesABookmarkForAStateFolderOutsideTheAppGroup() throws {
+        #if !os(macOS)
+        throw XCTSkip("Bookmarks are a macOS feature")
+        #else
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent("paraair-standin-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let deep = (0..<6).reduce(base) { $0.appendingPathComponent("folder \($1) " + String(repeating: "n", count: 100), isDirectory: true) }
+        for root in [base.appendingPathComponent("StreamDrive", isDirectory: true), deep] {
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            let state = try StandInDiskConfig.stateFolder(for: root)
+            guard case .bookmark = state else { return XCTFail("Expected a bookmark, got \(state)") }
+            let image = try StandInDiskConfig.markerData(state: state, profile: "Demo")
+            XCTAssertEqual(image.count, StandInDiskConfig.imageBytes)
+            let parsed = try XCTUnwrap(StandInDiskConfig.parseMarker(image.prefix(StandInDiskConfig.headerBytes)))
+            XCTAssertEqual(parsed.state, state)
+            XCTAssertEqual(parsed.profile, "Demo")
+            guard case .bookmark(let data) = parsed.state else { return XCTFail("Expected a bookmark") }
+            var stale = false
+            let url = try URL(resolvingBookmarkData: data, options: [.withoutUI, .withoutMounting], relativeTo: nil, bookmarkDataIsStale: &stale)
+            XCTAssertEqual(url.resolvingSymlinksInPath().standardizedFileURL.path, root.resolvingSymlinksInPath().standardizedFileURL.path)
+        }
+        XCTAssertThrowsError(try StandInDiskConfig.stateFolder(for: base.appendingPathComponent("missing")))
+        #endif
+    }
+
+    func testStateFolderInsideTheAppGroupIsNamedByPath() throws {
+        let inside = StandInDiskConfig.groupContainerURL().appendingPathComponent("Cloud Drives/abc", isDirectory: true)
+        XCTAssertEqual(try StandInDiskConfig.stateFolder(for: inside), .appGroup("Cloud Drives/abc"))
     }
 
     func testRelativeStatePathChecksContainment() {
