@@ -7,6 +7,19 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <description>ParaAir updates</description>
     <language>en</language>
     <item>
+      <title>ParaAir 0.1.0 alpha 28</title>
+      <pubDate>Wed, 16 Dec 2026 10:18:24 GMT</pubDate>
+      <sparkle:version>149</sparkle:version>
+      <sparkle:shortVersionString>0.1.0</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>15.6</sparkle:minimumSystemVersion>
+      <sparkle:fullReleaseNotesLink>https://github.com/parafieldai/ParaAir/releases/tag/v0.1.0-alpha.28</sparkle:fullReleaseNotesLink>
+      <description><![CDATA[<ul>
+<li><strong>Agent logins in Settings.</strong> Owners and admins of a ParaAir Cloud workspace can now give an AI agent its own login from Settings &gt; Agent Logins, without the command line. Pick a name, a folder and an access level (Read, Add files or Full write). The agent sees only that folder, its changes show its name, and you can revoke it at any time. The token is shown once, with a Copy button, and ParaAir never stores it. By default an agent can simply use the drive with your own account; agent logins are for when you want it sandboxed.</li>
+</ul>
+]]></description>
+      <enclosure url="https://github.com/parafieldai/ParaAir/releases/download/v0.1.0-alpha.28/ParaAir-0.1.0-alpha.28.zip" length="106949158" type="application/octet-stream" sparkle:edSignature="nqy1pphabi0JUO+szBYIQtVGBhhbJDvBR2dRSATMas2A45JKPdaN/ohvhkjHcQdC2931bEWcM8VofMdoqWCiBA=="/>
+    </item>
+    <item>
       <title>ParaAir 0.1.0 alpha 27</title>
       <pubDate>Wed, 16 Dec 2026 01:44:51 GMT</pubDate>
       <sparkle:version>146</sparkle:version>
@@ -343,6 +356,6 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
   </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: d0Ea5exhodYdtYyicpf+PK7yUu3DbhzPgB+HN1I3+gedgRipoyIJZiJLqvTGR1rQLwS04USmDL34tofNx+AbBw==
-length: 31058
+edSignature: RzcL2GWsSLx1B7zXTvfDkY4muDEMYaC7pD0Xe/i7xgQ3Q4bJ0/AGWMf0mD9Qs0vqzwzsVvVGSmXDFN/To0ZsCQ==
+length: 32403
 -->
