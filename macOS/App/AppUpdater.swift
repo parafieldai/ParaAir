@@ -72,6 +72,20 @@ final class AppUpdater: NSObject, ObservableObject, SPUUpdaterDelegate, SPUStand
 
     // MARK: SPUUpdaterDelegate
 
+    /// Adds `?build=<CFBundleVersion>` to every update check, so the site's aggregate count of update checks can tell
+    /// alphas apart (they all share CFBundleShortVersionString 0.1.0). Only the build number goes out: no identifier,
+    /// and Sparkle's system profile stays off (privacy policy 4.1 and 5.11; site-worker/index.js keeps a digits-only
+    /// build and nothing else from the query).
+    nonisolated func feedParameters(for updater: SPUUpdater, sendingSystemProfile sendingProfile: Bool) -> [[String: String]] {
+        AppUpdater.buildFeedParameters(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String)
+    }
+
+    /// The `build` feed parameter for a digits-only build number of at most 6 digits; nothing for anything else.
+    nonisolated static func buildFeedParameters(_ build: String?) -> [[String: String]] {
+        guard let build, (1...6).contains(build.count), build.allSatisfy({ $0.isASCII && $0.isNumber }) else { return [] }
+        return [["key": "build", "value": build, "displayKey": "Build", "displayValue": build]]
+    }
+
     nonisolated func updater(_ updater: SPUUpdater, didDownloadUpdate item: SUAppcastItem) {
         MainActor.assumeIsolated { hasPendingInstall = true }
     }
