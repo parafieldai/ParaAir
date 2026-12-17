@@ -124,6 +124,29 @@ An earlier hands-on comparison (2026-11-29, ParaAir alpha 16 against FlashDrive 
 - So FlashDrive didn't get faster since 2026-11-29 (its CLI went from 1.3.0 to 1.3.1 and its mount helper is unchanged); the HK route and the higher-bitrate video turned the comparison. ParaAir's position depends on how far the reader is from US West, which points at fixes 1 and 5 in [What limits ParaAir's reads](#what-limits-paraairs-reads).
 - The tunnel itself allowed about 4–13 MiB/s; it caps whole-file reads on that route, not latency.
 
+### Readahead with 6 fetches in flight (test build, 2026-12-17)
+
+`perf/readahead-concurrency` changes `ReadaheadPolicy.standard` from 8 blocks ahead with 2 fetches at once to 16 blocks with 6. A Developer ID build of alpha 28 plus that change was installed in place of alpha 28 and measured on the HK line, 09:14–09:52 on 2026-12-17, 4 rounds, with the same cold method and files generated the same way. "Before" is alpha 28: the main run for the 704 MB video (3 rounds) and the route check for the others (2 rounds, 08:12–08:28). FlashDrive ran in the same window as the after rounds (2 rounds) for reference. Medians:
+
+| HK line | ParaAir before | ParaAir after | FlashDrive, same window |
+|---|---|---|---|
+| **704 MB video:** whole file, cold | 10.2 MiB/s | **28.5 MiB/s** (28.2–29.8) | 21.7 MiB/s (main run) |
+| AVFoundation: open to playing | 7.26 s | 7.11 s (5.64–7.65) | 4.18 s (main run) |
+| AVFoundation: seek to frame | 4.41 s | 5.35 s (3.73–11.3) | 2.80 s (main run) |
+| ffmpeg: frame at 120 s | 7.17 s | 6.08 s (3.71–16.4) | 5.26 s (main run) |
+| Quick Look | 7.50 s | 6.19 s (4.30–7.00) | 4.08 s (main run) |
+| 200 scattered 32 KiB reads | 114 s | 118 s (94–133) | 92.5 s (main run) |
+| **128 MiB file:** whole file, cold | 7.75 MiB/s | **14.7 MiB/s** (7.6–20.5) | 16.4 MiB/s |
+| 100 scattered 32 KiB reads | 40.6 s | 33.5 s (27.6–35.6) | 19.7 s |
+| **40 Mbit/s video, 1 min:** open to playing | 7.67 s | 6.80 s (5.42–16.3) | 3.72 s |
+| seek to frame | 3.54 s | 3.65 s (2.32–11.7) | 2.91 s |
+| **2.6 Mbit/s video, 10 min:** open to playing | 3.14 s | 2.67 s (2.24–4.34) | 2.60 s |
+| seek to frame | 2.38 s | 0.95 s (0.88–2.27) | 1.40 s |
+
+- **Whole files read 2–3 times faster**, and on the 704 MB video faster than FlashDrive's main-run figure. No operation failed and playback never stalled.
+- **Starting and seeking hardly changed**: most medians moved by less than a second either way. Single rounds still took 11–16 s now and then; before the change single reads also reached 10 s. These waits are set by the time to fetch the first chunk (fix 2), not by how many fetches run at once; with 6 in flight, fetches for the old position can still be downloading when a seek lands, which may explain the slightly slower seeks on the 704 MB video.
+- Downloaded bytes didn't change: readahead fetches only what a sequential reader is about to read.
+
 ### rclone on macOS
 
 `rclone mount` needs macFUSE (a kernel extension) or FUSE-T on a Mac, and neither was installed; `rclone nfsmount`, built into rclone, serves the mount to macOS's own NFS client instead. That server opens and closes the file for every NFS read, and each open starts a new ranged download from B2: with the default 32 KiB NFS reads, 0.1 MiB/s; with `rsize=1048576`, the setting used, 0.79 MiB/s in a 15 s spot check. Reading the 704 MB video whole would have taken about 15 minutes a round, so it wasn't run. The numbers above are for this mount on macOS, not for rclone on Linux or with macFUSE.
@@ -143,7 +166,7 @@ None of these is a single-Mac, large-file, over-the-internet measurement like th
 
 In order of what they cost a user today:
 
-1. **Only 2 chunk downloads in flight.** `ReadaheadPolicy.standard` (8 blocks, 2 at once, [`Engine.swift`](../Sources/StreamDriveCore/Engine.swift)) caps sequential reads at about 10 MiB/s from Hong Kong, a fifth of what the line allows, and makes the player wait for each chunk in turn. FlashDrive reached 21.7 MiB/s on the same line. Try 6–8 in flight for a file being read in order, and measure.
+1. **Only 2 chunk downloads in flight.** `ReadaheadPolicy.standard` (8 blocks, 2 at once, [`Engine.swift`](../Sources/StreamDriveCore/Engine.swift)) caps sequential reads at about 10 MiB/s from Hong Kong, a fifth of what the line allows, and makes the player wait for each chunk in turn. FlashDrive reached 21.7 MiB/s on the same line. With 6 in flight (16 blocks ahead) a test build read the video at 28.5 MiB/s; see [Readahead with 6 fetches in flight](#readahead-with-6-fetches-in-flight-test-build-2026-12-17).
 2. **About 2 s before the first chunk.** Find out what the first read of a file waits for (file details, chunk list, a new connection) and overlap it with the chunk fetch or keep it warm from the listing.
 3. **Whole 4 MiB chunks for small reads.** The first 64 KiB of a file, a thumbnail or a database page costs a full chunk: 74× the bytes read on scattered reads. B2 serves byte ranges, and the Worker's storage layer already handles ranged chunk reads; fetching the needed range first and the rest of the chunk behind it would cut the first byte and the waste.
 4. **The local cache.** 2.7 ms for a cached 64 KiB read and 211 MiB/s for a cached whole file, against 0.15–1.85 ms and 1.4–2.2 GiB/s for the others. Profile the FSKit read path and the cache lookup.
