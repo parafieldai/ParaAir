@@ -146,6 +146,7 @@ An earlier hands-on comparison (2026-11-29, ParaAir alpha 16 against FlashDrive 
 - **Whole files read 2–3 times faster**, and on the 704 MB video faster than FlashDrive's main-run figure. No operation failed and playback never stalled.
 - **Starting and seeking hardly changed**: most medians moved by less than a second either way. Single rounds still took 11–16 s now and then; before the change single reads also reached 10 s. These waits are set by the time to fetch the first chunk (fix 2), not by how many fetches run at once; with 6 in flight, fetches for the old position can still be downloading when a seek lands, which may explain the slightly slower seeks on the 704 MB video.
 - Downloaded bytes didn't change: readahead fetches only what a sequential reader is about to read.
+- **Cancelling prefetches on a seek didn't measurably help.** A second test build (branch `perf/readahead-seek-cancel`, not proposed) ran each prefetch under a cancellation scope and cancelled the old position's prefetches in flight on a seek. 8 rounds on the HK line, 10:40–11:24 on 2026-12-17: seek to frame on the 704 MB video 4.93 s (2.3–28.8, 16 seeks) against 5.35 s without it; open to playing 7.80 s (4.3–46.5) against 7.11 s; on the other videos the medians moved by under a second either way. In the same rounds single uncached 64 KiB reads, which no prefetch touches, took 0.6–10 s, so the storage path's own delays decide start and seek, not competing prefetches.
 
 ### rclone on macOS
 
