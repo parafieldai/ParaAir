@@ -1,18 +1,18 @@
 {
   "mac": {
-    "tag": "v0.1.0-alpha.28",
-    "url": "https://github.com/parafieldai/ParaAir/releases/download/v0.1.0-alpha.28/ParaAir-0.1.0-alpha.28.dmg"
+    "tag": "v0.1.0-alpha.29",
+    "url": "https://github.com/parafieldai/ParaAir/releases/download/v0.1.0-alpha.29/ParaAir-0.1.0-alpha.29.dmg"
   },
   "mac-zip": {
-    "tag": "v0.1.0-alpha.28",
-    "url": "https://github.com/parafieldai/ParaAir/releases/download/v0.1.0-alpha.28/ParaAir-0.1.0-alpha.28.zip"
+    "tag": "v0.1.0-alpha.29",
+    "url": "https://github.com/parafieldai/ParaAir/releases/download/v0.1.0-alpha.29/ParaAir-0.1.0-alpha.29.zip"
   },
   "windows": {
-    "tag": "v0.1.0-alpha.28",
-    "url": "https://github.com/parafieldai/ParaAir/releases/download/v0.1.0-alpha.28/ParaAir-0.1.0-alpha.28-windows-x64.msi"
+    "tag": "v0.1.0-alpha.29",
+    "url": "https://github.com/parafieldai/ParaAir/releases/download/v0.1.0-alpha.29/ParaAir-0.1.0-alpha.29-windows-x64.msi"
   },
   "windows-zip": {
-    "tag": "v0.1.0-alpha.28",
-    "url": "https://github.com/parafieldai/ParaAir/releases/download/v0.1.0-alpha.28/ParaAir-0.1.0-alpha.28-windows-x64.zip"
+    "tag": "v0.1.0-alpha.29",
+    "url": "https://github.com/parafieldai/ParaAir/releases/download/v0.1.0-alpha.29/ParaAir-0.1.0-alpha.29-windows-x64.zip"
   }
 }
