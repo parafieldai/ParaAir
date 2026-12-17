@@ -7,6 +7,19 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <description>ParaAir updates</description>
     <language>en</language>
     <item>
+      <title>ParaAir 0.1.0 alpha 29</title>
+      <pubDate>Thu, 17 Dec 2026 07:55:15 GMT</pubDate>
+      <sparkle:version>151</sparkle:version>
+      <sparkle:shortVersionString>0.1.0</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>15.6</sparkle:minimumSystemVersion>
+      <sparkle:fullReleaseNotesLink>https://github.com/parafieldai/ParaAir/releases/tag/v0.1.0-alpha.29</sparkle:fullReleaseNotesLink>
+      <description><![CDATA[<ul>
+<li><strong>Faster reads of whole files.</strong> When an app reads a file from start to end, such as copying it, importing footage or playing it through, ParaAir now fetches further ahead and downloads more pieces at once. On a test line in Hong Kong, reading a 704 MB video straight through went from 10 to 28 MiB/s, and a 128 MiB file from 8 to 15 MiB/s. Opening and seeking are unchanged. Applies on Windows too.</li>
+</ul>
+]]></description>
+      <enclosure url="https://github.com/parafieldai/ParaAir/releases/download/v0.1.0-alpha.29/ParaAir-0.1.0-alpha.29.zip" length="106949100" type="application/octet-stream" sparkle:edSignature="j5R4dsAtPzonzVLeqlqRCBDbaOjlEsQhqDhHO7tligG0WR1SjQ2hKGxvWEju/sdg8r7R+Ko1IDsqlJpVCHeTAA=="/>
+    </item>
+    <item>
       <title>ParaAir 0.1.0 alpha 28</title>
       <pubDate>Wed, 16 Dec 2026 10:18:24 GMT</pubDate>
       <sparkle:version>149</sparkle:version>
@@ -356,6 +369,6 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
   </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: RzcL2GWsSLx1B7zXTvfDkY4muDEMYaC7pD0Xe/i7xgQ3Q4bJ0/AGWMf0mD9Qs0vqzwzsVvVGSmXDFN/To0ZsCQ==
-length: 32403
+edSignature: FHIsW4NyI8msV2J+n9aBVX2oFMfNEra1lzrgv+FnXUc39n26BF3Lbkl+UBYD/ORDZH78cu1ukRSdkaGuzdzsCw==
+length: 33612
 -->
