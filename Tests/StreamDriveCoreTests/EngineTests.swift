@@ -1242,6 +1242,26 @@ final class EngineTests: XCTestCase {
         XCTAssertLessThanOrEqual(try drive.status().cacheBytes, 65536)
     }
 
+    func testStandardReadaheadKeepsSixFetchesInFlight() throws {
+        let movie = try self.movie(blocks: 40)
+        let gated = GatedBackend(backend)
+        let gates = (1...17).map { gated.hold(.readSnapshot, "/movie", offset: Int64($0 * 4096)) }
+        // A 1 MiB cache: the window may grow to min(16, 256 / 4) = 16 blocks.
+        let drive = try gatedEngine(gated, cache: 1 << 20, readahead: .standard)
+        // Five sequential reads inside block 0 grow the window to 2, 4, 8, then 16 blocks.
+        for piece in 0..<5 {
+            XCTAssertEqual(try drive.read("/movie", offset: Int64(piece * 512), length: 512),
+                           movie.subdata(in: (piece * 512)..<((piece + 1) * 512)))
+        }
+        XCTAssertEqual(drive.readaheadWindows()["/movie"], 16)
+        Thread.sleep(forTimeInterval: 0.5)
+        let inFlight = gates.filter { $0.entered.wait(timeout: .now()) == .success }.count
+        XCTAssertEqual(inFlight, ReadaheadPolicy.standard.maxConcurrent, "Prefetches in flight")
+        gates.forEach { $0.release.signal() }
+        drive.waitForReadahead()
+        XCTAssertEqual(try drive.read("/movie", offset: 16 * 4096, length: 4096), blockOf(movie, 16))
+    }
+
     func testRandomReadsDoNotPrefetch() throws {
         let movie = try self.movie()
         let drive = try gatedEngine(GatedBackend(backend), readahead: cloud(maxConcurrent: 2))

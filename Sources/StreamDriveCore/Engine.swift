@@ -82,7 +82,9 @@ public struct ReadaheadPolicy: Sendable, Equatable {
     public var maxConcurrent: Int
     public init(maxBlocks: Int, maxConcurrent: Int) { self.maxBlocks = maxBlocks; self.maxConcurrent = maxConcurrent }
     public static let disabled = ReadaheadPolicy(maxBlocks: 0, maxConcurrent: 0)
-    public static let standard = ReadaheadPolicy(maxBlocks: 8, maxConcurrent: 2)
+    /// 16 blocks (64 MiB of 4 MiB chunks) ahead, 6 fetches at once. With 2 at once a reader far from storage got about
+    /// 10 MiB/s whatever its line allowed: each chunk fetch costs a round trip to storage (docs/speed.md, 2026-12-16).
+    public static let standard = ReadaheadPolicy(maxBlocks: 16, maxConcurrent: 6)
 }
 
 /// Prefetch of the next small files of a folder that an app reads file by file in name order (grep -r, cp -r, an agent
