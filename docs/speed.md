@@ -12,6 +12,7 @@ Cold reads, 3 rounds per product interleaved round by round, every operation sta
 - **ParaAir downloads less than FlashDrive and Google Drive.** Starting the video and seeking twice pulled 83 MiB through ParaAir, 232 MiB through FlashDrive and 463 MiB through Google Drive (rclone: 20 MiB). For 200 scattered 32 KiB reads, ParaAir downloaded 74 times the bytes read, FlashDrive 95 times, Google Drive 540 times and rclone 32 times. Every ParaAir read fetches its whole 4 MiB chunk.
 - **Reading a whole file runs at a fifth of the line.** ParaAir read the cold video at 10.2 MiB/s, FlashDrive at 21.7 and Google Drive at 13.1; rclone's NFS mount managed 0.8 MiB/s in a spot check. ParaAir keeps only 2 chunk downloads in flight, each about 5 MiB/s from Hong Kong to storage in US West.
 - **ParaAir's own cache is slow too.** A cached 64 KiB read took 2.5 ms (FlashDrive 0.7 ms, Google Drive 0.15 ms) and a cached whole-file read ran at 211 MiB/s (FlashDrive 1.4 GiB/s, Google Drive 2.1 GiB/s).
+- **The route decides the ranking.** Through a tunnel to a US West exit, near ParaAir's storage, ParaAir was level with FlashDrive on the first byte (1.2–1.3 s) and ahead on several seeks; on the Hong Kong line its first byte grew by about 1 s while FlashDrive's barely moved. That explains why the 2026-11-29 comparison, run through the tunnel with a low-bitrate video, came out level or in ParaAir's favour ([Route check](#route-check-us-tunnel-against-the-hong-kong-line-2026-12-17)).
 - **What to fix first** is in [What limits ParaAir's reads](#what-limits-paraairs-reads). Uploads, creates and renames weren't part of this run.
 
 | 704 MB video, cold, median | ParaAir Cloud | FlashDrive | Google Drive | rclone NFS mount, B2 |
@@ -98,6 +99,31 @@ The photo and PDF Quick Look rows come from a separate 3-round run (01:27–01:4
 - **Google Drive varied the most.** In round 1 its log shows 125 range requests for the video, each up to 256 MiB, restarted every few MiB as the reader moved on: it received 10 GB to deliver the 704 MB file once (0.7 MiB/s), took 39 s to the first byte and 175 s to play, and two operations failed (Quick Look timed out at 120 s; a scattered read returned `ETIMEDOUT`). Rounds 2 and 3, about one and one and a half hours later, were the fastest of all four drives on several rows. The cause of round 1 wasn't found.
 - **Two thumbnails came from somewhere the harness doesn't clear.** In the main run FlashDrive made the photo's thumbnail with 12 KB on the network in 0.2 s; the separate run, with its cache emptied right before, is the one reported. In the separate run ParaAir made the PDF's thumbnail in 1.3 s (0.4–1.4) without fetching a byte, and the first 64 KiB of the PDF also came back with nothing fetched although its cache had just been emptied, so that row isn't a cold result. The likely cause is macOS's own page cache: Quick Look reads the file normally, and `paraair cache --evict` empties ParaAir's cache but not pages macOS already holds for a mounted file (the other products' evictions unmount the drive or remove the download, which drops them). Every ParaAir operation in the main run fetched from storage (checked from its counters). In the main run, with the first and 85% chunks already cached, ParaAir's PDF thumbnail took 10.5 s (6.8–12.1).
 
+### Route check: US tunnel against the Hong Kong line (2026-12-17)
+
+An earlier hands-on comparison (2026-11-29, ParaAir alpha 16 against FlashDrive 1.3.0) found ParaAir level with or ahead of FlashDrive on cold reads. That run went through this Mac's tunnel to a US West exit, where Cloudflare serves from Seattle, and used a 2.5 Mbit/s video. To tell a change in FlashDrive from a change in the setup, ParaAir and FlashDrive read the same files over both routes within one hour, 07:57–08:28 on 2026-12-17, 2 rounds each, with the same cold method. Medians:
+
+| | Tunnel: ParaAir | Tunnel: FlashDrive | HK line: ParaAir | HK line: FlashDrive |
+|---|---|---|---|---|
+| **128 MiB random file:** open + first 64 KiB | 1.28 s | 1.22 s | 2.16 s | 1.45 s |
+| 64 KiB at 85% | 1.17 s | 1.62 s | 1.71 s | 1.30 s |
+| Whole file | 8.4 MiB/s | 11.1 MiB/s | 7.8 MiB/s | 15.7 MiB/s |
+| 100 scattered 32 KiB reads | 29.5 s | 22.1 s | 40.6 s | 19.5 s |
+| **2.6 Mbit/s video, 10 min:** open + first 64 KiB | 1.20 s | 1.12 s | 2.28 s | 1.38 s |
+| ffmpeg: frame at 120 s | 3.02 s | 2.96 s | 4.80 s | 4.55 s |
+| AVFoundation: open to playing | 3.04 s | 6.01 s (2.44–9.58) | 3.14 s | 2.85 s |
+| AVFoundation: seek to frame | 1.20 s | 1.38 s | 2.38 s | 1.49 s |
+| **40 Mbit/s video, 1 min:** open + first 64 KiB | 2.66 s (2.10–3.23) | 1.03 s | 2.18 s | 1.24 s |
+| ffmpeg: frame at 45 s | 3.48 s | 5.00 s | 5.71 s | 5.10 s |
+| AVFoundation: open to playing | 4.93 s | 3.74 s | 7.67 s | 3.92 s |
+| AVFoundation: seek to frame | 3.20 s | 2.77 s | 3.54 s | 2.96 s |
+
+- **FlashDrive hardly depends on the route.** Its first byte was 1.0–1.2 s through the tunnel and 1.2–1.5 s on the HK line, and its whole-file rate rose with the faster line (11.1 → 15.7 MiB/s). Where it stores data isn't published, but its reads behave as if served from near Hong Kong or from Cloudflare's edge.
+- **ParaAir depends on it.** Through the tunnel its chunks travel Seattle → B2 `us-west-004`, a short hop; on the HK line each one crosses the Pacific. Its first byte rose by about 1 s and its seeks slowed, while its whole-file rate stayed at about 8 MiB/s on both routes, held by the 2 downloads in flight rather than by the line.
+- **The video matters too.** At 2.6 Mbit/s a few MiB start playback and ParaAir kept up on both routes; at 40 Mbit/s each second of video needs 16 times the data and the slower chunk path shows.
+- So FlashDrive didn't get faster since 2026-11-29 (its CLI went from 1.3.0 to 1.3.1 and its mount helper is unchanged); the HK route and the higher-bitrate video turned the comparison. ParaAir's position depends on how far the reader is from US West, which points at fixes 1 and 5 in [What limits ParaAir's reads](#what-limits-paraairs-reads).
+- The tunnel itself allowed about 4–13 MiB/s; it caps whole-file reads on that route, not latency.
+
 ### rclone on macOS
 
 `rclone mount` needs macFUSE (a kernel extension) or FUSE-T on a Mac, and neither was installed; `rclone nfsmount`, built into rclone, serves the mount to macOS's own NFS client instead. That server opens and closes the file for every NFS read, and each open starts a new ranged download from B2: with the default 32 KiB NFS reads, 0.1 MiB/s; with `rsize=1048576`, the setting used, 0.79 MiB/s in a 15 s spot check. Reading the 704 MB video whole would have taken about 15 minutes a round, so it wasn't run. The numbers above are for this mount on macOS, not for rclone on Linux or with macFUSE.
@@ -121,7 +147,7 @@ In order of what they cost a user today:
 2. **About 2 s before the first chunk.** Find out what the first read of a file waits for (file details, chunk list, a new connection) and overlap it with the chunk fetch or keep it warm from the listing.
 3. **Whole 4 MiB chunks for small reads.** The first 64 KiB of a file, a thumbnail or a database page costs a full chunk: 74× the bytes read on scattered reads. B2 serves byte ranges, and the Worker's storage layer already handles ranged chunk reads; fetching the needed range first and the rest of the chunk behind it would cut the first byte and the waste.
 4. **The local cache.** 2.7 ms for a cached 64 KiB read and 211 MiB/s for a cached whole file, against 0.15–1.85 ms and 1.4–2.2 GiB/s for the others. Profile the FSKit read path and the cache lookup.
-5. **Distance to storage.** Chunks live in Backblaze B2 `us-west-004`; Cloudflare served this Mac from Hong Kong and the Worker fetched each chunk across the Pacific, uncached (B2's first byte from Hong Kong: 590 ms). Readers near US West would see less of this; caching hot chunks at the edge or storing near readers would help readers elsewhere.
+5. **Distance to storage.** Chunks live in Backblaze B2 `us-west-004`; Cloudflare served this Mac from Hong Kong and the Worker fetched each chunk across the Pacific, uncached (B2's first byte from Hong Kong: 590 ms). Through a US West route ParaAir's first byte was about 1 s shorter ([Route check](#route-check-us-tunnel-against-the-hong-kong-line-2026-12-17)); caching hot chunks at the edge or storing near readers would help readers elsewhere.
 
 The per-request CPU cut-offs of 2026-11-26 are gone: the Worker now runs on Workers Paid, and no ParaAir read failed in this run.
 
@@ -164,7 +190,7 @@ ffmpeg -f lavfi -i "testsrc2=size=8000x6000:rate=1,noise=alls=30:allf=u" -frames
 
 ## Caveats
 
-- One Mac, one evening (UTC+8), one Hong Kong line. A reader in the US, nearer ParaAir's storage, would likely see shorter chunk fetches; not measured.
+- One Mac, one evening (UTC+8), one Hong Kong line for the main run. The route check approximates a US reader with a tunnel to a US West exit; a Mac actually in the US, without a tunnel's extra hop, wasn't measured.
 - Provider caches (Cloudflare, B2, Google) aren't controlled. All products stored the same bytes, uploaded the same evening.
 - Each product ran with its defaults except where stated (ParaAir's cache limit 10 GiB; rclone's cache mode and NFS read size). Google Drive ran under a personal account in its default streaming mode.
 - ParaAir served two other mounted drives from the same Mac during the run, in light use; its counters and the flow sampler count only the test drive's process. Other apps on the Mac kept running on their usual route.
