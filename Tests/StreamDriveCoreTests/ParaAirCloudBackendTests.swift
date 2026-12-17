@@ -517,6 +517,45 @@ final class ParaAirCloudBackendTests: XCTestCase {
         expectDriveError(ECANCELED) { _ = try api.drive(driveID) }
     }
 
+    /// A call made inside `ParaAirCloudCancellation.withScope` (a readahead fetch) stops when that scope is cancelled,
+    /// while the API's own token, and so the drive's other calls, are untouched.
+    func testScopedCancellationStopsOnlyThatCall() throws {
+        final class StalledTokens: ParaAirCloudTokenProvider, @unchecked Sendable {
+            private let condition = NSCondition()
+            private var stalled = true
+            func accessToken() throws -> String {
+                condition.lock(); while stalled { condition.wait() }; condition.unlock()
+                return "pca_test"
+            }
+            func release() { condition.lock(); stalled = false; condition.broadcast(); condition.unlock() }
+            func tokenRejected(_ token: String) {}
+        }
+        let tokens = StalledTokens()
+        defer { tokens.release() }
+        let api = ParaAirCloudAPI(http: try session.http(), tokens: tokens)
+        let own = ParaAirCloudCancellation(), scope = ParaAirCloudCancellation()
+        api.cancellation = own
+        fake.clearLog()
+        let stopped = expectation(description: "scoped call stopped")
+        let outcome = NSMutableArray()
+        let driveID = account.driveID
+        DispatchQueue.global().async {
+            do { _ = try ParaAirCloudCancellation.withScope(scope) { try api.drive(driveID) } } catch { outcome.add(error) }
+            stopped.fulfill()
+        }
+        Thread.sleep(forTimeInterval: 0.1)
+        scope.cancel()
+        wait(for: [stopped], timeout: 2)
+        XCTAssertEqual((outcome.firstObject as? DriveError)?.code, ECANCELED)
+        XCTAssertFalse(own.isCancelled, "Cancelling a scope cancelled the drive's own calls")
+        XCTAssertNil(ParaAirCloudCancellation.scoped)
+        XCTAssertTrue(fake.requests.isEmpty)
+        // Outside the scope the same API still sends (the fake refuses the stand-in token, which is beside the point).
+        tokens.release()
+        do { _ = try api.drive(driveID) } catch let error as DriveError { XCTAssertNotEqual(error.code, ECANCELED) }
+        XCTAssertFalse(fake.requests.isEmpty, "A call outside the cancelled scope wasn't sent")
+    }
+
     /// Throttling, the service's own errors and cut-offs are about the service, not the chunk: once one comes back, no
     /// further chunks are sent into it this round (the old client stopped at the first error too). A busy chunk doesn't
     /// stop the others (testBusyChunkWaitsWhileTheOthersUpload).

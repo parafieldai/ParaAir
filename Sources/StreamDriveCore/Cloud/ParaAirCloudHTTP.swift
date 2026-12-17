@@ -477,15 +477,41 @@ public final class ParaAirCloudCancellation: @unchecked Sendable {
     /// A token cancelled with this one (already cancelled if this one is) that can also be cancelled on its own.
     func child() -> ParaAirCloudCancellation {
         let made = ParaAirCloudCancellation()
+        adopt(made)
+        return made
+    }
+
+    /// A token cancelled with this one or with `other`, whichever is first.
+    func child(alsoCancelledBy other: ParaAirCloudCancellation) -> ParaAirCloudCancellation {
+        let made = child()
+        other.adopt(made)
+        return made
+    }
+
+    private func adopt(_ token: ParaAirCloudCancellation) {
         condition.lock()
         let already = cancelled
         if !already {
             children = children.filter { $0.value.value != nil }
-            children[ObjectIdentifier(made)] = Weak(value: made)
+            children[ObjectIdentifier(token)] = Weak(value: token)
         }
         condition.unlock()
-        if already { made.cancel() }
-        return made
+        if already { token.cancel() }
+    }
+
+    private static let scopeKey = "dev.streamdrive.cloud.cancellation-scope"
+
+    /// The token `withScope` set on this thread: ParaAir Cloud calls made inside it stop when it is cancelled, on top of
+    /// their API's own token. The drive engine uses it to stop a readahead fetch the reader no longer needs, without a
+    /// cancellation parameter on every storage backend.
+    static var scoped: ParaAirCloudCancellation? { Thread.current.threadDictionary[scopeKey] as? ParaAirCloudCancellation }
+
+    /// Runs `body` with `token` as this thread's `scoped` token.
+    public static func withScope<T>(_ token: ParaAirCloudCancellation, _ body: () throws -> T) rethrows -> T {
+        let values = Thread.current.threadDictionary, previous = values[scopeKey]
+        values[scopeKey] = token
+        defer { values[scopeKey] = previous }
+        return try body()
     }
 
     public func cancel() {

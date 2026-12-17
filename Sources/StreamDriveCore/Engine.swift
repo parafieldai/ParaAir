@@ -510,6 +510,8 @@ private struct ReadStream {
     /// Queued prefetches of an older generation skip their fetch.
     var generation: UInt64
     var lastUse: UInt64
+    /// Prefetches of this stream being fetched, by block offset; a seek cancels the ones it no longer needs.
+    var inFlight: [Int64: ParaAirCloudCancellation] = [:]
 }
 
 /// File-by-file reading of one folder, in name order.
@@ -3147,14 +3149,23 @@ public final class Engine {
     /// Detects sequential reads of `path` and queues prefetches of the blocks after
     /// `end`. The window starts at two blocks on the second sequential read and
     /// doubles up to min(maxBlocks, cacheLimit / blockSize / 4); all windows together
-    /// stay within half the cache. A seek restarts detection and cancels queued work.
+    /// stay within half the cache. A seek restarts detection, drops queued work and
+    /// cancels prefetches in flight, except those of blocks the reader now reads or is
+    /// about to read (within the old window from the new position), so the reader
+    /// doesn't share the connection with downloads it no longer needs.
     private func readahead(_ path: String, entry: FileEntry, offset: Int64, end: Int64, hasJournal: Bool) {
         guard tuning.readahead.maxBlocks > 0 else { return }
         let size = Int64(blockSize), cap = min(tuning.readahead.maxBlocks, Int(cacheLimit / size / 4))
         let budget = Int(cacheLimit / 2 / size), uptime = DispatchTime.now().uptimeNanoseconds
+        var abandoned: [ParaAirCloudCancellation] = []
+        defer { abandoned.forEach { $0.cancel() } }
         let queued = memory.withLock { () -> (generation: UInt64, offsets: [Int64])? in
             streams = streams.filter { uptime &- $0.value.lastUse < 30_000_000_000 }
             guard var stream = streams[path], stream.next == offset, !hasJournal, cap > 0 else {
+                if let old = streams[path], old.next != offset {
+                    let from = offset / size * size, to = max(end, from + Int64(max(old.window, 1)) * size)
+                    abandoned = old.inFlight.filter { $0.key < from || $0.key >= to }.map(\.value)
+                }
                 streamGenerations &+= 1
                 streams[path] = ReadStream(next: end, generation: streamGenerations, lastUse: uptime)
                 if streams.count > 64, let oldest = streams.min(by: { $0.value.lastUse < $1.value.lastUse })?.key { streams[oldest] = nil }
@@ -3190,8 +3201,19 @@ public final class Engine {
                   let pending: Journal? = try db.get("journal", path), row: Block? = try db.get("block", key)
                   return pending == nil && row == nil
               }), eligible else { return }
-        do { _ = try block(entry, offset: offset, key: key, cachedLength: nil, isPrefetch: true) }
-        catch { memory.withLock { if streams[path]?.generation == generation { streams[path] = nil } } }
+        let stop = ParaAirCloudCancellation()
+        guard memory.withLock({ () -> Bool in
+            guard streams[path]?.generation == generation else { return false }
+            streams[path]?.inFlight[offset] = stop
+            return true
+        }) else { return }
+        defer { memory.withLock { if streams[path]?.generation == generation { streams[path]?.inFlight[offset] = nil } } }
+        do { _ = try ParaAirCloudCancellation.withScope(stop) { try block(entry, offset: offset, key: key, cachedLength: nil, isPrefetch: true) } }
+        catch {
+            // A prefetch a seek cancelled says nothing about the file.
+            guard !stop.isCancelled else { return }
+            memory.withLock { if streams[path]?.generation == generation { streams[path] = nil } }
+        }
     }
 
     // MARK: Folder readahead (cloud tuning only)

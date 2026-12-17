@@ -164,8 +164,11 @@ private final class GatedBackend: StorageBackend, @unchecked Sendable {
     func read(_ path: String, offset: Int64, length: Int) throws -> Data {
         try pass(.read, path, offset: offset) { try base.read(path, offset: offset, length: length) }
     }
+    /// The cancellation scope each `readSnapshot` ran in, by path and offset.
+    func scope(_ path: String, offset: Int64) -> ParaAirCloudCancellation? { lock.withLock { scopes[path + "@" + String(offset)] } }
+    private var scopes: [String: ParaAirCloudCancellation] = [:]
     func readSnapshot(_ path: String, version: String, offset: Int64, length: Int) throws -> Data {
-        lock.withLock { snapshots[path, default: 0] += 1 }
+        lock.withLock { snapshots[path, default: 0] += 1; scopes[path + "@" + String(offset)] = ParaAirCloudCancellation.scoped }
         return try pass(.readSnapshot, path, offset: offset) { try base.readSnapshot(path, version: version, offset: offset, length: length) }
     }
     func move(_ source: String, to destination: String) throws { try pass(.move, source) { try base.move(source, to: destination) } }
@@ -1287,6 +1290,43 @@ final class EngineTests: XCTestCase {
         drive.waitForReadahead()
         XCTAssertEqual(Set(backend.fetchedBlocks("/movie")), [0, 1, 2, 20], "A seek did not cancel queued readahead")
         XCTAssertNil(drive.readaheadWindows()["/movie"])
+    }
+
+    func testSeekCancelsPrefetchesInFlight() throws {
+        let movie = try self.movie()
+        let gated = GatedBackend(backend), drive = try gatedEngine(gated, readahead: cloud(maxConcurrent: 2))
+        let two = gated.hold(.readSnapshot, "/movie", offset: 2 * 4096), three = gated.hold(.readSnapshot, "/movie", offset: 3 * 4096)
+        XCTAssertEqual(try drive.read("/movie", offset: 0, length: 4096), blockOf(movie, 0))
+        XCTAssertEqual(try drive.read("/movie", offset: 4096, length: 4096), blockOf(movie, 1))
+        // Blocks 2 and 3 are both in flight, each in a cancellation scope of its own.
+        XCTAssertEqual(two.entered.wait(timeout: .now() + 5), .success)
+        XCTAssertEqual(three.entered.wait(timeout: .now() + 5), .success)
+        let scopeTwo = try XCTUnwrap(gated.scope("/movie", offset: 2 * 4096))
+        let scopeThree = try XCTUnwrap(gated.scope("/movie", offset: 3 * 4096))
+        XCTAssertNil(gated.scope("/movie", offset: 0), "A reader's own fetch ran in a prefetch scope")
+        // Jumping to block 3 keeps its prefetch, which the reader joins, and cancels block 2's.
+        let reader = DispatchGroup(); var read: Result<Data, Error>?
+        reader.enter()
+        DispatchQueue.global().async { read = Result { try drive.read("/movie", offset: 3 * 4096, length: 4096) }; reader.leave() }
+        let deadline = Date().addingTimeInterval(5)
+        while !scopeTwo.isCancelled, Date() < deadline { Thread.sleep(forTimeInterval: 0.01) }
+        XCTAssertTrue(scopeTwo.isCancelled, "A prefetch behind the new position kept downloading")
+        XCTAssertFalse(scopeThree.isCancelled, "The prefetch of the block being read was cancelled")
+        two.release.signal(); three.release.signal()
+        XCTAssertEqual(reader.wait(timeout: .now() + 5), .success)
+        XCTAssertEqual(try read?.get(), blockOf(movie, 3))
+        drive.waitForReadahead()
+
+        // A far seek cancels every prefetch in flight.
+        let five = gated.hold(.readSnapshot, "/movie", offset: 5 * 4096), six = gated.hold(.readSnapshot, "/movie", offset: 6 * 4096)
+        XCTAssertEqual(try drive.read("/movie", offset: 4 * 4096, length: 4096), blockOf(movie, 4))
+        XCTAssertEqual(five.entered.wait(timeout: .now() + 5), .success)
+        XCTAssertEqual(six.entered.wait(timeout: .now() + 5), .success)
+        XCTAssertEqual(try drive.read("/movie", offset: 25 * 4096, length: 4096), blockOf(movie, 25))
+        XCTAssertTrue(try XCTUnwrap(gated.scope("/movie", offset: 5 * 4096)).isCancelled)
+        XCTAssertTrue(try XCTUnwrap(gated.scope("/movie", offset: 6 * 4096)).isCancelled)
+        five.release.signal(); six.release.signal()
+        drive.waitForReadahead()
     }
 
     func testPrefetchSkipsFilesWithPendingWrites() throws {

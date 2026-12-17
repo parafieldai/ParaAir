@@ -413,7 +413,11 @@ public final class ParaAirCloudAPI: @unchecked Sendable {
         var request = ParaAirCloudHTTP.Request(method: call.method, path: call.path, query: call.query, headers: call.headers,
                                                body: call.body, maxResponseBytes: call.maxResponseBytes, route: call.route)
         request.timeout = call.timeout
-        let cancellation = call.cancellation ?? self.cancellation
+        let cancellation: ParaAirCloudCancellation?
+        if let own = call.cancellation { cancellation = own }
+        else if let scoped = ParaAirCloudCancellation.scoped {
+            cancellation = self.cancellation.map { $0.child(alsoCancelledBy: scoped) } ?? scoped
+        } else { cancellation = self.cancellation }
         request.cancellation = cancellation
         if call.body != nil { request.headers["Content-Type"] = call.contentType ?? "application/json" }
         if let key = call.idempotencyKey { request.headers["Idempotency-Key"] = key.uuidString.lowercased() }
