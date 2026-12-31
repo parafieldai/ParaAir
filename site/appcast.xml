@@ -7,6 +7,19 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <description>ParaAir updates</description>
     <language>en</language>
     <item>
+      <title>ParaAir 0.1.0 alpha 30</title>
+      <pubDate>Thu, 31 Dec 2026 10:43:20 GMT</pubDate>
+      <sparkle:version>153</sparkle:version>
+      <sparkle:shortVersionString>0.1.0</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>15.6</sparkle:minimumSystemVersion>
+      <sparkle:fullReleaseNotesLink>https://github.com/parafieldai/ParaAir/releases/tag/v0.1.0-alpha.30</sparkle:fullReleaseNotesLink>
+      <description><![CDATA[<ul>
+<li><strong>Big folders always list in full on Mac.</strong> An app reading a large folder could stop part way and miss the rest of its files, for example when Finder had the same folder open, when many other folders were being read, or when a file in it was saved or deleted meanwhile. Every app now gets the whole folder. Nothing changes on Windows.</li>
+</ul>
+]]></description>
+      <enclosure url="https://github.com/parafieldai/ParaAir/releases/download/v0.1.0-alpha.30/ParaAir-0.1.0-alpha.30.zip" length="107056765" type="application/octet-stream" sparkle:edSignature="Vfbq4ZSHVT3S+LcTpQLdTUrhWvPjRWT8P43REszkeT2bQxRECwDqyWi3FmFNZdpBjfngkXtqpyMAzOHvicPxAg=="/>
+    </item>
+    <item>
       <title>ParaAir 0.1.0 alpha 29</title>
       <pubDate>Thu, 17 Dec 2026 07:55:15 GMT</pubDate>
       <sparkle:version>151</sparkle:version>
@@ -369,6 +382,6 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
   </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: FHIsW4NyI8msV2J+n9aBVX2oFMfNEra1lzrgv+FnXUc39n26BF3Lbkl+UBYD/ORDZH78cu1ukRSdkaGuzdzsCw==
-length: 33612
+edSignature: zGud8AWtCxC+wjks4iky64Mg5krkkpW80PnYA7G3MRaOV0eDPZpdkpyYjNfLpMXjNKhw+UiciIEb07BnoU3DBA==
+length: 34756
 -->
