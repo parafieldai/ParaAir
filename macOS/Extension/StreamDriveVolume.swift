@@ -32,6 +32,18 @@ extension FSMutableFileDataBuffer: ReadDestination {
     func withBytes<R>(_ body: (UnsafeMutableRawBufferPointer) throws -> R) throws -> R { try withUnsafeMutableBytes(body) }
 }
 
+/// Where a listing's entries go: FSKit's packer, or a list in the callback harness. `next` is the position after this
+/// entry; false when there is no room for it.
+protocol EntryDestination: AnyObject {
+    func pack(name: String, type: FSItem.ItemType, id: FSItem.Identifier, next: UInt64, attributes: FSItem.Attributes?) -> Bool
+}
+extension FSDirectoryEntryPacker: EntryDestination {
+    func pack(name: String, type: FSItem.ItemType, id: FSItem.Identifier, next: UInt64, attributes: FSItem.Attributes?) -> Bool {
+        packEntry(name: FSFileName(string: name), itemType: type, itemID: id, nextCookie: FSDirectoryCookie(rawValue: next),
+                  attributes: attributes)
+    }
+}
+
 /// `operations` runs lookups, creates, renames, removals, writes and listings several at a time, in order only among
 /// those on related paths (PathOrderedQueue), so a request one of them makes to storage doesn't hold up the others:
 /// FSItem identity, directory cookies and path changes stay in step with journal operations for each path. The storage
@@ -113,9 +125,7 @@ final class StreamDriveVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWrite
     var ownerCheckNanoseconds: UInt64 = 300_000_000_000
     private var nodes: [String: DriveItem] = [:]
     private var nextID: UInt64 = 3
-    private var generation: UInt64 = 1
-    private struct Listing { var generation: UInt64; var entries: [(String, FileEntry)] }
-    private var listings: [String: Listing] = [:]
+    private var listings = DirectoryListings()
     /// Modes each open path keeps, so the uploader can leave files being written alone.
     private var openModes: [String: FSVolume.OpenModes] = [:]
     // Read and written only on uploadQueue.
@@ -378,7 +388,7 @@ final class StreamDriveVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWrite
                 let removed = nodes.filter { $0.key == path || $0.key.hasPrefix(path + "/") }
                 for (key, stale) in removed { stale.deleted = true; nodes.removeValue(forKey: key) }
                 moveOpenModes(from: path, to: nil)
-                changed(at: [path])
+                listings.removed(path)
                 noteNamespaceChange([path])
             }
             Self.cacheLog.notice("forgot folder gone from storage id=\(((item as? DriveItem)?.identifier.rawValue) ?? 0, privacy: .public)")
@@ -434,18 +444,6 @@ final class StreamDriveVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWrite
             if stale {
                 Self.cacheLog.notice("stale size noticed on read id=\(node.identifier.rawValue, privacy: .public)")
                 self.dropKernelCaches([node])
-            }
-        }
-    }
-    /// After a change at `paths`: drops the directory snapshots of folders related to them (the folder a path is in, the
-    /// folders above it, and anything inside a renamed or removed folder), so an enumeration in progress there starts
-    /// over. Snapshots of other folders stay: operations on other paths run alongside (PathOrderedQueue).
-    private func changed(at paths: [String]) {
-        locked {
-            generation &+= 1
-            listings = listings.filter { key, _ in
-                let folder = key.lastIndex(of: "#").map { String(key[..<$0]) } ?? key
-                return !paths.contains { related(folder, $0) }
             }
         }
     }
@@ -679,7 +677,7 @@ final class StreamDriveVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWrite
                     try self.storage().truncate(path, size: Int64(attributes.size))
                     attributes.consumedAttributes.insert(.size)
                 }
-                self.changed(at: [path])
+                self.locked { self.listings.changed(path) }
                 replyHandler(self.node(path), FSFileName(string: entry.name), nil)
                 if type == .file, name.string == Housekeeping.refreshName {
                     self.recheck((path as NSString).deletingLastPathComponent)
@@ -727,7 +725,7 @@ final class StreamDriveVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWrite
                     }
                     self.moveOpenModes(from: destination, to: nil)
                     self.moveOpenModes(from: source, to: destination)
-                    self.changed(at: [source, destination])
+                    self.listings.moved(source, to: destination)
                     self.noteNamespaceChange([source, destination]); self.inFlightChanges[change] = nil
                 }
                 replyHandler(destinationName, nil)
@@ -748,7 +746,7 @@ final class StreamDriveVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWrite
                     let removed = self.nodes.filter { $0.key == path || $0.key.hasPrefix(path + "/") }
                     for (key, stale) in removed { stale.deleted = true; self.nodes.removeValue(forKey: key) }
                     self.moveOpenModes(from: path, to: nil)
-                    self.changed(at: [path])
+                    self.listings.removed(path)
                     self.noteNamespaceChange([path]); self.inFlightChanges[change] = nil
                 }
                 replyHandler(nil)
@@ -777,7 +775,7 @@ final class StreamDriveVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWrite
                     guard newAttributes.size <= UInt64(Int64.max) else { throw POSIXError(.EFBIG) }
                     try self.storage().truncate(path, size: Int64(newAttributes.size))
                     newAttributes.consumedAttributes.insert(.size)
-                    self.changed(at: [path])
+                    self.locked { self.listings.changed(path) }
                 }
                 // Unsupported metadata remains unconsumed, as required by FSKit.
                 replyHandler(try self.attributes(self.storage().stat(path)), nil)
@@ -788,51 +786,57 @@ final class StreamDriveVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWrite
                             verifier: FSDirectoryVerifier, attributes requested: FSItem.GetAttributesRequest?,
                             packer: FSDirectoryEntryPacker,
                             replyHandler: @escaping (FSDirectoryVerifier, Error?) -> Void) {
+        enumerateDirectory(directory, startingAt: cookie, verifier: verifier, attributes: requested, into: packer,
+                           replyHandler: replyHandler)
+    }
+    func enumerateDirectory(_ directory: FSItem, startingAt cookie: FSDirectoryCookie,
+                            verifier: FSDirectoryVerifier, attributes requested: FSItem.GetAttributesRequest?,
+                            into destination: EntryDestination,
+                            replyHandler: @escaping (FSDirectoryVerifier, Error?) -> Void) {
         ordered(.read, { self.claim(directory) }) {
             do {
                 let path = try self.path(directory)
-                let snapshotKey = path + (requested == nil ? "#names" : "#attributes")
                 var changed: [DriveItem] = []
-                // A new enumeration answers from the snapshot it just made, even if a change on another path ran meanwhile.
-                var fresh: Listing?
+                let listing: DirectoryListings.Listing, start: Int
                 if cookie.rawValue == 0 {
                     let listed = try self.storage().list(path)
                     changed = self.changedElsewhere(listed, in: path)
-                    var entries = listed.map { ($0.name, $0) }
+                    var entries = listed.map { DirectoryListings.Entry(name: $0.name, file: $0) }
                     if requested == nil {
                         // "." and ".." need only a kind and an identity when no attributes are asked for: asking
                         // storage for them cost two requests per listing on ParaAir Cloud.
                         let parent = path == "/" ? "/" : (path as NSString).deletingLastPathComponent
-                        func folder(_ at: String) -> FileEntry {
-                            FileEntry(id: 0, path: at, kind: .directory, size: 0, modifiedNanoseconds: 0, version: "")
+                        func folder(_ name: String, _ at: String) -> DirectoryListings.Entry {
+                            .init(name: name, file: FileEntry(id: 0, path: at, kind: .directory, size: 0, modifiedNanoseconds: 0, version: ""))
                         }
-                        entries.insert(("..", folder(parent)), at: 0)
-                        entries.insert((".", folder(path)), at: 0)
+                        entries.insert(contentsOf: [folder(".", path), folder("..", parent)], at: 0)
                     }
-                    fresh = self.locked {
-                        self.generation &+= 1
-                        // Bound abandoned enumeration snapshots without loading file bytes.
-                        if self.listings.count >= 128 { self.listings.removeAll() }
-                        let made = Listing(generation: self.generation, entries: entries)
-                        self.listings[snapshotKey] = made
-                        return made
+                    listing = self.locked { self.listings.start(path, withAttributes: requested != nil, entries: entries) }
+                    start = 0
+                } else {
+                    switch self.locked({ self.listings.resume(at: cookie.rawValue, in: path) }) {
+                    case .entries(let resumed, let index): (listing, start) = (resumed, index)
+                    case .end: replyHandler(verifier, nil); return
+                    case nil: throw NSError(domain: NSPOSIXErrorDomain, code: Int(FSError.Code.invalidDirectoryCookie.rawValue))
                     }
                 }
-                guard let listing = fresh ?? self.locked({ self.listings[snapshotKey] }),
-                      cookie.rawValue <= UInt64(listing.entries.count),
-                      cookie.rawValue == 0 || verifier.rawValue == listing.generation else {
-                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(FSError.Code.invalidDirectoryCookie.rawValue))
+                var index = start
+                while index < listing.entries.count {
+                    let name = listing.entries[index].name
+                    var entry = listing.entries[index].file
+                    if listing.hasChanged(index) {
+                        // Changed on this Mac since the listing was made: given as it is now, or not at all once gone.
+                        do { entry = try self.storage().stat(entry.path) }
+                        catch let error as DriveError where error.code == ENOENT { index += 1; continue }
+                    }
+                    guard destination.pack(name: name, type: entry.kind == .directory ? .directory : .file,
+                                           id: self.node(entry.path).identifier, next: listing.position(after: index),
+                                           attributes: requested == nil ? nil : try self.attributes(entry, wanted: requested)) else { break }
+                    index += 1
                 }
-                for index in Int(cookie.rawValue)..<listing.entries.count {
-                    let (name, entry) = listing.entries[index]
-                    let packed = packer.packEntry(name: FSFileName(string: name),
-                        itemType: entry.kind == .directory ? .directory : .file,
-                        itemID: self.node(entry.path).identifier,
-                        nextCookie: FSDirectoryCookie(rawValue: UInt64(index + 1)),
-                        attributes: requested == nil ? nil : try self.attributes(entry, wanted: requested))
-                    if !packed { break }
-                }
-                replyHandler(FSDirectoryVerifier(rawValue: listing.generation), nil)
+                if index == listing.entries.count { self.locked { self.listings.finish(listing.id) } }
+                // The kernel keeps one verifier for all readers of the folder, so a later page leaves it as it is.
+                replyHandler(cookie.rawValue == 0 ? FSDirectoryVerifier(rawValue: listing.id) : verifier, nil)
                 self.dropKernelCaches(changed)
             } catch { replyHandler(verifier, filesystemError(error)) }
         }
@@ -911,7 +915,7 @@ final class StreamDriveVolume: FSVolume, FSVolume.Operations, FSVolume.ReadWrite
         ordered(.changeItem, { self.claim(item) }) {
             var completed = 0
             var written: String?
-            defer { if completed > 0, let written { self.changed(at: [written]) } }
+            defer { if completed > 0, let written { self.locked { self.listings.changed(written) } } }
             do {
                 try self.writable()
                 guard offset >= 0, offset <= Int64.max - Int64(contents.count) else { throw POSIXError(.EINVAL) }

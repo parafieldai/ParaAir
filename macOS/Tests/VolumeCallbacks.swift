@@ -319,6 +319,157 @@ private func runConcurrencyChecks(_ base: URL) throws {
     try check(volume.namespaceChanged(since: generation, touching: "/warm"), "A read older than the changes kept was trusted")
     try check(!volume.namespaceChanged(since: volume.namespaceGenerationForTesting, touching: "/warm"), "A read with no change since was retried")
 }
+/// Takes a page of a listing, as FSKit's packer does.
+private final class EntryPage: EntryDestination {
+    struct Entry { var name: String, next: UInt64, size: UInt64? }
+    private let room: Int
+    private(set) var entries: [Entry] = []
+    init(room: Int) { self.room = room }
+    func pack(name: String, type: FSItem.ItemType, id: FSItem.Identifier, next: UInt64, attributes: FSItem.Attributes?) -> Bool {
+        guard entries.count < room else { return false }
+        entries.append(Entry(name: name, next: next, size: attributes?.size))
+        return true
+    }
+}
+/// Reads folders a page at a time the way the kernel does: each reader keeps its own position, and all readers of a
+/// folder share the one verifier last returned for it.
+private final class KernelReader {
+    private static var verifiers: [ObjectIdentifier: UInt64] = [:]
+    private let folder: FSItem, volume: StreamDriveVolume, request: FSItem.GetAttributesRequest?
+    private var position: UInt64 = 0
+    private(set) var entries: [EntryPage.Entry] = []
+    private(set) var finished = false
+    var names: [String] { entries.map(\.name).filter { $0 != "." && $0 != ".." } }
+    init(_ folder: FSItem, volume: StreamDriveVolume, withAttributes: Bool = false, position: UInt64 = 0) {
+        self.folder = folder; self.volume = volume; self.position = position
+        if withAttributes {
+            let request = FSItem.GetAttributesRequest()
+            request.wantedAttributes = [.size, .fileID, .type]
+            self.request = request
+        } else { request = nil }
+    }
+    /// The next page; one with nothing in it ends the listing.
+    func page(room: Int = 40) throws {
+        let page = EntryPage(room: room), key = ObjectIdentifier(folder)
+        let verifier: UInt64 = try response { done in
+            volume.enumerateDirectory(folder, startingAt: FSDirectoryCookie(rawValue: position),
+                                      verifier: FSDirectoryVerifier(rawValue: position == 0 ? 0 : Self.verifiers[key] ?? 0),
+                                      attributes: request, into: page) { verifier, error in
+                done(error.map { .failure($0) } ?? .success(verifier.rawValue))
+            }
+        }
+        try check(verifier != 0, "A listing answered with the initial verifier")
+        Self.verifiers[key] = verifier
+        guard let last = page.entries.last else { finished = true; return }
+        position = last.next; entries += page.entries
+    }
+    func rest() throws { while !finished { try page() } }
+}
+/// A folder read in several pages gives every name once, whatever else is listed or changed between the pages.
+private func runListingChecks(_ base: URL) throws {
+    let fixture = base.appendingPathComponent("listings-" + UUID().uuidString, isDirectory: true)
+    try FileManager.default.createDirectory(at: fixture, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: fixture) }
+    let remote = fixture.appendingPathComponent("remote")
+    let backend = try GatedBackend(root: remote)
+    try ProfileStore(root: fixture).save(DriveProfile(name: "listings", backend: .local, localRoot: remote.path))
+    let all = (0..<150).map { String(format: "file-%03d", $0) }
+    for folder in ["big", "moving"] {
+        let url = remote.appendingPathComponent(folder)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        for name in all { try Data(name.utf8).write(to: url.appendingPathComponent(name)) }
+    }
+    for index in 0..<140 {
+        try FileManager.default.createDirectory(at: remote.appendingPathComponent("other-\(index)"), withIntermediateDirectories: true)
+    }
+    let engine = try Engine(backend: backend, stateDirectory: fixture.appendingPathComponent("state"), minFreeBytes: 0)
+    let volume = StreamDriveVolume(stateRoot: fixture, mountResource: try FinderMountResource(stateRoot: fixture, requestedProfile: "listings"),
+                                   readOnly: false, engine: engine) { _ in }
+    let root = DriveItem(path: "/", identifier: .rootDirectory)
+    let big = try lookup("big", directory: root, volume: volume), moving = try lookup("moving", directory: root, volume: volume)
+    let others = try (0..<140).map { try lookup("other-\($0)", directory: root, volume: volume) }
+    /// Reads the first page, does `between`, then reads the rest. Every check runs, so one failure doesn't hide another.
+    var failures: [String] = []
+    func reading(_ what: String, _ folder: FSItem? = nil, withAttributes: Bool = false, expect: [String]? = nil,
+                 _ between: () throws -> Void) throws -> KernelReader {
+        let reader = KernelReader(folder ?? big, volume: volume, withAttributes: withAttributes)
+        try reader.page()
+        try between()
+        do {
+            try reader.rest()
+            if reader.names.sorted() != (expect ?? all).sorted() { failures.append("\(what): \(reader.names.count) names, not the ones expected") }
+        } catch { failures.append("\(what): failed after \(reader.names.count) names (\((error as NSError).code))") }
+        return reader
+    }
+    func remove(_ name: String) throws {
+        let item = try lookup(name, directory: big, volume: volume)
+        try call { volume.removeItem(item, named: FSFileName(string: name), fromDirectory: big, replyHandler: $0) }
+    }
+    func rename(_ item: FSItem, _ name: String, to new: String, in directory: FSItem) throws {
+        try call { done in
+            volume.renameItem(item, inDirectory: directory, named: FSFileName(string: name), to: FSFileName(string: new),
+                              inDirectory: directory, overItem: nil) { _, error in done(error) }
+        }
+    }
+    _ = try reading("alone") {}
+    _ = try reading("140 other folders listed meanwhile") {
+        for other in others { try KernelReader(other, volume: volume).rest() }
+    }
+    _ = try reading("the same folder read by name meanwhile") { try KernelReader(big, volume: volume).rest() }
+    _ = try reading("the same folder read with attributes meanwhile") {
+        try KernelReader(big, volume: volume, withAttributes: true).rest()
+    }
+    _ = try reading("the same folder read by name while read with attributes", withAttributes: true) {
+        try KernelReader(big, volume: volume).rest()
+    }
+    // Everything has been given, and only the empty page that says so is left.
+    let ending = KernelReader(big, volume: volume)
+    try ending.page(room: 1000)
+    for other in others { try KernelReader(other, volume: volume).rest() }
+    do { try ending.page(); if !ending.finished { failures.append("the end: names given twice") } }
+    catch { failures.append("the end, after 140 other folders: failed (\((error as NSError).code))") }
+    // Changes between the pages: a file written, one removed, one saved over (a temporary file renamed onto it), one new.
+    let changed = try reading("changes in the folder meanwhile", withAttributes: true, expect: all.filter { $0 != "file-120" }) {
+        let written = try lookup("file-110", directory: big, volume: volume)
+        try call { done in volume.write(contents: Data(repeating: 7, count: 5000), to: written, at: 0) { _, error in done(error) } }
+        try remove("file-120")
+        let saved: FSItem = try response { done in
+            volume.createItem(named: FSFileName(string: "saving"), type: .file, inDirectory: big, attributes: FSItem.SetAttributesRequest()) { item, _, error in
+                if let error { done(.failure(error)) } else if let item { done(.success(item)) }
+                else { done(.failure(DriveError(EIO, "Create returned no item"))) }
+            }
+        }
+        try call { done in volume.write(contents: Data(repeating: 8, count: 300), to: saved, at: 0) { _, error in done(error) } }
+        try rename(saved, "saving", to: "file-130", in: big)
+    }
+    let sizes = Dictionary(changed.entries.map { ($0.name, $0.size) }) { first, _ in first }
+    if changed.finished, sizes["file-110"] != 5000 || sizes["file-130"] != 300 {
+        failures.append("changes in the folder meanwhile: the size from before a change was given")
+    }
+    // A folder emptied while it is read, a page at a time.
+    let left = all.filter { $0 != "file-120" }
+    let emptied = KernelReader(big, volume: volume)
+    do {
+        while !emptied.finished {
+            let seen = emptied.names.count
+            try emptied.page()
+            for name in emptied.names.dropFirst(seen) { try remove(name) }
+        }
+        if emptied.names.sorted() != left { failures.append("emptied while read: \(emptied.names.count) of \(left.count) names") }
+    } catch { failures.append("emptied while read: failed after \(emptied.names.count) names (\((error as NSError).code))") }
+    // The folder itself renamed, and then a file in it removed.
+    _ = try reading("the folder renamed meanwhile", moving, withAttributes: true, expect: all.filter { $0 != "file-140" }) {
+        try rename(moving, "moving", to: "moved", in: root)
+        let item = try lookup("file-140", directory: moving, volume: volume)
+        try call { volume.removeItem(item, named: FSFileName(string: "file-140"), fromDirectory: moving, replyHandler: $0) }
+    }
+    // A position ParaAir never gave is refused, as FSKit asks.
+    do {
+        try KernelReader(big, volume: volume, position: 987_654_321).page()
+        failures.append("a made-up position was accepted")
+    } catch let error as NSError where error.code == Int(FSError.Code.invalidDirectoryCookie.rawValue) {}
+    try check(failures.isEmpty, "Listings in several pages:\n  " + failures.joined(separator: "\n  "))
+}
 /// A quota-style backend reports volume sizes and the profile's block size as ioSize.
 private func runCapacityChecks(_ base: URL) throws {
     let fixture = base.appendingPathComponent("capacity-" + UUID().uuidString, isDirectory: true)
@@ -683,7 +834,8 @@ struct VolumeCallbackTests {
         try runHousekeepingChecks(base)
         try runIndexBackupChecks(base)
         try runConcurrencyChecks(base)
+        try runListingChecks(base)
         try runCapacityChecks(base)
-        print("FSKit callback tests passed: changes elsewhere, replacement tombstones, removal tombstones, stable IDs, moved descendants, initial size, same-path rename, open-mode tracking, non-blocking synchronize, ordered sync, concurrent reads, rename during read, serial fallback, volume sizes, capacity retried after an offline activation, housekeeping kept local, index backups scheduled")
+        print("FSKit callback tests passed: changes elsewhere, replacement tombstones, removal tombstones, stable IDs, moved descendants, initial size, same-path rename, open-mode tracking, non-blocking synchronize, ordered sync, concurrent reads, listings in several pages, rename during read, serial fallback, volume sizes, capacity retried after an offline activation, housekeeping kept local, index backups scheduled")
     }
 }
